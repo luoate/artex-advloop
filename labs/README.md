@@ -1,13 +1,13 @@
 # 靶场
 
-SQLi-Labs 以 **WSL 原生方式**运行（php + MariaDB），不依赖 Docker 镜像：
+三个靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB），不依赖 Docker 镜像：
 本机到 Docker Hub 的层下载长期停在 ~30KB/s，镜像拉取不可用。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
 | --- | --- | --- | --- |
 | SQLi-Labs | http://localhost:18080 | WSL 内 `php -S` + MariaDB 10.11 | 8080 |
 | DVNA | http://localhost:18082 | WSL 内 Node 18 + MariaDB 10.11 | 8081 |
-| DVWA | 18081（未部署） | 待镜像网络恢复后接入 | — |
+| DVWA | http://localhost:18081 | WSL 内 `php -S` + MariaDB 10.11 | 8082 |
 
 每个靶场一个网关端口：ARTEX 通过 IP 访问靶场，Host 头无法用来选上游，
 所以用端口区分，避免串流。
@@ -70,6 +70,7 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 - 源码在 `labs/dvwa/app/`（`digininja/DVWA`，官方镜像已不可用）。
 - 脚本会建库、跑 `setup.php`、登录 `admin/password`，并把 session cookie 写到
   `labs/dvwa/session-<level>.json`（每个难度一份，互不覆盖）。
+  PHPSESSID 会过期；过期后重新执行 setup 脚本或重新登录刷新会话，再跑自动化 campaign。
 - 真值埋点改在 `dvwaDatabaseConnect()` 一处，连上后执行 `SET @gt_req`。
 - 注入点 `GET /vulnerabilities/sqli/?id=...&Submit=Submit`（low）；
   medium 档页面改为 POST、且引号被转义，用数字型 payload，
@@ -88,4 +89,5 @@ wsl -d DockerEngine -e bash -lc "tail -n 30 /tmp/php-labs.log"
 
 - 靶场端口只监听本机；不要映射到公网。
 - `general.log` 会持续增长，长跑前建议轮转（尚未自动化）。
-- DVWA 需要同样的 `mysql_*` 兼容层与埋点，等镜像可用后按同一模式接入。
+- DVWA 已原生接入并验证：登录页、SQLi 页面和 `id=1` 查询均正常；
+  自动化前注意刷新过期的 `PHPSESSID`。
