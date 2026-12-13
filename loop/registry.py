@@ -179,7 +179,7 @@ def freeze_reviews(root: Path, version: str, feature: str, environment: str, par
 
 
 def list_datasets(root: Path) -> list[dict]:
-    if not (root / "versions" / "registry.sqlite3").exists():
+    if not (root / "dataset" / "versions" / "registry.sqlite3").exists():
         return []
     with _database(root) as db:
         return [json.loads(row[0]) for row in db.execute("SELECT metadata FROM datasets ORDER BY rowid DESC")]

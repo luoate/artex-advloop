@@ -14,11 +14,13 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
-from dashboard.review import review_page, review_summary, revision
+from dashboard.annotations import Conflict as AnnotationConflict, append_decision
+from dashboard.review import reviewed_rows, review_page, review_summary, revision
 from dashboard.read_views import (
     campaign_trace,
     evaluation_reports,
@@ -38,6 +40,38 @@ from loop.automation import (
     load_campaign,
     run_simulated_campaign,
 )
+from loop import registry as detector_registry
+
+
+class AnnotationInput(BaseModel):
+    revision: str = Field(..., min_length=1, max_length=180)
+    request_id: str = Field(..., min_length=1, max_length=100)
+    label: Literal["benign", "sqli"]
+    reviewer: str = Field(..., min_length=1, max_length=100)
+    reference: str = Field(..., min_length=1, max_length=160)
+
+    class Config:
+        extra = "forbid"
+
+
+class FreezePart(BaseModel):
+    campaign_id: str = Field(..., min_length=3, max_length=98)
+    revision: str = Field(..., min_length=1, max_length=180)
+    split: Literal["train", "validation", "evaluation"]
+    group: str = Field(..., min_length=1, max_length=100)
+
+    class Config:
+        extra = "forbid"
+
+
+class FreezeInput(BaseModel):
+    dataset_version: str = Field(..., min_length=1, max_length=100)
+    feature_version: str = Field(..., min_length=1, max_length=100)
+    environment: str = Field(..., min_length=1, max_length=100)
+    partitions: list[FreezePart]
+
+    class Config:
+        extra = "forbid"
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
@@ -144,6 +178,7 @@ app.mount("/dashboard-assets", StaticFiles(directory=STATIC), name="dashboard-as
 manager = CampaignManager()
 _lock = threading.Lock()
 _token_usage_lock = threading.Lock()
+_review_lock = threading.RLock()
 _artex = ArtexClient(ARTEX_URL)
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
     "ARTEX_CREDENTIALS",
@@ -337,16 +372,196 @@ def _review_path(campaign_id: str) -> Path:
 
 @app.get("/api/campaigns/{campaign_id}/review")
 def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str = "", q: str = "",
-                category: Literal["all", "pending", "eligible", "blocked", "unresolved"] = "all",
-                request_id: str = "") -> dict:
+                category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved"] = "all",
+                request_id: str = "", payload_only: bool = False) -> dict:
     _archived_campaign(campaign_id)
     try:
         return review_page(_review_path(campaign_id), campaign_id, KNOWN_ROUTES, offset=offset,
-                           limit=limit, route=route, query=q, category=category, request_id=request_id)
+                           limit=limit, route=route, query=q, category=category,
+                           request_id=request_id, payload_only=payload_only)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
+
+
+@app.post("/api/campaigns/{campaign_id}/annotations")
+def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
+    _archived_campaign(campaign_id)
+    path = _review_path(campaign_id)
+    try:
+        with _review_lock:
+            rows = reviewed_rows(path, campaign_id, KNOWN_ROUTES, payload.revision)
+            row = next((item for item in rows if item["request_id"] == payload.request_id), None)
+            if not row or not row["identifiable"]:
+                raise HTTPException(404, "请求标识不存在或不唯一")
+            if not payload.reviewer.strip() or not payload.reference.strip():
+                raise HTTPException(422, "复核人和依据编号不能为空")
+            decision = append_decision(path, row, payload.revision, payload.label,
+                                       payload.reviewer.strip(), payload.reference.strip())
+            return {**decision, "revision": revision(path)}
+    except HTTPException:
+        raise
+    except AnnotationConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法保存标注记录") from exc
+
+
+@app.get("/api/review-campaigns")
+def review_campaigns() -> list[dict]:
+    output = []
+    for campaign in list_campaigns(50):
+        campaign_id = campaign.get("campaign_id")
+        if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+            continue
+        try:
+            data = review_summary(_review_path(campaign_id), campaign_id, KNOWN_ROUTES)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "无法读取完整实验归档") from exc
+        output.append({
+            "campaign_id": campaign_id,
+            "lab_id": campaign.get("lab_id") or campaign.get("config", {}).get("lab_id"),
+            "started_at": campaign.get("started_at"),
+            "mode": campaign.get("mode"),
+            "stage": campaign.get("stage"),
+            "total": data["total"],
+            "labeled": data["total"] - data["pending"],
+            "revision": revision(_review_path(campaign_id)),
+        })
+    return output
+
+
+@app.get("/api/datasets")
+def datasets_list() -> list[dict]:
+    try:
+        return _dataset_list()
+    except (OSError, ValueError, LookupError) as exc:
+        raise HTTPException(503, "无法读取离线数据集") from exc
+
+
+def _dataset_list() -> list[dict]:
+    return [detector_registry.dataset_detail(ROOT, meta["dataset_version"])
+            for meta in detector_registry.list_datasets(ROOT)]
+
+
+@app.post("/api/datasets/bootstrap")
+def datasets_bootstrap() -> list[dict]:
+    try:
+        detector_registry.bootstrap_baselines(ROOT)
+        return _dataset_list()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, "无法登记现有离线基准：" + str(exc)) from exc
+
+
+@app.post("/api/datasets/freeze")
+def datasets_freeze(payload: FreezeInput) -> dict:
+    if not 3 <= len(payload.partitions) <= 50:
+        raise HTTPException(422, "请选择 3 到 50 轮已标注实验，覆盖训练、验证与评估集合")
+    with _review_lock:
+        try:
+            partitions = []
+            seen = set()
+            for part in payload.partitions:
+                if part.campaign_id in seen:
+                    raise ValueError("同一轮实验只能分配一次")
+                seen.add(part.campaign_id)
+                campaign = _archived_campaign(part.campaign_id)
+                if campaign.get("stage") not in ("done", "failed", "stopped"):
+                    raise HTTPException(409, f"{part.campaign_id} 尚未结束，不能冻结")
+                rows = reviewed_rows(_review_path(part.campaign_id), part.campaign_id,
+                                     KNOWN_ROUTES, part.revision)
+                partitions.append({
+                    "campaign_id": part.campaign_id,
+                    "split": part.split,
+                    "group": part.group.strip(),
+                    "lab_id": campaign.get("lab_id") or campaign.get("config", {}).get("lab_id") or "unknown",
+                    "rows": rows,
+                })
+            return detector_registry.freeze_reviews(
+                ROOT, payload.dataset_version, payload.feature_version, payload.environment, partitions,
+            )
+        except HTTPException:
+            raise
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (OSError, ValueError, detector_registry.VersionConflict) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}")
+def dataset_detail(version: str) -> dict:
+    try:
+        return detector_registry.dataset_detail(ROOT, version)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}/training-manifest")
+def dataset_training_manifest(version: str, config_ref: str) -> dict:
+    try:
+        return detector_registry.training_input(ROOT, version, config_ref)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}/prediction-template")
+def dataset_prediction_template(version: str) -> dict:
+    try:
+        return detector_registry.prediction_template(ROOT, version)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/datasets/{version}/runs")
+async def dataset_record_run(version: str, request: Request) -> dict:
+    try:
+        return detector_registry.record_predictions(ROOT, version, await request.json())
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except detector_registry.VersionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}/runs")
+def dataset_runs(version: str) -> list[dict]:
+    try:
+        detector_registry.dataset_detail(ROOT, version)
+        return detector_registry.history(ROOT, version)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}/compare")
+def dataset_compare(version: str, left: int, right: int) -> dict:
+    try:
+        return detector_registry.compare(ROOT, version, left, right)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/datasets/{version}/compare-rows")
+def dataset_compare_rows(version: str, left: int, right: int,
+                         offset: int = 0, limit: int = 50, changes_only: bool = True) -> dict:
+    try:
+        return detector_registry.comparison_rows(ROOT, version, left, right, offset=offset,
+                                                 limit=limit, changes_only=changes_only)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/campaigns/{campaign_id}/trace")

@@ -4,7 +4,15 @@ import { navigate } from "../core/router.js";
 import { archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
 import { getState } from "../core/store.js";
 
-const categories = { all: "全部", pending: "待标注", eligible: "可评分", blocked: "已阻断", unresolved: "标识异常" };
+const categories = {
+  all: "全部",
+  undetected: "未检出（绕过）",
+  detected: "已检出",
+  blocked: "已阻断",
+  pending: "待标注",
+  eligible: "可评分",
+  unresolved: "标识异常",
+};
 const actions = { blocked: "已阻断", forwarded: "已放行", forward_error: "转发失败", unknown: "待核验" };
 const evidenceNames = {
   query_struct_diff: "结构变化", time_based: "耗时异常", error_based: "错误信号",
@@ -186,15 +194,15 @@ function renderPage() {
     button.type = "button";
     button.dataset.filter = key;
     button.setAttribute("aria-pressed", String(category === key));
-    button.append(el("span", count(counts[key]), "n"));
+    button.append(el("span", count(counts[key] ?? 0), "n"));
     return button;
   }));
-  badge("sampleTag", count(matched) + " / " + count(summary.total) + " 条");
+  badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) + " 条，含 Payload");
   $("archiveStatus").hidden = items.length > 0;
   $("archiveRetry").hidden = true;
   $("archiveContent").hidden = !items.length;
   if (!items.length) {
-    text("sampleHint", summary.total ? "当前筛选没有匹配请求。" : "该轮没有可归属的请求。");
+    text("sampleHint", (result.scope_total ?? 0) ? "当前筛选没有匹配请求。" : "该轮没有带有效 Payload 的请求。");
     return;
   }
   const chosen = selection ? items.find(r => r.identifiable && r.request_id === selection) : items.find(r => r.identifiable);
@@ -255,7 +263,7 @@ async function load() {
   const active = new AbortController();
   controller = active;
   showMessage("正在读取归档…");
-  const params = new URLSearchParams({ category, q: query, route, offset, limit });
+  const params = new URLSearchParams({ category, q: query, route, offset, limit, payload_only: "1" });
   if (selection) params.set("request_id", selection);
   try {
     const data = await api("/api/campaigns/" + encodeURIComponent(campaignId) + "/review?" + params,
@@ -322,6 +330,9 @@ function bind() {
         if (item?.campaign_id === campaignId) item.review_revision = saved.revision;
       }
       revision = JSON.stringify([campaignId, saved.revision]);
+      // A newly labeled request no longer matches the pending filter. Keep the
+      // request selected by switching to all before reloading its detail.
+      if (category === "pending") category = "all";
       $("annotationReference").value = "";
       result = null;
       await load();

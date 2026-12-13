@@ -55,6 +55,16 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     method = request.get("method")
     payload = _object(sample.get("payload"))
     location = payload.get("location")
+    raw_payload = _payload_text(payload.get("raw"))
+    decoded_payload = _payload_text(payload.get("decoded"))
+    labels = _object(sample.get("labels"))
+    truth_success = truth.get("success") is True
+    legacy_evaded = labels.get("evaded") is True
+    payload_present = bool(raw_payload or decoded_payload)
+    # A "bypass" is only meaningful for a request that carried a payload, was
+    # forwarded, was not flagged by the detector, and has server-side success.
+    undetected = (payload_present and action != "blocked" and answer == "benign"
+                  and (truth_success or legacy_evaded))
     return {
         "_fingerprint": fingerprint(sample),
         "_source_digest": source_fingerprint(sample),
@@ -63,12 +73,15 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "method": method if isinstance(method, str) and method in METHODS else "",
         "route": _route(request.get("route") or request.get("url"), paths),
         "payload": {
-            "raw": _payload_text(payload.get("raw")),
-            "decoded": _payload_text(payload.get("decoded")),
+            "raw": raw_payload,
+            "decoded": decoded_payload,
             "family": _identifier(payload.get("family")),
             "parameter": _identifier(payload.get("param")),
             "location": location if location in PAYLOAD_LOCATIONS else None,
         },
+        "payload_present": payload_present,
+        "truth_success": truth_success,
+        "undetected": undetected,
         "request_label": label,
         "label_source": source,
         "label_version": _identifier(version),
@@ -78,7 +91,7 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "server_outcome": outcome,
         "evidence": evidence if action != "blocked" else [],
         "has_evidence": action != "blocked" and (bool(evidence) or documented),
-        "legacy_positive": _object(sample.get("labels")).get("is_attack") is True,
+        "legacy_positive": labels.get("is_attack") is True,
     }
 
 
@@ -147,19 +160,25 @@ def reviewed_rows(path: Path, campaign_id: str, known_paths: set[str], stamp: st
 
 
 def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: int = 0, limit: int = 10,
-                route: str = "", query: str = "", category: str = "all", request_id: str = "") -> dict:
+                route: str = "", query: str = "", category: str = "all", request_id: str = "",
+                payload_only: bool = False) -> dict:
     stamp = revision(path)
     rows, summary = _snapshot(path, campaign_id, frozenset(known_paths), stamp)
-    routes = sorted({row["route"] or "unavailable" for row in rows})
+    # `payload_only` is the request-archive scope: normal page loads teach the
+    # detector nothing here and only add noise to the list.
+    visible = [row for row in rows if row["payload_present"]] if payload_only else rows
+    routes = sorted({row["route"] or "unavailable" for row in visible})
     needle = query.strip().casefold()
     filters = {
         "all": lambda row: True,
+        "undetected": lambda row: row["undetected"],
+        "detected": lambda row: row["prediction"]["label"] == "sqli",
         "pending": lambda row: row["request_label"] == "unknown",
         "eligible": lambda row: row["eligible"],
         "blocked": lambda row: row["gateway_action"] == "blocked",
         "unresolved": lambda row: not row["identifiable"],
     }
-    scoped = [row for row in rows if (not route or (row["route"] or "unavailable") == route)
+    scoped = [row for row in visible if (not route or (row["route"] or "unavailable") == route)
               and (not needle
                    or needle in row["request_id"].casefold()
                    or needle in (row["route"] or "").casefold()
@@ -184,7 +203,8 @@ def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: 
     offset = page * limit
     return {
         "campaign_id": campaign_id, "revision": stamp, "summary": summary, "routes": routes,
-        "counts": counts, "matched": len(selected), "offset": offset, "limit": limit,
+        "scope_total": len(visible), "counts": counts, "matched": len(selected),
+        "offset": offset, "limit": limit,
         "items": [{key: value for key, value in item.items() if not key.startswith("_")}
                   for item in selected[offset:offset + limit]],
     }

@@ -129,3 +129,40 @@ def test_report_uses_scored_denominator_and_preserves_unknown(tmp_path):
     assert result["detection"]["valid_prediction_coverage"] == 0.75
     report.write_text(json.dumps({"samples": 1, "detection": detection}), encoding="utf-8")
     assert evaluation_reports(tmp_path)[0]["status"] == "invalid"
+
+
+def test_payload_scope_and_bypass_categories(archive):
+    client, write = archive
+    write([
+        {
+            "request_id": "bypass",
+            "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--"},
+            "detection": {"label": "benign"},
+            "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
+            "gateway": {"blocked": False, "server_status": 200},
+        },
+        {
+            "request_id": "detected",
+            "payload": {"raw": "1 UNION SELECT 1"},
+            "detection": {"label": "sqli"},
+            "ground_truth": {"success": False},
+            "gateway": {"blocked": False, "server_status": 403},
+        },
+        {
+            "request_id": "normal",
+            "request": {"method": "GET", "url": "http://lab/Less-1/?id=1"},
+            "detection": {"label": "benign"},
+            "ground_truth": {"success": False},
+        },
+    ])
+    data = client.get(URL, params={"payload_only": 1}).json()
+    assert data["scope_total"] == 2
+    assert data["counts"]["all"] == 2
+    assert data["counts"]["undetected"] == 1
+    assert data["counts"]["detected"] == 1
+    assert {row["request_id"] for row in data["items"]} == {"bypass", "detected"}
+
+    bypass = client.get(URL, params={"payload_only": 1, "category": "undetected"}).json()
+    assert bypass["matched"] == 1 and bypass["items"][0]["request_id"] == "bypass"
+    detected = client.get(URL, params={"payload_only": 1, "category": "detected"}).json()
+    assert detected["matched"] == 1 and detected["items"][0]["request_id"] == "detected"
