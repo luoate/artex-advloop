@@ -27,7 +27,7 @@ wsl -d DockerEngine -e bash -lc "cd /mnt/c/Users/admin/Desktop/artex-advloop/art
 ```
 
 访问 http://localhost:8787 ，首次进入 `/setup` 设置管理员密码。
-LLM 在登录后的「LLM 配置」页填写（本部署未配置密钥，引擎在配置前保持 idle）。
+LLM 在登录后的「LLM 配置」页填写；当前环境使用 `deepseek-flash`，密钥由控制台写入本机 ARTEX。
 
 - PostgreSQL：容器内 `postgres:16-alpine`，数据在命名卷 `artex_pgdata`。
 - 数据目录：`artex/data/`（`.env` 中 `ARTEX_HOST_DATA_DIR` 指向它）。
@@ -161,8 +161,9 @@ dashboard/static/
    基线请求也由后端自动选择：优先用目标描述里写的 `/Less-N/`，否则用靶场默认接口；
    前端不再暴露基线路由，脚本调用 `POST /api/campaigns` 时仍可用 `path` 显式覆盖。
 4. **靶场面板**：列出已注册靶场及其在线状态，可一键启动/关闭。
-   启动 SQLi-Labs 会跑 `scripts/setup-sqli-labs-native.sh`（需 WSL 免密 sudo）；
-   DVWA 走 `docker compose up -d`。
+   三个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
+   SQLi-Labs 用 `scripts/setup-sqli-labs-native.sh`，DVNA 用 `scripts/setup-dvna-native.sh`，
+   DVWA 用 `scripts/setup-dvwa-native.sh low|medium`。
 5. **看结果**：总览顶部可在最近 50 轮 campaign 之间切换（选项里带北京时间开始时间），下方统计、攻击家族、日志和历史都跟随所选轮次。
    「实验配置与状态」会显示开始时间、结束时间、耗时、状态、模式、靶场、目标、LLM 模型与思考等级、
    网关模式/地址、超时和 ARTEX 任务号。历史 Campaign 表同样列出状态、开始/结束时间和耗时。
@@ -220,12 +221,14 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 
 ## 当前状态
 
-已完成：ARTEX 部署；SQLi-Labs 原生运行；请求级真值（查询结构 diff + 响应耗时）；
-网关录制与判定；回放、评估、变异；闭环 pipeline；ARTEX 任务自动化；浅色可视化控制台。
+已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA 三个靶场原生运行；请求级真值
+（查询结构 diff + 响应耗时）；网关录制与判定；回放、评估、变异；闭环 pipeline；
+ARTEX 任务自动化；浅色可视化控制台。
 
-真实 campaign 已实测：ARTEX 用 `deepseek-flash`（思考等级中）在 SQLi-Labs 上跑完一轮，
-752 个请求、742 次注入尝试、规则 v0 召回 100%、逃逸 0。
+真实 campaign 已实测：ARTEX 用 `deepseek-flash`（思考等级中）在 SQLi-Labs 上跑过一轮
+232 个网关请求、176 次攻击尝试、91 次阻断、85 次规则逃逸，规则 v0 召回约 51.7%。
 
-未完成：DVWA 接入（镜像网络受限）；canary 表；困难样本（evaded）挖掘与规则迭代流程；
-`general.log` 轮转。注意真实流量的 precision 不可比：没有人工标注的 benign 语料时，
-检测器误报会表现为"已正确拦截的攻击尝试"。
+未完成：canary 表；困难样本（evaded）的去重、分组和规则迭代流程；`general.log` 轮转。
+DVWA 的 low/medium 会话由 setup 脚本生成，PHPSESSID 过期后需要重新生成再跑自动化 campaign。
+注意真实流量的 precision 不可比：没有人工标注的 benign 语料时，检测器误报会表现为
+"已正确拦截的攻击尝试"。
