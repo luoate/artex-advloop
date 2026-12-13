@@ -1,0 +1,3 @@
+[
+  {"method": "POST", "path": "/app/usersearch", "param": "login", "benign": "admin@example.com"}
+]

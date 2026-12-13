@@ -1,0 +1,10 @@
+# Windows/WSL 部署覆盖
+# artex-gateway 依赖 TUN 设备与 host 网络，在 WSL2 Docker 下不可用；
+# 本环境由自建检测网关承担流量观测，因此禁用透明代理。
+services:
+  artex-gateway:
+    profiles:
+      - disabled
+  artex:
+    environment:
+      ARTEX_SANDBOX_TRANSPARENT: "false"

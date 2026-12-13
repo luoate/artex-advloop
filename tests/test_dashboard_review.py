@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dashboard import server
+from dashboard.read_views import evaluation_reports
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    monkeypatch.setattr(server, "load_campaign", lambda cid: {"campaign_id": cid, "stage": "done", "samples": 1})
+    path = tmp_path / "dataset/samples/c-a.jsonl"
+    path.parent.mkdir(parents=True)
+
+    def write(rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    with TestClient(server.app) as client:
+        yield client, write
+
+
+URL = "/api/campaigns/c-a/review"
+
+
+def test_review_index_uses_only_local_metadata(archive, monkeypatch):
+    client, write = archive
+    write([{"request_id": "r-1"}])
+    campaign = {"campaign_id": "c-a", "stage": "done", "records_captured": 1,
+                "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1}}
+    monkeypatch.setattr(server, "list_campaigns", lambda _: [campaign])
+    monkeypatch.setattr(server, "_ensure_session", lambda: pytest.fail("must not contact remote services"))
+    response = client.get("/api/review-index")
+    assert response.status_code == 200
+    assert "private" not in response.text and "metrics" not in response.text
+    assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
+
+
+def test_review_resolves_old_rows_by_archive_and_request(archive):
+    client, write = archive
+    rows = [
+        {"request_id": f"r-{n}", "request": {"method": "GET", "url": "http://example.test/?token=url-secret"},
+         "payload": {"raw": f"1' OR {n}=1--", "decoded": f"1' OR {n}=1--"}, "labels": {"is_attack": True},
+         "detection": {"label": "sqli"}, "ground_truth": {"success": True}}
+        for n in range(1, 86)
+    ]
+    write(rows + [{"campaign_id": "c-b", "request_id": "foreign"}])
+    response = client.get(URL, params={"request_id": "r-25"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["offset"] == 60 and data["items"][0]["request_id"] == "r-25"
+    assert all(row["campaign_id"] == "c-a" for row in data["items"])
+    assert "url-secret" not in response.text
+    assert data["items"][0]["payload"]["raw"] == "1' OR 25=1--"
+    summary = data["summary"]
+    assert summary["total"] == summary["inherited"] == summary["pending"] == 85
+    assert summary["conflicts"] == 1
+    assert summary["detection"]["recall"] is None
+    assert summary["detection"]["total"] == 0
+    assert data["items"][0]["server_outcome"] == "unknown"
+    assert client.get(URL, params={"request_id": "foreign"}).status_code == 404
+    assert client.get("/api/campaigns/c-a/overview").json()["archived"] == 85
+    assert client.get(URL, params={"route": "/", "q": "R-25"}).json()["matched"] == 1
+    assert client.get(URL, params={"q": "OR 25=1"}).json()["matched"] == 1
+    assert client.get(URL, params={"offset": 400}).json()["offset"] == 80
+    assert client.get(URL, params={"category": "unknown"}).status_code == 422
+
+
+def test_review_independent_labels_and_blocked_outcome(archive):
+    client, write = archive
+    base = {"request_label": "benign", "label_source": "human_review", "label_version": "v3",
+            "prediction": {"label": "sqli"}}
+    write([
+        dict(base, request_id="fp", gateway_action="blocked", evidence_ref="e", server_outcome="success"),
+        dict(base, request_id="missing", prediction={"error": "timeout"}),
+        dict(base, request_id="tp", request_label="sqli", label_source="curated_case"),
+        dict(base, request_id="fn", request_label="sqli", prediction={"label": "benign"}),
+        dict(base, request_id="bad_source", label_source="inferred"),
+        dict(base, request_id="bad_version", label_version="  "),
+    ])
+    result = client.get(URL, params={"category": "blocked"}).json()
+    assert result["counts"]["eligible"] == 3 and result["counts"]["pending"] == 2
+    assert result["items"][0]["server_outcome"] == "not_observed"
+    assert result["items"][0]["has_evidence"] is False
+    metrics = result["summary"]["detection"]
+    assert metrics["fp"] == metrics["fn"] == metrics["tp"] == 1
+    assert metrics["recall"] == 0.5
+    assert metrics["valid_prediction_coverage"] == 0.75
+
+
+def test_review_ambiguous_ids_excluded_even_when_filtered(archive):
+    client, write = archive
+    base = {"request_id": "dup", "request_label": "benign", "label_source": "human_review",
+            "label_version": "v1", "detection": {"label": "benign"}}
+    write([base, dict(base, request={"route": "/"}), {"request_id": ""}])
+    data = client.get(URL).json()
+    assert data["summary"]["ambiguous"] == 3
+    assert data["summary"]["detection"]["total"] == 0
+    assert client.get(URL, params={"request_id": "dup", "route": "/"}).status_code == 404
+
+
+def test_review_cache_invalidation_and_partial_files(archive):
+    client, write = archive
+    assert not client.get(URL).json()["summary"]["present"]
+    path = write([{"request_id": "first"}])
+    before = client.get(URL).json()
+    write([{"request_id": "another-row"}, {"request_id": "latest"}])
+    after = client.get(URL).json()
+    assert before["revision"] != after["revision"] and after["summary"]["total"] == 2
+    path.write_text('{"request_id":', encoding="utf-8")
+    assert client.get(URL).status_code == 503
+    write([])
+    assert client.get(URL).json()["summary"]["total"] == 0
+
+
+def test_report_uses_scored_denominator_and_preserves_unknown(tmp_path):
+    report = tmp_path / "http-baseline-rules-v0/report.json"
+    report.parent.mkdir()
+    detection = dict(tp=0, fn=0, tn=3, fp=0, recall=0, known_labels=4)
+    report.write_text(json.dumps({"samples": 8, "detection": detection}), encoding="utf-8")
+    result = evaluation_reports(tmp_path)[0]
+    assert result["samples"] == 8 and result["detection"]["total"] == 3
+    assert result["detection"]["recall"] is None and result["detection"]["precision"] is None
+    assert result["detection"]["fpr"] == 0
+    assert result["detection"]["valid_prediction_coverage"] == 0.75
+    report.write_text(json.dumps({"samples": 1, "detection": detection}), encoding="utf-8")
+    assert evaluation_reports(tmp_path)[0]["status"] == "invalid"

@@ -1,0 +1,16 @@
+services:
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: lab-dvwa
+    ports:
+      - "18081:80"
+    environment:
+      TZ: Asia/Shanghai
+    restart: unless-stopped
+    networks:
+      - labs
+
+networks:
+  labs:
+    name: labs
+    driver: bridge

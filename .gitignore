@@ -1,0 +1,28 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.env
+logs/
+dataset/raw/
+dataset/samples/
+dataset/versions/
+reports/*.md
+reports/*.json
+reports/token-usage/
+groundtruth/baselines.json
+
+# ARTEX 部署产物（源码保留）
+artex/data/
+artex/*.log
+artex/config.json
+
+# 靶场运行时产物
+labs/**/data/
+labs/**/gt/*.log
+# 第三方靶场源码（按 labs/README 重新获取）
+labs/sqli-labs/app/
+
+# 运行期归档
+reports/campaigns/

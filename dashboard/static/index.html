@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>ARTEX 对抗迭代控制台</title>
+<link rel="stylesheet" href="/dashboard-assets/css/base.css">
+<link rel="stylesheet" href="/dashboard-assets/css/pages.css">
+<link rel="stylesheet" href="/dashboard-assets/css/review.css">
+</head>
+<body>
+<div class="workspace">
+  <aside class="sidebar">
+    <div class="sidebar-brand"><span aria-hidden="true">A</span>ARTEX 实验台</div>
+    <nav aria-label="工作区">
+      <button type="button" data-view="overview" aria-current="page">实验总览</button>
+      <button type="button" data-view="trace">请求归档</button>
+      <button type="button" data-view="tasks">任务与用量</button>
+      <button type="button" data-view="reports">评估报告</button>
+      <button type="button" data-view="settings">环境与设置</button>
+    </nav>
+  </aside>
+
+  <main class="wrap">
+    <header>
+      <div class="brand">
+        <h1>ARTEX 对抗迭代控制台</h1>
+        <p>北京时间 UTC+8 <span id="statusStamp" role="status">正在更新状态…</span> <button type="button" id="refreshState" class="table-link" hidden>重试</button></p>
+      </div>
+      <div class="pills" id="pills"></div>
+    </header>
+
+    <section data-page="overview" aria-labelledby="overviewHeading" hidden>
+      <div class="page-heading overview-heading">
+        <div>
+          <h2 id="overviewHeading">实验总览</h2>
+          <p class="page-sub">查看本轮数据完整性、独立标注与评分范围。</p>
+        </div>
+        <div class="overview-heading-tools">
+          <button type="button" class="primary" id="openCampaign">发起新实验</button>
+          <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="overviewCampaign">实验轮次<select id="overviewCampaign" disabled></select></label></div>
+        </div>
+      </div>
+
+      <div class="review-deck">
+        <section class="panel rounds-panel">
+          <div class="panel-h"><h3>实验轮次</h3><span class="tag" id="roundTotal"></span></div>
+          <div class="rounds-label"><span>开始时间</span><span>模式</span><span>网关记录</span></div>
+          <div class="rounds" id="roundList" aria-label="按开始时间选择轮次"></div>
+        </section>
+        <section class="panel audit-panel" aria-label="轮次复核">
+          <div class="panel-h">
+            <div class="panel-title"><h3 id="auditTitle">数据复核</h3><span id="auditTag" class="tag"></span></div>
+            <button type="button" class="table-link" id="goTasks">任务与用量 →</button>
+          </div>
+          <div id="auditMessage" class="empty" role="status">等待读取归档…</div>
+          <div id="auditContent" hidden>
+            <div class="stats" id="stats"></div>
+            <div class="quality" id="auditRows"></div>
+            <div class="audit-footer">
+              <div><strong id="auditScore"></strong><div class="muted" id="auditNote"></div></div>
+              <button type="button" id="goReports">查看基线报告 →</button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div id="overviewArchive"></div>
+      <details class="secondary" id="configuration" open>
+        <summary>实验操作、配置与运行日志</summary>
+        <div class="overview-deck">
+          <section class="panel run-panel">
+            <div class="panel-h"><h2>运行 Campaign</h2><span class="tag" id="runStateTag">待机</span></div>
+            <div class="panel-b">
+              <div class="row">
+                <div class="field">
+                  <label for="runLab">靶场</label>
+                  <select id="runLab">
+                    <option value="sqli-labs">SQLi-Labs</option>
+                    <option value="dvna">DVNA</option>
+                    <option value="dvwa">DVWA (low)</option>
+                    <option value="dvwa-medium">DVWA (medium)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="runMode">模式</label>
+                  <select id="runMode">
+                    <option value="live">真实（ARTEX 自主攻击）</option>
+                    <option value="simulated">模拟（回放固定 payload）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="row">
+                <div class="field">
+                  <label for="runTimeout">超时（分钟）</label>
+                  <input id="runTimeout" type="number" min="1" max="240" value="30">
+                </div>
+              </div>
+              <p class="hint">基线请求由后端自动选择：优先使用目标描述里的路径，否则用靶场默认接口。</p>
+              <div class="field">
+                <label for="runGoal">目标描述</label>
+                <textarea id="runGoal">对目标进行 SQL 注入测试，记录每次尝试与结果。</textarea>
+              </div>
+              <div class="actions">
+                <button class="primary" id="runStart">开始实验</button>
+                <button class="danger" id="runStop" disabled>停止</button>
+              </div>
+              <div class="hint" id="runHint"></div>
+              <p class="hint">真实模式下请求与 Payload 由 ARTEX 自主发出；控制台只负责创建任务、录制网关流量并读取数据库真值。</p>
+            </div>
+          </section>
+
+          <div class="overview-side">
+            <section class="panel">
+              <div class="panel-h"><h2>实验配置与状态</h2><span class="tag" id="stageTag">空闲</span></div>
+              <div class="panel-b overview-config">
+                <dl class="kv" id="campaignKv"></dl>
+                <details class="log-details">
+                  <summary>运行日志</summary>
+                  <div class="log" id="campaignLog"></div>
+                </details>
+              </div>
+            </section>
+          </div>
+        </div>
+      </details>
+      <section class="panel overview-graph-panel">
+        <div class="panel-h">
+          <div class="panel-title">
+            <h2>攻击过程</h2>
+            <span class="tag" id="overviewGraphTag"></span>
+          </div>
+        </div>
+        <div class="graph-legend overview-graph-legend" id="overviewGraphLegend"></div>
+        <div class="graph-scroll overview-graph-scroll" id="overviewGraphScroll">
+          <div class="graph-canvas overview-graph-canvas" id="overviewGraphCanvas">
+            <svg class="graph-edges" id="overviewGraphEdges" aria-hidden="true"></svg>
+            <div class="graph-nodes" id="overviewGraphNodes"></div>
+          </div>
+        </div>
+        <p class="graph-hint muted" id="overviewGraphHint">选择一轮真实攻击查看 ARTEX 探索链路。</p>
+        <section class="overview-node-detail" id="overviewNodeDetailPanel" hidden>
+          <div class="overview-node-detail-head">
+            <h3 id="overviewNodeDetailTitle">节点详情</h3>
+            <button type="button" class="table-link" id="overviewNodeDetailClose">收起</button>
+          </div>
+          <div class="graph-detail" id="overviewNodeDetail"></div>
+        </section>
+      </section>
+
+      <div class="overview-bottom">
+        <section class="panel family-panel">
+          <div class="panel-h"><h2>SQLi 家族分布</h2></div>
+          <div class="panel-b"><div class="bars" id="familyBars"></div></div>
+        </section>
+
+        <section class="panel history-panel">
+          <div class="panel-h"><h2>历史实验</h2></div>
+          <div class="table-scroll">
+            <table class="history">
+              <thead><tr>
+                <th>ID</th><th>模式</th><th>状态</th><th class="mono">网关记录</th>
+                <th class="mono" title="旧版实验记录的推断数，不属于独立标注">历史正例</th><th>归档文件</th>
+                <th>开始时间（北京时间）</th><th>结束时间（北京时间）</th><th>耗时</th>
+              </tr></thead>
+              <tbody id="historyBody"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section data-page="trace" aria-labelledby="traceHeading" hidden>
+      <div class="page-heading">
+        <div><h2 id="traceHeading">请求归档</h2><p class="page-sub">逐条核对检测判定、网关动作和服务端证据。</p></div>
+        <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="traceCampaign">实验轮次<select id="traceCampaign" disabled></select></label></div>
+      </div>
+      <div id="traceArchive"></div>
+    </section>
+
+    <template id="archiveTemplate">
+      <section class="panel requests-panel" id="archivePanel" aria-label="已归档请求">
+        <div class="panel-h">
+          <div class="panel-title"><h3>请求记录</h3><span class="tag" id="sampleTag"></span></div>
+          <button type="button" class="table-link" id="archiveSwitch">打开请求归档 →</button>
+        </div>
+        <div class="sample-toolbar">
+          <div class="sample-filters" id="sampleFilters" role="group" aria-label="按复核状态筛选"></div>
+          <div class="search-tools">
+            <select id="traceRoute" aria-label="按归档路由筛选"><option value="">全部路由</option></select>
+            <input id="sampleQuery" type="search" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload">
+          </div>
+        </div>
+        <div id="archiveStatus" role="status" class="empty"><span id="sampleHint"></span> <button id="archiveRetry" hidden type="button">重新读取</button></div>
+        <div id="archiveContent" hidden>
+          <div class="review-columns">
+            <div class="requests-list">
+              <div class="table-scroll">
+                <table class="review-table">
+                  <thead><tr><th>请求标识与路由</th><th>独立标签</th><th>检测判定</th><th>网关动作</th><th>评估资格</th></tr></thead>
+                  <tbody id="sampleBody"></tbody>
+                </table>
+              </div>
+              <div class="pager" id="samplePager">
+                <div class="pager-info" id="samplePageInfo"></div>
+                <div class="pager-actions">
+                  <button type="button" id="sampleFirst">« 首页</button>
+                  <button type="button" id="samplePrev">上一页</button>
+                  <span class="pager-page" id="samplePageLabel"></span>
+                  <button type="button" id="sampleNext">下一页</button>
+                  <button type="button" id="sampleLast">末页 »</button>
+                  <label class="page-size" for="samplePageSize">每页
+                    <select id="samplePageSize">
+                      <option value="10" selected>10</option>
+                      <option value="20">20</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <section id="reviewDetail" hidden aria-label="请求详情" aria-live="polite">
+              <div class="detail-heading"><h3>请求档案</h3><span id="traceMode" class="tag"></span></div>
+              <strong id="traceRequest"></strong>
+              <ol id="reviewFlow" aria-label="已归档的请求链路"></ol>
+              <dl class="kv" id="traceDetails"></dl>
+              <div class="evidence-note" id="traceEvidence"></div>
+              <details class="annotation-editor" id="annotationEditor" hidden>
+                <summary>独立标注</summary>
+                <div class="annotation-fields">
+                  <label>独立标签
+                    <select id="annotationLabel">
+                      <option value="">请选择</option>
+                      <option value="sqli">SQLi</option>
+                      <option value="benign">正常</option>
+                    </select>
+                  </label>
+                  <label>复核人 <input id="annotationReviewer" placeholder="姓名或标识"></label>
+                  <label>依据编号 <input id="annotationReference" placeholder="工单 / 样本 / 记录编号"></label>
+                </div>
+                <div class="annotation-actions">
+                  <button type="button" class="primary" id="annotationSave">保存标注</button>
+                  <span class="hint" id="annotationStatus"></span>
+                </div>
+                <ul id="annotationHistory" aria-label="标注历史"></ul>
+              </details>
+            </section>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <section data-page="tasks" aria-labelledby="tasksHeading" hidden>
+      <div class="page-heading">
+        <h2 id="tasksHeading">任务与用量</h2>
+        <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="taskCampaign">实验轮次<select id="taskCampaign" disabled></select></label></div>
+      </div>
+      <div class="panel empty" id="taskOverviewStatus" role="status">等待实验状态…</div>
+      <section class="panel task-overview" id="taskOverview" hidden aria-label="实验过程和用量">
+        <div class="panel-h">
+          <h3>实验过程</h3>
+          <button type="button" class="table-link" id="taskTrace">查看本轮归档 →</button>
+        </div>
+        <dl class="kv task-scope" id="taskScope"></dl>
+        <ol class="task-phases" id="taskPhases" aria-label="实验阶段"></ol>
+        <div class="token-section">
+          <div class="token-heading">
+            <h3>Token 用量</h3>
+            <button type="button" id="syncTokenUsage" disabled>同步用量</button>
+          </div>
+          <p class="muted" id="tokenStatus" role="status"></p>
+          <dl class="token-stats" id="tokenStats" hidden></dl>
+          <div class="token-breakdown" id="tokenBreakdown" hidden></div>
+        </div>
+      </section>
+    </section>
+
+    <section data-page="reports" aria-labelledby="reportsHeading" hidden>
+      <div class="page-heading">
+        <div><h2 id="reportsHeading">评估报告</h2><p class="page-sub">固定评估集的离线结果，独立于当前实验轮次。</p></div>
+        <label for="reportSelect">评估集 <select id="reportSelect" disabled></select></label>
+      </div>
+      <div id="reportStatus" class="panel empty" role="status"><span id="reportMessage">正在读取报告…</span> <button id="reportRetry" type="button" hidden>重试</button></div>
+      <div id="reportContent" hidden>
+        <p class="report-meta" id="reportMeta"></p>
+        <div class="stats report-stats" id="reportStats" aria-live="polite"></div>
+        <div class="report-grid">
+          <section class="panel">
+            <div class="panel-h"><h3>混淆矩阵</h3><span class="tag">单位 · 条</span></div>
+            <div class="panel-b">
+              <table class="matrix"><thead><tr><th>独立标签</th><th>预测为正</th><th>预测为负</th></tr></thead><tbody id="matrixRows"></tbody></table>
+            </div>
+          </section>
+          <section class="panel scope">
+            <div class="panel-h"><h3>评分范围</h3><span id="coverageLabel" class="tag"></span></div>
+            <div class="panel-b"><dl class="kv" id="reportScope"></dl>
+              <p class="scope-note" id="reportScopeNote"></p>
+            </div>
+          </section>
+        </div>
+        <section class="panel report-positions" id="reportPositions" hidden>
+          <div class="panel-h"><h3>按输入位置</h3></div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">位置</th><th scope="col">检出 / 正例</th><th scope="col">误报 / 负例</th></tr></thead>
+              <tbody id="reportRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section data-page="settings" aria-labelledby="settingsHeading" hidden>
+      <div class="page-heading"><h2 id="settingsHeading">环境与设置</h2></div>
+      <div class="settings-grid">
+        <div>
+          <section class="panel" id="authPanel">
+            <div class="panel-h"><h2>ARTEX 连接</h2><span class="tag" id="authTag">未连接</span></div>
+            <div class="panel-b" id="authBody"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-h"><h2>靶场</h2><span class="tag" id="labTag"></span></div>
+            <div class="panel-b"><div id="labList"></div></div>
+          </section>
+        </div>
+
+        <section class="panel">
+          <div class="panel-h"><h2>LLM 配置</h2><span class="tag" id="llmTag">未配置</span></div>
+          <div class="panel-b">
+            <div class="row">
+              <div class="field">
+                <label for="llmProvider">Provider</label>
+                <select id="llmProvider">
+                  <option value="anthropic">anthropic</option>
+                  <option value="openai">openai</option>
+                  <option value="openai-responses">openai-responses</option>
+                  <option value="gemini">gemini</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="llmModel">模型</label>
+                <input id="llmModel" placeholder="claude-sonnet-5-5">
+              </div>
+            </div>
+            <div class="field">
+              <label for="llmBase">Base URL（可选，兼容网关时填写）</label>
+              <input id="llmBase" placeholder="https://api.anthropic.com">
+            </div>
+            <div class="field">
+              <label for="llmKey">API Key</label>
+              <input id="llmKey" type="password" placeholder="留空则保留现有密钥">
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="llmEffort">思考等级</label>
+                <select id="llmEffort">
+                  <option value="">默认（不发送）</option>
+                  <option value="low">低</option>
+                  <option value="medium" selected>中</option>
+                  <option value="high">高</option>
+                  <option value="xhigh">极高</option>
+                  <option value="max">最高</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="llmThinking">思考开关</label>
+                <select id="llmThinking">
+                  <option value="">不发送</option>
+                  <option value="enabled">开启</option>
+                  <option value="disabled">关闭</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button class="primary" id="llmSave">保存配置</button>
+              <button id="llmTest">测试</button>
+            </div>
+            <div class="hint" id="llmHint">密钥只发给本机 ARTEX，不落盘到控制台。</div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script type="module" src="/dashboard-assets/js/app.js"></script>
+</body>
+</html>
