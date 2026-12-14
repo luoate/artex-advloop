@@ -10,6 +10,10 @@
 | DVWA | http://localhost:18081 | WSL 内 `php -S` + MariaDB 10.11 | 8082 |
 | Juice Shop | http://localhost:18083 | WSL 内 Node 18 + SQLite | 8083 |
 
+四个靶场的应用本体都在仓库 `labs/<lab>/app/` 中（SQLi-Labs、DVNA、DVWA 为源码，
+Juice Shop 为官方 release 应用目录），纳入 git 管理；运行时由 setup 脚本复制到
+WSL 的 `/opt/artex-labs/` 下（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
+
 ## 配置化与候选靶场
 
 所有靶场（含尚未接入的候选靶场）统一登记在 [`labs/catalog.json`](catalog.json)，
@@ -100,8 +104,11 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-juice-shop-native.sh"
 ```
 
-- 使用官方 v17.3.0 Linux release 包（已编译好的 `build/` 与 `node_modules`，无需 `npm install`，
-  避开 devDependencies 里的 GitHub git 依赖）；运行目录 `/opt/artex-labs/juice-shop`。
+- 应用本体在仓库 `labs/juice-shop/app/`（官方 v17.3.0 Linux release 包内容，已编译的 `build/`、
+  前端产物、TS 源码与种子数据；不含 `node_modules`）。
+- 脚本每次启动把 `labs/juice-shop/app/` rsync 到运行目录 `/opt/artex-labs/juice-shop`；
+  `node_modules` 复用已有运行目录或官方 release 解压目录（缺失时才下载 release 包），
+  避开 devDependencies 里的 GitHub git 依赖和 `npm install`。
 - release 的原生模块（`libxmljs`、`sqlite3`）按官方 Node 18 ABI 编译；脚本会自动把官方
   Node 18.20.4 安装到 `/opt/artex-labs/node18` 并用它启动（WSL 自带的 node 18.19.1 ABI 不匹配）。
 - `labs/juice-shop/gt-prepend.js` 用 `node -r` 预加载：

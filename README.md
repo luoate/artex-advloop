@@ -74,6 +74,9 @@ Docker Hub 镜像层下载在本机长期 ~30KB/s，无法拉取靶场镜像，�
 | DVWA | http://localhost:18081 | `scripts/setup-dvwa-native.sh all` | 8082 |
 | Juice Shop | http://localhost:18083 | `scripts/setup-juice-shop-native.sh` | 8083 |
 
+各靶场的应用本体都放在仓库 `labs/<lab>/app/` 中；setup 脚本负责把它们同步/复制到 WSL 的
+`/opt/artex-labs/` 运行（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
+
 ```powershell
 wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-sqli-labs-native.sh"
 wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvna-native.sh"

