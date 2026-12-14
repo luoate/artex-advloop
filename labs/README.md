@@ -1,6 +1,6 @@
 # 靶场
 
-四个已接入的靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB/SQLite），不依赖 Docker 镜像：
+五个已接入的靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB/SQLite），不依赖 Docker 镜像：
 本机到 Docker Hub 的层下载长期停在 ~30KB/s，镜像拉取不可用。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
@@ -9,8 +9,9 @@
 | DVNA | http://localhost:18082 | WSL 内 Node 18 + MariaDB 10.11 | 8081 |
 | DVWA | http://localhost:18081 | WSL 内 `php -S` + MariaDB 10.11 | 8082 |
 | Juice Shop | http://localhost:18083 | WSL 内 Node 18 + SQLite | 8083 |
+| bWAPP | http://localhost:18084 | WSL 内 `php -S` + MariaDB 10.11 | 8084 |
 
-四个靶场的应用本体都在仓库 `labs/<lab>/app/` 中（SQLi-Labs、DVNA、DVWA 为源码，
+五个靶场的应用本体都在仓库 `labs/<lab>/app/` 中（SQLi-Labs、DVNA、DVWA、bWAPP 为源码，
 Juice Shop 为官方 release 应用目录），纳入 git 管理；运行时由 setup 脚本复制到
 WSL 的 `/opt/artex-labs/` 下（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
 
@@ -123,6 +124,25 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
   注意原文有两层括号，curated payload 里用 `'))-- ` 闭合）。
 - 基线 `q=apple`；`labs/juice-shop/payloads.jsonl` 预置 boolean / union / error / stacked / time 样本。
 - 重启会清空 SQLite 库并重新初始化种子数据。
+
+## bWAPP（PHP + MySQL，场景丰富）
+
+```powershell
+wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-bwapp-native.sh"
+```
+
+- 源码在 `labs/bwapp/app/`（raesene/bWAPP master 的 `app/`），仓库内 `admin/settings.php` 已指向本地库
+  `127.0.0.1` / `bwapp` / `bwapp` / `bWAPP`；setup 脚本首次启动时调用 `install.php?install=yes` 建库建表。
+- 真值埋点复用 SQLi-Labs 的 `labs/sqli-labs/gt-prepend.php`（通过 `labs/bwapp/gt-prepend.php` 加载）：
+  提供 PHP 8 已移除的 `mysql_*` 兼容层，并在每个连接上执行 `SET @gt_req='<X-GT-Request-ID>'`，
+  SQL 直接进入共享的 `labs/sqli-labs/gt/general.log`。同时关闭 PHP 8.1+ 的 mysqli 异常模式，
+  与 bWAPP 原有的 `false`/`mysql_error()` 处理方式一致。
+- `sqli_1.php` 的 GET 参数 `title` 拼进 `SELECT * FROM movies WHERE title LIKE '%<title>%'`；
+  基线 `title=Iron&action=search`，`labs/bwapp/payloads.jsonl` 预置 boolean / union / error /
+  stacked / time 样本（`Iron%' ...` 保证查询命中行，`SLEEP(2)` 可被测量到）。
+- 默认账号 `bee / bug`（低安全级别 `security_level=0`），setup 脚本登录后把
+  `PHPSESSID` + `security_level` 写入 `labs/bwapp/session.json`（运行时会话，已忽略提交）；
+  会话过期后重新执行 setup 脚本刷新。
 
 ## 日志与排查
 

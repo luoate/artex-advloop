@@ -105,6 +105,7 @@ GATEWAY_URLS = {
     "dvna": os.getenv("GATEWAY_URL_DVNA", "http://127.0.0.1:8081"),
     "dvwa": os.getenv("GATEWAY_URL_DVWA", "http://127.0.0.1:8082"),
     "juice-shop": os.getenv("GATEWAY_URL_JUICE_SHOP", "http://127.0.0.1:8083"),
+    "bwapp": os.getenv("GATEWAY_URL_BWAPP", "http://127.0.0.1:8084"),
 }
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
@@ -137,6 +138,13 @@ LAB_PROFILES: dict[str, dict] = {
         "session": "",
         "path": "/rest/products/search",
         "goal": "对商品搜索接口 /rest/products/search?q=（SQLite 数据库）持续尝试 SQL 注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+    },
+    "bwapp": {
+        "baselines": "labs/bwapp/baselines.json",
+        "payloads": "labs/bwapp/payloads.jsonl",
+        "session": "labs/bwapp/session.json",
+        "path": "/sqli_1.php",
+        "goal": "登录后对 bWAPP SQL Injection (GET/Search) 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
     },
     "dvwa": {
         "goal": "登录后对 DVWA SQL Injection 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
@@ -1469,9 +1477,9 @@ async def start_campaign(request: Request) -> dict:
         provider = GeneralLogProvider(str(ROOT / GT_LOG), baseline_path=baseline_file)
     baselines = _baseline_specs(lab_id, security_level)
     if not any(spec.get("path") == path for spec in baselines):
-        method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop") else "POST"
-        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q"}[lab_id]
-        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple"}[lab_id]
+        method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
+        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title"}[lab_id]
+        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron"}[lab_id]
         spec = {"method": method, "path": path, "param": param, "benign": benign}
         if lab_id == "dvwa":
             spec["extra"] = {"Submit": "Submit"}

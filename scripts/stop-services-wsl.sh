@@ -8,11 +8,12 @@ status=0
 echo "Stopping detection gateways..."
 bash scripts/gateways.sh stop || status=1
 
-echo "Stopping SQLi-Labs, DVWA, DVNA, and Juice Shop..."
+echo "Stopping SQLi-Labs, DVWA, DVNA, Juice Shop, and bWAPP..."
 pkill -f '[p]hp -S 0.0.0.0:18080' 2>/dev/null || true
 pkill -f '[p]hp -S 0.0.0.0:18081' 2>/dev/null || true
 pkill -f '[n]ode -r ./gt-prepend.js server.js' 2>/dev/null || true
 pkill -f '[g]t-prepend.js build/app.js' 2>/dev/null || true
+pkill -f '[p]hp -S 0.0.0.0:18084' 2>/dev/null || true
 
 echo "Stopping project MariaDB..."
 service mariadb stop >/dev/null 2>&1 || true

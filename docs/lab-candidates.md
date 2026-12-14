@@ -1,6 +1,6 @@
 # 候选靶场清单与启用方式
 
-当前已接入的 SQLi-Labs、DVNA、DVWA 运行在 **MariaDB/MySQL** 上，语言以 PHP 和 Node.js 为主；
+当前已接入的 SQLi-Labs、DVNA、DVWA、bWAPP 运行在 **MariaDB/MySQL** 上，语言以 PHP 和 Node.js 为主；
 Juice Shop 已接入，补上 **SQLite + Sequelize ORM + 电商场景**。
 为了继续丰富「使用场景 × 后端数据库 × 语言/ORM」三个维度，下面按落地成本排序列出候选靶场。
 
@@ -11,7 +11,7 @@ Juice Shop 已接入，补上 **SQLite + Sequelize ORM + 电商场景**。
 | 靶场 | 语言 / 框架 | 后端数据库 | 典型场景 | 真值日志接入方式 | 优先级 |
 | --- | --- | --- | --- | --- | --- |
 | **OWASP Juice Shop**（已接入） | JavaScript / Express + Sequelize | **SQLite**（可切换 PostgreSQL） | 电商登录、搜索、商品接口、ORM 注入、越权、XSS/NoSQL 扩展 | Sequelize `logging` 回调逐条写 JSONL（已实现） | 1 |
-| **bWAPP** | PHP | MySQL / MariaDB | GET/POST/Cookie/Header 注入、盲注、二次注入、堆叠查询、编码绕过 | 复用现有 MariaDB `general_log` + `@gt_req`，几乎零适配成本 | 1 |
+| **bWAPP**（已接入） | PHP | MySQL / MariaDB | GET/POST/Cookie/Header 注入、盲注、二次注入、堆叠查询、编码绕过 | 复用现有 MariaDB `general_log` + `@gt_req`（已实现） | 1 |
 | **Django.nV** | Python / Django | **SQLite**（可换 PostgreSQL） | Django ORM raw SQL 注入，命令注入/文件读取等扩展 | `connection.execute_wrapper` 采集每条 SQL | 2 |
 | **OWASP Vulnado** | Java / Spring Boot | **PostgreSQL** | PostgreSQL 方言注入，命令注入/SSRF/XXE 扩展 | PostgreSQL `log_statement=all` 或 JDBC 代理 | 2 |
 | **OWASP WebGoat** | Java / Spring | **HSQLDB**（内嵌） | 课程式 SQLi 基础/盲注/高级，非 MySQL 方言 | 应用层埋点或 HSQLDB 日志 | 2 |
@@ -22,7 +22,7 @@ Juice Shop 已接入，补上 **SQLite + Sequelize ORM + 电商场景**。
 
 | 数据库 | 对应靶场 |
 | --- | --- |
-| MariaDB / MySQL | SQLi-Labs、DVNA、DVWA（已接入）、bWAPP（候选） |
+| MariaDB / MySQL | SQLi-Labs、DVNA、DVWA、bWAPP（已接入） |
 | SQLite | Juice Shop（已接入）、Django.nV（候选） |
 | PostgreSQL | Vulnado（候选）、Juice Shop（可切换） |
 | HSQLDB | WebGoat（候选） |
@@ -31,10 +31,8 @@ Juice Shop 已接入，补上 **SQLite + Sequelize ORM + 电商场景**。
 
 ### 选型建议
 
-1. **Juice Shop 已接入**（补齐语言生态、ORM（Sequelize）、SQLite 和真实电商场景）；
-   下一步建议接 **bWAPP**：
-   - bWAPP 与现有 PHP + MariaDB 栈一致，场景数量最多，接入成本最低。
-2. **再上 Vulnado 或 WebGoat**，补 PostgreSQL / HSQLDB 等非 MySQL 方言；
+1. **Juice Shop 与 bWAPP 已接入**（分别补齐 SQLite/ORM/电商场景与 PHP/MariaDB 丰富场景）；
+2. **下一步建议上 Vulnado 或 WebGoat**，补 PostgreSQL / HSQLDB 等非 MySQL 方言；
 3. **NodeGoat 可选**，用于把检测范围从 SQLi 扩展到 NoSQL 注入。
 
 暂不推荐 MSSQL / Oracle 靶场：缺少维护良好的轻量故意漏洞 Web 应用，且 WSL 原生安装资源占用大。
@@ -44,7 +42,7 @@ Mutillidae II 场景很多但体量大，bWAPP 的覆盖已足够。
 
 每接入一个新靶场，除了启动服务外还需要补齐三样东西，否则闭环不完整：
 
-1. **网关端口与上游**：当前 `scripts/gateways.sh` 按端口配置 8080/8081/8082/8083，新靶场需要新增端口与 upstream 配置；
+1. **网关端口与上游**：当前 `scripts/gateways.sh` 按端口配置 8080/8081/8082/8083/8084，新靶场需要新增端口与 upstream 配置；
 2. **基线文件**：在 `labs/<lab>/baselines.json` 准备正常请求与预期查询形状；
 3. **真值适配器**：MariaDB 走 `general_log + @gt_req`；PostgreSQL 用 `log_statement=all`；SQLite / Django / Sequelize 优先在驱动层挂钩子。
    优先选择能拿到逐请求 SQL 的靶场，否则真值判定需要重做。

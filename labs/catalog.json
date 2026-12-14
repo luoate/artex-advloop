@@ -93,9 +93,8 @@
     },
     "bwapp": {
       "name": "bWAPP",
-      "enabled": false,
-      "status": "candidate",
-      "priority": 1,
+      "enabled": true,
+      "status": "integrated",
       "kind": "native",
       "language": "PHP",
       "framework": "原生 PHP",
@@ -107,15 +106,15 @@
         "堆叠查询",
         "不同编码与绕过"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "truth": "复用 MariaDB general_log + @gt_req",
-      "setup": "复用现有 PHP + MariaDB 环境，建议端口 18084",
+      "gateway_port": 8084,
+      "upstream": "http://127.0.0.1:18084",
+      "health_url": "http://127.0.0.1:18084/login.php",
+      "start_cmd": "bash {wsl_root}/scripts/setup-bwapp-native.sh",
+      "stop_cmd": "pkill -f '[p]hp -S 0.0.0.0:18084'",
+      "truth": "MariaDB general_log + @gt_req（复用 SQLi-Labs mysql_* shim）",
+      "setup": "setup-bwapp-native.sh 自动建库、curl 登录 bee/bug 并保存会话",
       "docs": "https://github.com/raesene/bWAPP",
-      "notes": "100+ 漏洞场景，与现有 PHP+MariaDB 栈一致，接入成本最低"
+      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链"
     },
     "django-nv": {
       "name": "Django.nV",

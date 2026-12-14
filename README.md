@@ -5,7 +5,7 @@
 ```
 artex-advloop/
 ├─ artex/            # ARTEX 攻击框架部署（Docker Compose）
-├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA、Juice Shop 已接入）
+├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP 已接入）
 ├─ gateway/          # 检测网关（反向代理 + 归一化 + 规则/模型打分 + 录制）
 ├─ model_service/    # 本地模型推理服务（DistilBERT 特征 + SVM 分类器）
 ├─ groundtruth/      # 真值：MySQL general log 解析、SQL 结构对比、canary
@@ -21,7 +21,7 @@ artex-advloop/
 
 ## 一键启动（Windows）
 
-双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、SQLi-Labs、DVNA、DVWA、Juice Shop、检测网关和控制台，最后打开控制台页面。脚本会保留已在线的靶场，重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
+双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、检测网关和控制台，最后打开控制台页面。脚本会保留已在线的靶场，重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
 
 启动窗口会保持打开；输入 `STOP` 并回车会停止本项目的控制台、模型服务、网关、靶场、MariaDB 与 ARTEX 容器。直接点击窗口关闭按钮时，Windows 不会可靠地运行批处理清理步骤；这种情况下请再双击 `stop-artex-advloop.bat`。启动记录写入 `logs/startup.log`。
 
@@ -73,6 +73,7 @@ Docker Hub 镜像层下载在本机长期 ~30KB/s，无法拉取靶场镜像，�
 | DVNA | http://localhost:18082 | `scripts/setup-dvna-native.sh` | 8081 |
 | DVWA | http://localhost:18081 | `scripts/setup-dvwa-native.sh all` | 8082 |
 | Juice Shop | http://localhost:18083 | `scripts/setup-juice-shop-native.sh` | 8083 |
+| bWAPP | http://localhost:18084 | `scripts/setup-bwapp-native.sh` | 8084 |
 
 各靶场的应用本体都放在仓库 `labs/<lab>/app/` 中；setup 脚本负责把它们同步/复制到 WSL 的
 `/opt/artex-labs/` 运行（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
@@ -88,7 +89,8 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 - SQLi-Labs：`gt-prepend.php` 提供 `mysql_*` 兼容层与标记；
   DVNA：`gt-prepend.js` 包住 mysql2 的查询并标记；
   DVWA：改 `dvwaDatabaseConnect()` 一处加标记；
-  Juice Shop：包住 Sequelize 构造函数注入 `logging` 回调（同时过滤挑战检查产生的噪声 SQL）。
+  Juice Shop：包住 Sequelize 构造函数注入 `logging` 回调（同时过滤挑战检查产生的噪声 SQL）；
+  bWAPP：复用 SQLi-Labs 的 `gt-prepend.php`（PHP 8 `mysql_*` 兼容层 + 请求标记），与 SQLi-Labs/DVNA/DVWA 共用 general log。
 - 每个靶场一个网关端口，因为 ARTEX 用 IP 访问、Host 头无法选上游。
 - 细节见 [labs/README.md](labs/README.md)。
 
@@ -100,7 +102,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-四个网关端口（8080/8081/8082/8083）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
+五个网关端口（8080/8081/8082/8083/8084）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
 
 ```bash
 GATEWAY_MODE=block bash scripts/gateways.sh restart
@@ -188,9 +190,9 @@ dashboard/static/
    基线请求也由后端自动选择：优先用目标描述里写的 `/Less-N/`，否则用靶场默认接口；
    前端不再暴露基线路由，脚本调用 `POST /api/campaigns` 时仍可用 `path` 显式覆盖。
 4. **靶场面板**：列出已注册靶场及其在线状态，可一键启动/关闭。
-   四个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
+   五个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
    SQLi-Labs 用 `scripts/setup-sqli-labs-native.sh`，DVNA 用 `scripts/setup-dvna-native.sh`，
-   DVWA 用 `scripts/setup-dvwa-native.sh all`，Juice Shop 用 `scripts/setup-juice-shop-native.sh`；
+   DVWA 用 `scripts/setup-dvwa-native.sh all`，Juice Shop 用 `scripts/setup-juice-shop-native.sh`，bWAPP 用 `scripts/setup-bwapp-native.sh`；
    DVWA 由一个靶场配置提供 Low、Medium、High 三档实验。
 5. **看结果**：总览顶部可在最近 50 轮 campaign 之间切换（选项里带北京时间开始时间），下方统计、攻击家族、日志和历史都跟随所选轮次。
    「实验配置与状态」会显示开始时间、结束时间、耗时、状态、模式、靶场、目标、LLM 模型与思考等级、
@@ -259,7 +261,7 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 
 ## 当前状态
 
-已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA、Juice Shop 四个靶场原生运行；请求级真值
+已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP 五个靶场原生运行；请求级真值
 （查询结构 diff + 响应耗时；SQLite 靶场走 JSONL 查询日志）；网关录制与判定；回放、评估、变异；闭环 pipeline；
 ARTEX 任务自动化；浅色可视化控制台。
 

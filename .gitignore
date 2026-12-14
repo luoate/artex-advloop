@@ -24,6 +24,7 @@ labs/**/data/
 !labs/juice-shop/app/data/
 !labs/juice-shop/app/build/data/
 labs/dvwa/session-*.json
+labs/bwapp/session.json
 labs/**/gt/*.log
 labs/**/gt/*.jsonl
 labs/juice-shop/app/node_modules/
