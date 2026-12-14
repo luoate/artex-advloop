@@ -1,0 +1,3 @@
+[
+  {"method": "POST", "path": "/login", "param": "username", "benign": "rick", "json": true, "extra": {"password": "!GetSchwifty!"}}
+]

@@ -85,7 +85,7 @@ class ReplayHarness:
             content = urlencode({param: value, **(payload.get("extra") or {})})
         elif location in ("body-json", "body"):
             headers["content-type"] = "application/json"
-            content = json.dumps({param: value})
+            content = json.dumps({param: value, **(payload.get("extra") or {})})
         elif location == "header":
             headers[param] = value
         else:

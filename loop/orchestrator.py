@@ -56,12 +56,14 @@ def capture_baseline(
     extra_headers: dict[str, str] | None = None,
     extra_params: dict[str, str] | None = None,
     follow_up: dict | None = None,
+    json_body: bool = False,
 ) -> dict:
     """Send one normal request to learn the endpoint's SQL shape.
 
     POST baselines are sent as form bodies, which is how DVNA's login and
     search endpoints take their input. `extra_params` carries fixed fields the
     endpoint requires alongside the injected one (DVWA's Submit=Submit).
+    `json_body` sends the same fields as JSON (Vulnado's /login).
     """
     url = gateway_url.rstrip("/") + path
     # A dedicated controller user-agent keeps the baseline request from looking
@@ -72,6 +74,8 @@ def capture_baseline(
     with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
         if method.upper() == "GET":
             response = client.request(method, url, params=params)
+        elif json_body:
+            response = client.request(method, url, json=params)
         else:
             response = client.request(method, url, data=params)
     request_id = response.headers.get("x-gt-request-id", "")

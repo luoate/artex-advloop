@@ -33,7 +33,7 @@ function Stop-ProjectListeners([int[]]$Ports, [string]$ExpectedCommand) {
 Write-Log "开始停止 ARTEX AdvLoop 服务。"
 Write-Log "[1/3] 停止控制台与检测网关进程。"
 Stop-ProjectListeners -Ports @(8090, 8092) -ExpectedCommand "dashboard\.server"
-Stop-ProjectListeners -Ports @(8080, 8081, 8082, 8083, 8084) -ExpectedCommand "gateway\.proxy"
+Stop-ProjectListeners -Ports @(8080, 8081, 8082, 8083, 8084, 8085) -ExpectedCommand "gateway\.proxy"
 
 Write-Log "[2/3] 停止 SVM 推理服务。"
 $modelProject = Join-Path (Split-Path $root -Parent) "webdetect\Final-project-SQL-injection-pipeline"

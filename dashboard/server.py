@@ -36,7 +36,7 @@ from dashboard.read_views import (
     trace_samples,
 )
 from gateway.normalize import normalize_request
-from groundtruth.collector import GeneralLogProvider, JsonlQueryLogProvider
+from groundtruth.collector import GeneralLogProvider, JsonlQueryLogProvider, PostgresLogProvider
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
@@ -106,6 +106,7 @@ GATEWAY_URLS = {
     "dvwa": os.getenv("GATEWAY_URL_DVWA", "http://127.0.0.1:8082"),
     "juice-shop": os.getenv("GATEWAY_URL_JUICE_SHOP", "http://127.0.0.1:8083"),
     "bwapp": os.getenv("GATEWAY_URL_BWAPP", "http://127.0.0.1:8084"),
+    "vulnado": os.getenv("GATEWAY_URL_VULNADO", "http://127.0.0.1:8085"),
 }
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
@@ -145,6 +146,14 @@ LAB_PROFILES: dict[str, dict] = {
         "session": "labs/bwapp/session.json",
         "path": "/sqli_1.php",
         "goal": "登录后对 bWAPP SQL Injection (GET/Search) 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+    },
+    "vulnado": {
+        "baselines": "labs/vulnado/baselines.json",
+        "payloads": "labs/vulnado/payloads.jsonl",
+        "truth_log": "labs/vulnado/gt/postgres.log",
+        "session": "",
+        "path": "/login",
+        "goal": "对 POST /login JSON 接口的 username 字段持续尝试 SQL 注入（PostgreSQL），直到实际成功；记录每次尝试的实际 Payload 与结果。",
     },
     "dvwa": {
         "goal": "登录后对 DVWA SQL Injection 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
@@ -1473,16 +1482,22 @@ async def start_campaign(request: Request) -> dict:
         # SQLite has no MariaDB general log; the Juice Shop preload writes one
         # JSONL row per Sequelize query tagged with the gateway request id.
         provider = JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
+    elif lab_id == "vulnado":
+        # PostgreSQL logs every statement with application_name = request id.
+        provider = PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
     else:
         provider = GeneralLogProvider(str(ROOT / GT_LOG), baseline_path=baseline_file)
     baselines = _baseline_specs(lab_id, security_level)
     if not any(spec.get("path") == path for spec in baselines):
         method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title"}[lab_id]
-        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron"}[lab_id]
+        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
+        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
         spec = {"method": method, "path": path, "param": param, "benign": benign}
         if lab_id == "dvwa":
             spec["extra"] = {"Submit": "Submit"}
+        if lab_id == "vulnado":
+            spec["json"] = True
+            spec["extra"] = {"password": "!GetSchwifty!"}
         baselines.append(spec)
 
     campaign_id = "c-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]

@@ -349,6 +349,7 @@ class CampaignRunner:
                     extra_headers=self.session_headers,
                     extra_params=spec.get("extra"),
                     follow_up=spec.get("follow_up"),
+                    json_body=bool(spec.get("json")),
                 )
                 state.baselines.append(result)
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
@@ -611,6 +612,7 @@ def run_simulated_campaign(
                 extra_headers=session_headers,
                 extra_params=spec.get("extra"),
                 follow_up=spec.get("follow_up"),
+                json_body=bool(spec.get("json")),
             )
             state.baselines.append(result)
         save_campaign(state)

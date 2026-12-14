@@ -127,3 +127,34 @@ def test_jsonl_provider_settles_and_ignores_malformed_lines(tmp_path):
     provider.settle()
     assert provider.peek_sql("r-1") == ["SELECT 1"]
     assert provider.peek_sql("missing") == []
+
+
+POSTGRES_LOG = """\
+2026-12-14 21:39:38.307 CST [173272] [unknown] LOG:  execute <unnamed>: SET extra_float_digits = 3
+2026-12-14 21:39:38.308 CST [173272] PostgreSQL JDBC Driver LOG:  execute <unnamed>: SET application_name = 'r-base'
+2026-12-14 21:39:38.310 CST [173272] r-base LOG:  execute <unnamed>: select * from users where username = 'rick' limit 1
+2026-12-14 21:39:38.355 CST [173275] r-atk LOG:  execute <unnamed>: select * from users where username = 'rick' -- ' limit 1
+2026-12-14 21:40:01.178 CST [173539] r-err ERROR:  division by zero
+2026-12-14 21:40:01.178 CST [173539] r-err STATEMENT:  select * from users where username = 'rick' AND 1=(SELECT 1/0)-- ' limit 1
+2026-12-14 21:39:20.823 CST [172955] psql LOG:  statement: SELECT pg_rotate_logfile()
+"""
+
+
+def test_postgres_provider_maps_application_name_and_error_statements(tmp_path):
+    from groundtruth.collector import PostgresLogProvider
+
+    log = tmp_path / "postgres.log"
+    log.write_text(POSTGRES_LOG, encoding="utf-8")
+    baselines = tmp_path / "baselines.json"
+    key = endpoint_key("vulnado", "POST", "/login", ["username"])
+
+    provider = PostgresLogProvider(str(log), baseline_path=str(baselines))
+    baseline_sql = provider.capture_baseline(key, "r-base")
+    assert baseline_sql == "select * from users where username = 'rick' limit 1"
+    assert provider.peek_sql("psql") == []
+
+    truth = provider.verdict("r-atk", key=key)
+    assert truth.success and "query_struct_diff" in truth.evidence
+
+    error = provider.verdict("r-err", key=key)
+    assert error.success and "query_struct_diff" in error.evidence

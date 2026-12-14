@@ -338,3 +338,68 @@ class JsonlQueryLogProvider(GeneralLogProvider):
             return {}
         self._cache_key, self._cache = key, parsed
         return parsed
+
+
+# PostgreSQL stderr log with log_line_prefix '%m [%p] %a ' and
+# log_statement='all'. pgjdbc uses the extended protocol, so successful
+# statements appear as "LOG:  execute <unnamed>: ...", while statements that
+# fail server-side appear as "ERROR: ..." followed by "STATEMENT: ...".
+POSTGRES_LINE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+\S+\s+"
+    r"\[(?P<pid>\d+)\]\s+(?:(?P<app>\S+)\s+)?(?P<level>[A-Z]+):\s+(?P<rest>.*)$"
+)
+POSTGRES_SQL_RE = re.compile(
+    r"^(?:statement:\s+|execute\s+[^:]*:\s+)(?P<sql>.*)$"
+)
+
+
+class PostgresLogProvider(GeneralLogProvider):
+    """Per-request SQL from PostgreSQL's log_statement='all' log.
+
+    The Vulnado request filter sets application_name to the gateway request id
+    (X-GT-Request-ID); log_line_prefix '%a' attributes every statement line to
+    that request, so the same baseline/verdict flow as the MariaDB reader works.
+    """
+
+    def _load(self) -> dict[str, list[Statement]]:
+        try:
+            stat = os.stat(self.log_path)
+        except OSError:
+            return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        if key == self._cache_key:
+            return self._cache
+        parsed: dict[str, list[Statement]] = {}
+        try:
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
+                for raw in handle:
+                    line = raw.rstrip("\r\n")
+                    match = POSTGRES_LINE_RE.match(line)
+                    if not match:
+                        continue
+                    app = match.group("app") or ""
+                    if not app.startswith("r-"):
+                        continue
+                    level = match.group("level")
+                    rest = match.group("rest")
+                    sql = ""
+                    if level == "LOG":
+                        sql_match = POSTGRES_SQL_RE.match(rest)
+                        if sql_match:
+                            sql = sql_match.group("sql")
+                    elif level == "STATEMENT":
+                        sql = rest
+                    if not sql.strip():
+                        continue
+                    parsed.setdefault(app, []).append(
+                        Statement(
+                            timestamp=match.group("ts"),
+                            thread_id=app,
+                            command="Query",
+                            sql=sql,
+                        )
+                    )
+        except OSError:
+            return {}
+        self._cache_key, self._cache = key, parsed
+        return parsed

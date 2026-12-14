@@ -145,13 +145,14 @@ try {
     Write-Log "没有 artex\.env，跳过 ARTEX。"
   }
 
-  Write-Log "[2/6] 启动 SQLi-Labs、DVNA、DVWA、Juice Shop 与 bWAPP。"
+  Write-Log "[2/6] 启动 SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP 与 Vulnado。"
   $labs = @(
     @{ Name = "SQLi-Labs"; Url = "http://127.0.0.1:18080/Less-1/"; Script = "scripts/setup-sqli-labs-native.sh"; Args = "" },
     @{ Name = "DVNA"; Url = "http://127.0.0.1:18082/login"; Script = "scripts/setup-dvna-native.sh"; Args = "" },
     @{ Name = "DVWA"; Url = "http://127.0.0.1:18081/login.php"; Script = "scripts/setup-dvwa-native.sh"; Args = " all" },
     @{ Name = "Juice Shop"; Url = "http://127.0.0.1:18083/rest/products/search?q=apple"; Script = "scripts/setup-juice-shop-native.sh"; Args = "" },
-    @{ Name = "bWAPP"; Url = "http://127.0.0.1:18084/login.php"; Script = "scripts/setup-bwapp-native.sh"; Args = "" }
+    @{ Name = "bWAPP"; Url = "http://127.0.0.1:18084/login.php"; Script = "scripts/setup-bwapp-native.sh"; Args = "" },
+    @{ Name = "Vulnado"; Url = "http://127.0.0.1:18085/login"; Script = "scripts/setup-vulnado-native.sh"; Args = "" }
   )
   foreach ($lab in $labs) {
     if (Test-Endpoint $lab.Url) {
@@ -200,7 +201,7 @@ try {
     }
   }
 
-  Write-Log "[4/6] 重启五个检测网关。"
+  Write-Log "[4/6] 重启六个检测网关。"
   $modelUrl = if ($detector -eq "model") { "http://127.0.0.1:8091" } else { "" }
   $gatewayAssignments = @(
     "GATEWAY_MODE=$(Quote-Bash $mode)",

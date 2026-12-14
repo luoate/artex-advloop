@@ -10,7 +10,7 @@ let loading = false;
 let applying = false;
 let dirty = false;
 
-const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP" };
+const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP", vulnado: "OWASP Vulnado" };
 
 function renderGateways(gateways = {}) {
   const host = $("detectorGatewayStatuses");

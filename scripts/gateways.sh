@@ -34,6 +34,7 @@ port_config() {
     8082) printf '%s\n' "0.0.0.0|dvwa=http://127.0.0.1:18081|http://127.0.0.1:18081" ;;
     8083) printf '%s\n' "0.0.0.0|juice-shop=http://127.0.0.1:18083|http://127.0.0.1:18083" ;;
     8084) printf '%s\n' "0.0.0.0|bwapp=http://127.0.0.1:18084|http://127.0.0.1:18084" ;;
+    8085) printf '%s\n' "0.0.0.0|vulnado=http://127.0.0.1:18085|http://127.0.0.1:18085" ;;
     *) echo "unsupported gateway port: $1" >&2; return 1 ;;
   esac
 }
@@ -107,18 +108,18 @@ health_port() {
 
 case "${1:-status}" in
   start)
-    for port in 8080 8081 8082 8083 8084; do start_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085; do start_port "$port"; done
     ;;
   stop)
-    for port in 8080 8081 8082 8083 8084; do stop_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085; do stop_port "$port"; done
     ;;
   restart)
-    for port in 8080 8081 8082 8083 8084; do stop_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085; do stop_port "$port"; done
     sleep 1
-    for port in 8080 8081 8082 8083 8084; do start_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085; do start_port "$port"; done
     ;;
   status)
-    for port in 8080 8081 8082 8083 8084; do health_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085; do health_port "$port"; done
     ;;
   *)
     echo "usage: GATEWAY_MODE=observe|block $0 {start|stop|restart|status}" >&2

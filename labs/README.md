@@ -1,6 +1,6 @@
 # 靶场
 
-五个已接入的靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB/SQLite），不依赖 Docker 镜像：
+六个已接入的靶场都以 **WSL 原生方式**运行（PHP/Node/Java + MariaDB/SQLite/PostgreSQL），不依赖 Docker 镜像：
 本机到 Docker Hub 的层下载长期停在 ~30KB/s，镜像拉取不可用。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
@@ -10,8 +10,9 @@
 | DVWA | http://localhost:18081 | WSL 内 `php -S` + MariaDB 10.11 | 8082 |
 | Juice Shop | http://localhost:18083 | WSL 内 Node 18 + SQLite | 8083 |
 | bWAPP | http://localhost:18084 | WSL 内 `php -S` + MariaDB 10.11 | 8084 |
+| Vulnado | http://localhost:18085 | WSL 内 Java 11 + Spring Boot + PostgreSQL 16 | 8085 |
 
-五个靶场的应用本体都在仓库 `labs/<lab>/app/` 中（SQLi-Labs、DVNA、DVWA、bWAPP 为源码，
+六个靶场的应用本体都在仓库 `labs/<lab>/app/` 中（SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado 为源码，
 Juice Shop 为官方 release 应用目录），纳入 git 管理；运行时由 setup 脚本复制到
 WSL 的 `/opt/artex-labs/` 下（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
 
@@ -143,6 +144,28 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 - 默认账号 `bee / bug`（低安全级别 `security_level=0`），setup 脚本登录后把
   `PHPSESSID` + `security_level` 写入 `labs/bwapp/session.json`（运行时会话，已忽略提交）；
   会话过期后重新执行 setup 脚本刷新。
+
+## Vulnado（Java + Spring Boot + PostgreSQL）
+
+```powershell
+wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-vulnado-native.sh"
+```
+
+- 源码在 `labs/vulnado/app/`（ScaleSec/vulnado，Java 8 工程，用 JDK 11 + Maven 在 WSL 的
+  `/opt/artex-labs/vulnado-build` 编译，不在 `/mnt/c` 上编译；`target/` 不提交）。
+- 脚本会检查并安装 `openjdk-11-jdk maven postgresql`，配置 PostgreSQL 16 的
+  `log_statement='all'`、`log_line_prefix='%m [%p] %a '`，日志写到 `labs/vulnado/gt/postgres.log`
+  （`logging_collector=on`，脚本启动时会 rotate/truncate）。
+- 应用层新增 `GtRequestFilter` 并修改 `Postgres.connection()`：从 `X-GT-Request-ID` 取请求 id，
+  建立 JDBC 连接后执行 `SET application_name='<request_id>'`；`groundtruth.collector.PostgresLogProvider`
+  按日志前缀里的 application_name 把 `execute <unnamed>:` / `ERROR + STATEMENT:` 行归属到请求。
+- 注入点：`POST /login`（JSON body），`username` 拼进
+  `select * from users where username = '<username>' limit 1`（PostgreSQL 方言）；
+  基线 `{"username":"rick","password":"!GetSchwifty!"}`。`baselines.json` 里 `json: true` 让
+  基线请求发 JSON，`payloads.jsonl` 的 `location: body-json` 配合 `extra.password` 固定密码字段。
+- 应用启动时 `Postgres.setup()` 会重建 users/comments 种子数据（rick/alice/bob/eve/admin）。
+- 真值样本覆盖 boolean / union / error / stacked / time；`pg_sleep(2)` 实测约 2 秒并产出
+  `time_based`，`SELECT 1/0` 走 `ERROR + STATEMENT` 日志产出 `query_struct_diff`。
 
 ## 日志与排查
 

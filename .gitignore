@@ -28,6 +28,7 @@ labs/bwapp/session.json
 labs/**/gt/*.log
 labs/**/gt/*.jsonl
 labs/juice-shop/app/node_modules/
+labs/vulnado/app/target/
 
 # 运行期归档
 reports/campaigns/

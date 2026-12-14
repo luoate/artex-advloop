@@ -141,9 +141,8 @@
     },
     "vulnado": {
       "name": "OWASP Vulnado",
-      "enabled": false,
-      "status": "candidate",
-      "priority": 2,
+      "enabled": true,
+      "status": "integrated",
       "kind": "native",
       "language": "Java",
       "framework": "Spring Boot",
@@ -152,15 +151,15 @@
         "PostgreSQL 方言注入",
         "命令注入/SSRF/XXE 扩展场景"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "truth": "PostgreSQL log_statement=all 或 JDBC 代理",
-      "setup": "需要 JDK 与 PostgreSQL，建议端口 18086",
+      "gateway_port": 8085,
+      "upstream": "http://127.0.0.1:18085",
+      "health_url": "http://127.0.0.1:18085/login",
+      "start_cmd": "bash {wsl_root}/scripts/setup-vulnado-native.sh",
+      "stop_cmd": "pkill -f '[v]ulnado-0.0.1-SNAPSHOT.jar' ; service postgresql stop",
+      "truth": "PostgreSQL log_statement=all + application_name 关联请求",
+      "setup": "setup-vulnado-native.sh 安装 JDK 11/Maven/PostgreSQL、编译并启动",
       "docs": "https://github.com/OWASP/vulnado",
-      "notes": "补齐 PostgreSQL 数据库维度；需要 JDK"
+      "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），补齐 PostgreSQL 方言"
     },
     "webgoat": {
       "name": "OWASP WebGoat",
