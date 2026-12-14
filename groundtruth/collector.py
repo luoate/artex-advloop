@@ -86,8 +86,14 @@ def analyze(
         baseline_norm = {normalize_sql(sql) for sql in baseline_sqls}
         if any(normalize_sql(sql) not in baseline_norm for sql in observed_sqls):
             evidence.append("query_struct_diff")
-
-    if any(WRITE_RE.search(sql) for sql in observed_sqls):
+        # A write the endpoint normally performs (registration, password reset)
+        # is not an injection. Only a write outside the baseline set signals a
+        # side effect; without a baseline we cannot tell, so keep the old rule.
+        unexpected_writes = [sql for sql in observed_sqls
+                             if WRITE_RE.search(sql) and normalize_sql(sql) not in baseline_norm]
+    else:
+        unexpected_writes = [sql for sql in observed_sqls if WRITE_RE.search(sql)]
+    if unexpected_writes:
         evidence.append("side_effect")
 
     if canary_secret:
@@ -181,6 +187,21 @@ class GeneralLogProvider:
         if baseline_path and os.path.exists(baseline_path):
             with open(baseline_path, "r", encoding="utf-8") as handle:
                 self._baselines = json.load(handle)
+        # The general log grows into megabytes; re-parsing it on every poll made
+        # evaluation quadratic. Cache the parse keyed by its mtime and size.
+        self._cache_key: tuple[int, int] | None = None
+        self._cache: dict[str, list[Statement]] = {}
+        # Set once the run's traffic has stopped, so a missing request is
+        # conclusive instead of waiting out the full poll timeout.
+        self.settled = False
+
+    def refresh(self) -> None:
+        self._load()
+
+    def settle(self) -> dict[str, list[Statement]]:
+        """Freeze the log: from here on a missing request is simply not there."""
+        self.settled = True
+        return self._load()
 
     def _save_baselines(self) -> None:
         if not self.baseline_path:
@@ -198,7 +219,8 @@ class GeneralLogProvider:
         return {}
 
     def has_baseline(self, key: str) -> bool:
-        return key in self._baselines
+        value = self._baselines.get(key)
+        return bool(value and value.get("sqls"))
 
     def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
         """Return the request's data queries without storing them."""
@@ -244,6 +266,8 @@ class GeneralLogProvider:
         )
 
     def _wait_for(self, request_id: str, timeout_s: float) -> list[Statement]:
+        if self.settled:
+            return self._load().get(request_id, [])
         deadline = time.monotonic() + timeout_s
         while True:
             grouped = self._load()
@@ -252,7 +276,65 @@ class GeneralLogProvider:
             time.sleep(0.2)
 
     def _load(self) -> dict[str, list[Statement]]:
-        if not os.path.exists(self.log_path):
+        try:
+            stat = os.stat(self.log_path)
+        except OSError:
             return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        if key == self._cache_key:
+            return self._cache
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
-            return group_by_request(parse_general_log(handle))
+            parsed = group_by_request(parse_general_log(handle))
+        self._cache_key, self._cache = key, parsed
+        return parsed
+
+
+class JsonlQueryLogProvider(GeneralLogProvider):
+    """Per-request SQL log written by the lab's own instrumentation.
+
+    Used by targets whose database does not offer a MySQL-style general log
+    (Juice Shop on SQLite): one JSON object per executed query, e.g.
+    ``{"request_id": "r-...", "sql": "SELECT ...", "timestamp": "..."}``.
+    A request's statements are compared against its baseline exactly like the
+    general-log provider.
+    """
+
+    def _load(self) -> dict[str, list[Statement]]:
+        try:
+            stat = os.stat(self.log_path)
+        except OSError:
+            return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        if key == self._cache_key:
+            return self._cache
+        parsed: dict[str, list[Statement]] = {}
+        try:
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    request_id = row.get("request_id")
+                    sql = row.get("sql")
+                    if not isinstance(request_id, str) or not request_id.strip():
+                        continue
+                    if not isinstance(sql, str) or not sql.strip():
+                        continue
+                    parsed.setdefault(request_id, []).append(
+                        Statement(
+                            timestamp=str(row.get("timestamp") or ""),
+                            thread_id=request_id,
+                            command="Query",
+                            sql=sql,
+                        )
+                    )
+        except OSError:
+            return {}
+        self._cache_key, self._cache = key, parsed
+        return parsed

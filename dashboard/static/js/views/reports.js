@@ -1,10 +1,12 @@
 import { api } from "../core/api.js";
 import { $, count, el, metricTile, percent, selectOptions, text } from "../core/dom.js";
+import * as datasets from "./datasets.js";
 
 export const id = "reports";
 
 let reports = [];
 let loading = false;
+let activeTab = "metrics";
 const positions = {
   query: "Query", "body-form": "表单", "body-json": "JSON", body: "请求正文",
   header: "请求头", no_candidates: "无候选项",
@@ -103,11 +105,27 @@ async function loadReports() {
   }
 }
 
+function setTab(tab) {
+  activeTab = tab;
+  const showingDatasets = tab === "datasets";
+  $("reportPane").hidden = showingDatasets;
+  $("datasetPane").hidden = !showingDatasets;
+  $("reportSelect").closest("label").hidden = showingDatasets;
+  $("metricsTab").setAttribute("aria-selected", String(!showingDatasets));
+  $("datasetTab").setAttribute("aria-selected", String(showingDatasets));
+  if (showingDatasets) datasets.onShow();
+  else loadReports();
+}
+
 export function init() {
+  datasets.init();
   $("reportSelect").addEventListener("change", renderReport);
   $("reportRetry").addEventListener("click", loadReports);
+  $("metricsTab").addEventListener("click", () => setTab("metrics"));
+  $("datasetTab").addEventListener("click", () => setTab("datasets"));
 }
 
 export function onShow() {
-  loadReports();
+  if (activeTab === "datasets") datasets.onShow();
+  else loadReports();
 }

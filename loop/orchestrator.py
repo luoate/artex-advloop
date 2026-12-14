@@ -55,6 +55,7 @@ def capture_baseline(
     provider: GroundTruthProvider,
     extra_headers: dict[str, str] | None = None,
     extra_params: dict[str, str] | None = None,
+    follow_up: dict | None = None,
 ) -> dict:
     """Send one normal request to learn the endpoint's SQL shape.
 
@@ -63,7 +64,10 @@ def capture_baseline(
     endpoint requires alongside the injected one (DVWA's Submit=Submit).
     """
     url = gateway_url.rstrip("/") + path
-    headers = {"host": f"{lab_id}.lab.local", **(extra_headers or {})}
+    # A dedicated controller user-agent keeps the baseline request from looking
+    # like a scanner/client to the model detector (httpx's default UA was
+    # classified as SQLi). It matches the replay harness's explicit UA style.
+    headers = {"host": f"{lab_id}.lab.local", "user-agent": "artex-baseline", **(extra_headers or {})}
     params = {param: benign, **(extra_params or {})}
     with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
         if method.upper() == "GET":
@@ -72,9 +76,25 @@ def capture_baseline(
             response = client.request(method, url, data=params)
     request_id = response.headers.get("x-gt-request-id", "")
     observed_ms = response.elapsed.total_seconds() * 1000
+    follow_up_status = None
+    if follow_up:
+        follow_method = (follow_up.get("method") or "GET").upper()
+        follow_path = follow_up.get("path") or "/"
+        follow_url = gateway_url.rstrip("/") + follow_path
+        follow_params = follow_up.get("params") or None
+        with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
+            follow_response = client.request(follow_method, follow_url, params=follow_params)
+        follow_up_status = follow_response.status_code
+        observed_ms += follow_response.elapsed.total_seconds() * 1000
     key = endpoint_key(lab_id, method, path, [param])
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
-    return {"key": key, "request_id": request_id, "baseline_sql": sql, "status": response.status_code}
+    return {
+        "key": key,
+        "request_id": request_id,
+        "baseline_sql": sql,
+        "status": response.status_code,
+        "follow_up_status": follow_up_status,
+    }
 
 
 def _blocked_response(sample: dict) -> bool:

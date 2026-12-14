@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import asdict
 
 import httpx
 
@@ -20,7 +21,7 @@ class RemoteModelDetector:
         self,
         base_url: str,
         *,
-        timeout_s: float = 0.05,
+        timeout_s: float = 3.0,
         threshold: float = 0.5,
         version: str = "unknown",
     ):
@@ -31,7 +32,7 @@ class RemoteModelDetector:
         self._client: httpx.Client | None = None
 
     def warmup(self) -> None:
-        self._client = httpx.Client(timeout=self.timeout_s)
+        self._client = httpx.Client(timeout=self.timeout_s, trust_env=False)
 
     def detect(self, req: NormalizedRequest) -> DetectionResult:
         if self._client is None:
@@ -42,15 +43,9 @@ class RemoteModelDetector:
         payload = {
             "request": {
                 "request_id": req.request_id,
-                "campaign_id": req.campaign_id,
-                "lab_id": req.lab_id,
                 "method": req.method,
-                "host": req.host,
                 "path": req.path,
-                "query": req.query,
-                "headers": req.headers,
-                "body_b64": __import__("base64").b64encode(req.body).decode(),
-                "candidates": [candidate.__dict__ for candidate in req.candidates],
+                "candidates": [asdict(candidate) for candidate in req.candidates],
             },
             "options": {"threshold": self.threshold, "return_features": True},
         }

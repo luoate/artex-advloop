@@ -1,6 +1,6 @@
 # 靶场
 
-三个靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB），不依赖 Docker 镜像：
+四个已接入的靶场都以 **WSL 原生方式**运行（PHP/Node + MariaDB/SQLite），不依赖 Docker 镜像：
 本机到 Docker Hub 的层下载长期停在 ~30KB/s，镜像拉取不可用。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
@@ -8,6 +8,20 @@
 | SQLi-Labs | http://localhost:18080 | WSL 内 `php -S` + MariaDB 10.11 | 8080 |
 | DVNA | http://localhost:18082 | WSL 内 Node 18 + MariaDB 10.11 | 8081 |
 | DVWA | http://localhost:18081 | WSL 内 `php -S` + MariaDB 10.11 | 8082 |
+| Juice Shop | http://localhost:18083 | WSL 内 Node 18 + SQLite | 8083 |
+
+## 配置化与候选靶场
+
+所有靶场（含尚未接入的候选靶场）统一登记在 [`labs/catalog.json`](catalog.json)，
+每条记录包含 `enabled`、技术栈、数据库、场景、网关端口与真值接入方式。
+候选靶场默认 `"enabled": false`，在做对应实验时再启用：
+
+- 控制台「环境与设置 → 候选靶场」点击「启用/关闭」（状态保存在 `.local/labs.json`）；
+- 或临时设置环境变量 `LABS_ENABLED="juice-shop,bwapp"`（只影响本次进程）；
+- 或修改 `labs/catalog.json` 中的 `"enabled": true` 后重启控制台。
+
+候选靶场推荐清单、数据库多样性与接入步骤见
+[`docs/lab-candidates.md`](../docs/lab-candidates.md)。
 
 每个靶场一个网关端口：ARTEX 通过 IP 访问靶场，Host 头无法用来选上游，
 所以用端口区分，避免串流。
@@ -63,20 +77,45 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 ## DVWA（PHP + MySQL，难度阶梯）
 
 ```powershell
-wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvwa-native.sh low"
-wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvwa-native.sh medium"
+wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvwa-native.sh all"
 ```
 
 - 源码在 `labs/dvwa/app/`（`digininja/DVWA`，官方镜像已不可用）。
-- 脚本会建库、跑 `setup.php`、登录 `admin/password`，并把 session cookie 写到
-  `labs/dvwa/session-<level>.json`（每个难度一份，互不覆盖）。
+- 脚本首次启动时建库，之后保留已有 DVWA 数据；登录 `admin/password` 后把同一登录会话和不同的 security cookie 写到
+  `labs/dvwa/session-low.json`、`session-medium.json`、`session-high.json`。
   PHPSESSID 会过期；过期后重新执行 setup 脚本或重新登录刷新会话，再跑自动化 campaign。
 - 真值埋点改在 `dvwaDatabaseConnect()` 一处，连上后执行 `SET @gt_req`。
 - 注入点 `GET /vulnerabilities/sqli/?id=...&Submit=Submit`（low）；
   medium 档页面改为 POST、且引号被转义，用数字型 payload，
-  控制台里选 `dvwa-medium` 这个 profile。
+  控制台里在 DVWA 下拉中选择难度。
+- High 档通过 `POST /vulnerabilities/sqli/session-input.php` 把输入写进 PHP session，随后访问
+  `GET /vulnerabilities/sqli/` 执行查询。靶场埋点会把后续 SQL 归属到前一条 session-input 请求，
+  基线和固定样本回放也会按这两个请求的顺序运行。
 - 注入 SQL 与另一条 `SELECT COUNT(*)` 同页出现，所以基线按"整页查询集合"比对，
   不会把 COUNT 误当注入。
+
+## Juice Shop（Node + SQLite，ORM/原生查询）
+
+```powershell
+wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-juice-shop-native.sh"
+```
+
+- 使用官方 v17.3.0 Linux release 包（已编译好的 `build/` 与 `node_modules`，无需 `npm install`，
+  避开 devDependencies 里的 GitHub git 依赖）；运行目录 `/opt/artex-labs/juice-shop`。
+- release 的原生模块（`libxmljs`、`sqlite3`）按官方 Node 18 ABI 编译；脚本会自动把官方
+  Node 18.20.4 安装到 `/opt/artex-labs/node18` 并用它启动（WSL 自带的 node 18.19.1 ABI 不匹配）。
+- `labs/juice-shop/gt-prepend.js` 用 `node -r` 预加载：
+  - 从 `X-GT-Request-ID` 取请求 id，用 `AsyncLocalStorage` 贯穿 express 路由；
+  - 包装 Sequelize 构造函数注入 `logging` 回调，把每条 SQL 以 JSONL 追加到
+    `labs/juice-shop/gt/queries.jsonl`（字段 `request_id` / `sql` / `timestamp`），
+    由 `groundtruth.collector.JsonlQueryLogProvider` 读取；
+  - 跳过 SQLite 事务/schema 管道语句，以及 Juice Shop 全局挑战检查中间件产生的噪声查询，
+    保证正常请求与注入请求的查询集合只反映接口本身。
+- 注入点：`GET /rest/products/search?q=`，`q` 直接拼进
+  `SELECT * FROM Products WHERE ((name LIKE '%<q>%' ...))`（SQLite 语法，注释用 `-- `，
+  注意原文有两层括号，curated payload 里用 `'))-- ` 闭合）。
+- 基线 `q=apple`；`labs/juice-shop/payloads.jsonl` 预置 boolean / union / error / stacked / time 样本。
+- 重启会清空 SQLite 库并重新初始化种子数据。
 
 ## 日志与排查
 

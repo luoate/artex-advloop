@@ -122,3 +122,18 @@ def test_wait_terminal_honours_stop_event(monkeypatch):
     result = client.wait_terminal("1", timeout_s=5, interval_s=0, stop_event=event)
     assert result["status"] == "stopped_by_user"
     assert paused == [(["1"], "pause")]
+
+
+def test_add_goal_posts_human_goal():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"id": "9", "text": "继续测试"})
+
+    client = _client(handler)
+    client._token = "tok"
+    client.add_goal("42", "继续测试", vulnclass="sqli")
+    assert seen["path"] == "/api/tasks/42/goals"
+    assert seen["body"] == {"text": "继续测试", "vulnclass": "sqli"}

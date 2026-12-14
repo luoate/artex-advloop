@@ -31,13 +31,113 @@ def test_review_index_uses_only_local_metadata(archive, monkeypatch):
     client, write = archive
     write([{"request_id": "r-1"}])
     campaign = {"campaign_id": "c-a", "stage": "done", "records_captured": 1,
-                "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1}}
+                "task_id": "7", "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1}}
     monkeypatch.setattr(server, "list_campaigns", lambda _: [campaign])
     monkeypatch.setattr(server, "_ensure_session", lambda: pytest.fail("must not contact remote services"))
     response = client.get("/api/review-index")
     assert response.status_code == 200
     assert "private" not in response.text and "metrics" not in response.text
+    # The console graph needs task_id, but unrelated archive fields stay out.
+    assert response.json()["campaign"]["task_id"] == "7"
     assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
+
+
+def test_live_requests_only_show_detected_payload(archive, monkeypatch, tmp_path):
+    client, write = archive
+    write([])
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": "r-sqli", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
+         "method": "POST", "path": "/app/usersearch", "query": {},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "sqli", "score": 1.0}, "blocked": True},
+        {"request_id": "r-page", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:53+00:00",
+         "method": "GET", "path": "/learn", "query": {},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "benign", "score": 0.0},
+         "response": {"status": 200}, "blocked": False},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "done", "samples": 1,
+                                     "record_byte_offset": 0})
+    data = client.get("/api/campaigns/c-a/live-requests", params={"limit": 10}).json()
+    items = {row["request_id"]: row for row in data["items"]}
+    assert items["r-sqli"]["payload"]["raw"]
+    assert items["r-page"]["payload"]["raw"] == ""
+    assert items["r-page"]["gateway_action"] == "forwarded"
+
+
+def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypatch, tmp_path):
+    client, _write = archive
+    # No sample archive yet: the round is still running.
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": f"r-sqli-{n}", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
+         "method": "POST", "path": "/app/usersearch",
+         "headers": {"user-agent": "curl/7.88.1"},
+         "query": {"login": f"x' OR {n}=1-- "},
+         "detection": {"label": "sqli", "score": 1.0}, "blocked": n % 2 == 0}
+        for n in range(1, 4)
+    ] + [
+        {"request_id": "r-page", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:53+00:00",
+         "method": "GET", "path": "/learn", "query": {},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "benign", "score": 0.0},
+         "response": {"status": 200}, "blocked": False},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 0,
+                                     "record_byte_offset": 0})
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 2}).json()
+    assert data["source"] == "live"
+    # Default scope is payload-bearing requests only.
+    assert data["scope_total"] == 3
+    assert data["counts"]["all"] == 3
+    assert data["counts"]["detected"] == 3
+    assert data["counts"]["blocked"] == 1
+    assert data["counts"]["undetected"] == 0
+    assert data["matched"] == 3 and len(data["items"]) == 2
+    second = client.get("/api/campaigns/c-a/live-review", params={"limit": 2, "offset": 2}).json()
+    assert len(second["items"]) == 1
+    # Normal samples are still recorded and visible when explicitly requested.
+    everything = client.get("/api/campaigns/c-a/live-review",
+                            params={"limit": 10, "payload_only": 0}).json()
+    assert everything["scope_total"] == 4
+    assert everything["counts"]["undetected"] == 1
+    blocked = client.get("/api/campaigns/c-a/live-review",
+                         params={"limit": 10, "category": "blocked"}).json()
+    assert blocked["matched"] == 1 and blocked["items"][0]["request_id"] == "r-sqli-2"
+
+
+def test_live_review_uses_archive_when_finished(archive):
+    client, write = archive
+    rows = [
+        {"request_id": "r-hit", "request": {"method": "GET", "url": "http://example.test/?id=1"},
+         "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--"}, "labels": {"is_attack": True},
+         "detection": {"label": "sqli"}, "ground_truth": {"success": True}},
+        {"request_id": "r-miss", "request": {"method": "GET", "url": "http://example.test/?id=2"},
+         "payload": {"raw": "1' OR 2=2--", "decoded": "1' OR 2=2--"}, "labels": {"is_attack": True},
+         "detection": {"label": "benign"}, "ground_truth": {"success": True}},
+        {"request_id": "r-page", "request": {"method": "GET", "url": "http://example.test/"},
+         "payload": {"raw": ""}, "detection": {"label": "benign"},
+         "ground_truth": {"success": False}},
+    ]
+    write(rows)
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert data["source"] == "archive"
+    assert data["scope_total"] == 2
+    assert data["counts"]["detected"] == 1
+    assert {row["request_id"] for row in data["items"]} == {"r-hit", "r-miss"}
+    # The normal page load is archived too; it is simply "undetected".
+    everything = client.get("/api/campaigns/c-a/live-review",
+                            params={"limit": 10, "payload_only": 0}).json()
+    assert everything["scope_total"] == 3
+    assert everything["counts"]["undetected"] == 2
+    assert {row["request_id"] for row in everything["items"]} == {"r-hit", "r-miss", "r-page"}
 
 
 def test_review_resolves_old_rows_by_archive_and_request(archive):
@@ -154,15 +254,27 @@ def test_payload_scope_and_bypass_categories(archive):
             "detection": {"label": "benign"},
             "ground_truth": {"success": False},
         },
+        {
+            "request_id": "plain-value",
+            "payload": {"raw": "admin@example.com", "decoded": "admin@example.com"},
+            "detection": {"label": "benign"},
+            "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
+            "gateway": {"blocked": False, "server_status": 200},
+        },
     ])
     data = client.get(URL, params={"payload_only": 1}).json()
-    assert data["scope_total"] == 2
-    assert data["counts"]["all"] == 2
-    assert data["counts"]["undetected"] == 1
+    assert data["scope_total"] == 3
+    assert data["counts"]["all"] == 3
+    # "Undetected" is just the observed answer: the detector said benign and
+    # the request carried a payload. No bypass judgement is applied here.
+    assert data["counts"]["undetected"] == 2
     assert data["counts"]["detected"] == 1
-    assert {row["request_id"] for row in data["items"]} == {"bypass", "detected"}
+    assert {row["request_id"] for row in data["items"]} == {"bypass", "detected", "plain-value"}
+    plain = next(row for row in data["items"] if row["request_id"] == "plain-value")
+    assert plain["undetected"] is True
 
-    bypass = client.get(URL, params={"payload_only": 1, "category": "undetected"}).json()
-    assert bypass["matched"] == 1 and bypass["items"][0]["request_id"] == "bypass"
+    undetected = client.get(URL, params={"payload_only": 1, "category": "undetected"}).json()
+    assert undetected["matched"] == 2
+    assert {row["request_id"] for row in undetected["items"]} == {"bypass", "plain-value"}
     detected = client.get(URL, params={"payload_only": 1, "category": "detected"}).json()
     assert detected["matched"] == 1 and detected["items"][0]["request_id"] == "detected"

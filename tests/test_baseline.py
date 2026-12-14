@@ -53,3 +53,77 @@ def test_upstream_for_matches_first_label():
     )
     assert config.upstream_for("sqli-labs.lab.local") == "http://127.0.0.1:18080"
     assert config.upstream_for("sqli-labs:8080") == "http://127.0.0.1:18080"
+
+
+def test_settled_provider_answers_missing_request_without_waiting(tmp_path):
+    import time
+
+    log = tmp_path / "general.log"
+    log.write_text(LOG, encoding="utf-8")
+    provider = GeneralLogProvider(str(log))
+    provider.settle()
+
+    started = time.monotonic()
+    truth = provider.verdict("r-absent", timeout_s=5.0)
+    assert time.monotonic() - started < 1.0
+    assert truth.success is False
+
+
+def test_log_parse_is_cached_until_the_file_changes(tmp_path, monkeypatch):
+    log = tmp_path / "general.log"
+    log.write_text(LOG, encoding="utf-8")
+    provider = GeneralLogProvider(str(log))
+
+    calls = []
+    real = __import__("groundtruth.collector", fromlist=["parse_general_log"]).parse_general_log
+
+    def counting(handle):
+        calls.append(1)
+        return real(handle)
+
+    monkeypatch.setattr("groundtruth.collector.parse_general_log", counting)
+    provider.refresh()
+    provider.refresh()
+    provider.refresh()
+    assert len(calls) == 1
+    log.write_text(LOG + "2026-12-11T12:00:02.000001Z\t14 Query\tSELECT 1\n", encoding="utf-8")
+    provider.refresh()
+    assert len(calls) == 2
+
+
+JSONL_LOG = (
+    '{"request_id": "r-base", "sql": "SELECT id FROM Products WHERE name = \'apple\'", "timestamp": "t1"}\n'
+    '{"request_id": "r-atk", "sql": "SELECT id FROM Products WHERE name = \'apple\' OR 1=1--\'", "timestamp": "t2"}\n'
+    '{"request_id": "r-plain", "sql": "SELECT id FROM Products WHERE name = \'banana\'", "timestamp": "t3"}\n'
+)
+
+
+def test_jsonl_provider_baselines_and_verdicts(tmp_path):
+    from groundtruth.collector import JsonlQueryLogProvider
+
+    log = tmp_path / "queries.jsonl"
+    log.write_text(JSONL_LOG, encoding="utf-8")
+    baselines = tmp_path / "baselines.json"
+    key = endpoint_key("juice-shop", "GET", "/rest/products/search", ["q"])
+
+    provider = JsonlQueryLogProvider(str(log), baseline_path=str(baselines))
+    baseline_sql = provider.capture_baseline(key, "r-base")
+    assert "apple" in baseline_sql
+    assert baselines.exists()
+
+    truth = provider.verdict("r-atk", key=key)
+    assert truth.success and "query_struct_diff" in truth.evidence
+
+    plain = provider.verdict("r-plain", key=key)
+    assert plain.success is False
+
+
+def test_jsonl_provider_settles_and_ignores_malformed_lines(tmp_path):
+    from groundtruth.collector import JsonlQueryLogProvider
+
+    log = tmp_path / "queries.jsonl"
+    log.write_text('not json\n{"request_id": "r-1", "sql": "SELECT 1"}\n', encoding="utf-8")
+    provider = JsonlQueryLogProvider(str(log))
+    provider.settle()
+    assert provider.peek_sql("r-1") == ["SELECT 1"]
+    assert provider.peek_sql("missing") == []

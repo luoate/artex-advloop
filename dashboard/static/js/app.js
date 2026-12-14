@@ -1,13 +1,14 @@
 import { $, beijingTime, escapeHtml } from "./core/dom.js";
 import { dispatchState, register, showView } from "./core/router.js";
-import { getError, refresh, startPolling, subscribe, updatedAt } from "./core/store.js";
+import { bindArchivePicker, updateArchivePicker } from "./core/campaigns.js";
+import { getError, getState, refresh, startPolling, subscribe, updatedAt } from "./core/store.js";
 import * as overview from "./views/overview.js";
 import * as reports from "./views/reports.js";
 import * as settings from "./views/settings.js";
-import * as tasks from "./views/tasks.js";
 import * as trace from "./views/trace.js";
+import * as detector from "./views/detector.js";
 
-const views = [overview, trace, tasks, reports, settings];
+const views = [overview, trace, reports, detector, settings];
 
 function pill(label, value, level) {
   return `<span class="pill"><span class="dot ${level}"></span>${escapeHtml(label)} <b>${escapeHtml(value)}</b></span>`;
@@ -51,10 +52,16 @@ for (const button of document.querySelectorAll("[data-view]")) {
 }
 
 $("refreshState").addEventListener("click", refresh);
+bindArchivePicker($("globalCampaign"), () => {
+  const state = getState();
+  updateArchivePicker($("globalCampaign"), state);
+  dispatchState(state);
+});
 subscribe((state) => {
   renderShell(state);
+  updateArchivePicker($("globalCampaign"), state);
   dispatchState(state);
 });
 
-startPolling(2500);
+startPolling(1200, 20000);
 showView("overview");

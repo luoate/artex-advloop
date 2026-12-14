@@ -14,10 +14,13 @@
   <aside class="sidebar">
     <div class="sidebar-brand"><span aria-hidden="true">A</span>ARTEX 实验台</div>
     <nav aria-label="工作区">
+      <div class="nav-group-label">实验</div>
       <button type="button" data-view="overview" aria-current="page">实验总览</button>
-      <button type="button" data-view="trace">请求归档</button>
-      <button type="button" data-view="tasks">任务与用量</button>
-      <button type="button" data-view="reports">评估报告</button>
+      <button type="button" data-view="trace">请求复核</button>
+      <div class="nav-group-label nav-group-spaced">模型迭代</div>
+      <button type="button" data-view="reports">评估与数据集</button>
+      <div class="nav-group-label nav-group-spaced">系统</div>
+      <button type="button" data-view="detector">检测器配置</button>
       <button type="button" data-view="settings">环境与设置</button>
     </nav>
   </aside>
@@ -28,31 +31,53 @@
         <h1>ARTEX 对抗迭代控制台</h1>
         <p>北京时间 UTC+8 <span id="statusStamp" role="status">正在更新状态…</span> <button type="button" id="refreshState" class="table-link" hidden>重试</button></p>
       </div>
-      <div class="pills" id="pills"></div>
+      <div class="header-tools">
+        <div class="archive-picker global-campaign-picker">
+          <button type="button" data-follow hidden title="恢复跟随最新实验">跟随最新</button>
+          <label for="globalCampaign">实验轮次<select id="globalCampaign" disabled></select></label>
+        </div>
+        <div class="pills" id="pills"></div>
+      </div>
     </header>
 
     <section data-page="overview" aria-labelledby="overviewHeading" hidden>
       <div class="page-heading overview-heading">
         <div>
           <h2 id="overviewHeading">实验总览</h2>
-          <p class="page-sub">查看本轮数据完整性、独立标注与评分范围。</p>
+          <p class="page-sub">查看所选实验、ARTEX 探索链路、请求复核进度和 Token 用量。</p>
+          <p class="page-sub run-notice" id="overviewRunNotice" role="status" hidden></p>
         </div>
-        <div class="overview-heading-tools">
-          <button type="button" class="primary" id="openCampaign">发起新实验</button>
-          <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="overviewCampaign">实验轮次<select id="overviewCampaign" disabled></select></label></div>
-        </div>
+        <button type="button" class="primary" id="openCampaign" disabled>新建实验</button>
       </div>
 
-      <div class="review-deck">
-        <section class="panel rounds-panel">
-          <div class="panel-h"><h3>实验轮次</h3><span class="tag" id="roundTotal"></span></div>
-          <div class="rounds-label"><span>开始时间</span><span>模式</span><span>网关记录</span></div>
-          <div class="rounds" id="roundList" aria-label="按开始时间选择轮次"></div>
+      <div class="overview-top-grid">
+        <section class="panel current-campaign-panel">
+          <div class="panel-h">
+            <div class="panel-title"><h3>所选实验</h3><span class="tag" id="stageTag">空闲</span></div>
+            <button type="button" class="danger" id="runStop" hidden disabled>停止当前实验</button>
+          </div>
+          <div class="panel-b">
+            <dl class="kv" id="campaignKv"></dl>
+            <section class="overview-token token-section" aria-label="Token 用量">
+              <div class="token-heading">
+                <div><h3>Token 用量</h3><p id="overviewTokenStatus" class="muted" role="status">等待实验状态…</p></div>
+                <button type="button" id="syncTokenUsage" disabled>同步用量</button>
+              </div>
+              <dl class="token-stats" id="overviewTokenStats" hidden></dl>
+              <details class="token-breakdown-panel" id="overviewTokenBreakdownPanel" hidden>
+                <summary>按 worker 与会话查看</summary>
+                <div class="token-breakdown" id="overviewTokenBreakdown"></div>
+              </details>
+            </section>
+            <details class="log-details overview-log">
+              <summary>查看 ARTEX 运行日志</summary>
+              <div class="log" id="campaignLog"></div>
+            </details>
+          </div>
         </section>
         <section class="panel audit-panel" aria-label="轮次复核">
           <div class="panel-h">
-            <div class="panel-title"><h3 id="auditTitle">数据复核</h3><span id="auditTag" class="tag"></span></div>
-            <button type="button" class="table-link" id="goTasks">任务与用量 →</button>
+            <div class="panel-title"><h3>请求复核进度</h3><span id="auditTag" class="tag"></span></div>
           </div>
           <div id="auditMessage" class="empty" role="status">等待读取归档…</div>
           <div id="auditContent" hidden>
@@ -60,74 +85,17 @@
             <div class="quality" id="auditRows"></div>
             <div class="audit-footer">
               <div><strong id="auditScore"></strong><div class="muted" id="auditNote"></div></div>
-              <button type="button" id="goReports">查看基线报告 →</button>
+              <div class="overview-actions">
+                <button type="button" id="goTrace">查看请求 →</button>
+              </div>
             </div>
           </div>
         </section>
       </div>
-      <div id="overviewArchive"></div>
-      <details class="secondary" id="configuration" open>
-        <summary>实验操作、配置与运行日志</summary>
-        <div class="overview-deck">
-          <section class="panel run-panel">
-            <div class="panel-h"><h2>运行 Campaign</h2><span class="tag" id="runStateTag">待机</span></div>
-            <div class="panel-b">
-              <div class="row">
-                <div class="field">
-                  <label for="runLab">靶场</label>
-                  <select id="runLab">
-                    <option value="sqli-labs">SQLi-Labs</option>
-                    <option value="dvna">DVNA</option>
-                    <option value="dvwa">DVWA (low)</option>
-                    <option value="dvwa-medium">DVWA (medium)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="runMode">模式</label>
-                  <select id="runMode">
-                    <option value="live">真实（ARTEX 自主攻击）</option>
-                    <option value="simulated">模拟（回放固定 payload）</option>
-                  </select>
-                </div>
-              </div>
-              <div class="row">
-                <div class="field">
-                  <label for="runTimeout">超时（分钟）</label>
-                  <input id="runTimeout" type="number" min="1" max="240" value="30">
-                </div>
-              </div>
-              <p class="hint">基线请求由后端自动选择：优先使用目标描述里的路径，否则用靶场默认接口。</p>
-              <div class="field">
-                <label for="runGoal">目标描述</label>
-                <textarea id="runGoal">对目标进行 SQL 注入测试，记录每次尝试与结果。</textarea>
-              </div>
-              <div class="actions">
-                <button class="primary" id="runStart">开始实验</button>
-                <button class="danger" id="runStop" disabled>停止</button>
-              </div>
-              <div class="hint" id="runHint"></div>
-              <p class="hint">真实模式下请求与 Payload 由 ARTEX 自主发出；控制台只负责创建任务、录制网关流量并读取数据库真值。</p>
-            </div>
-          </section>
-
-          <div class="overview-side">
-            <section class="panel">
-              <div class="panel-h"><h2>实验配置与状态</h2><span class="tag" id="stageTag">空闲</span></div>
-              <div class="panel-b overview-config">
-                <dl class="kv" id="campaignKv"></dl>
-                <details class="log-details">
-                  <summary>运行日志</summary>
-                  <div class="log" id="campaignLog"></div>
-                </details>
-              </div>
-            </section>
-          </div>
-        </div>
-      </details>
       <section class="panel overview-graph-panel">
         <div class="panel-h">
           <div class="panel-title">
-            <h2>攻击过程</h2>
+            <h2>ARTEX 攻击链路</h2>
             <span class="tag" id="overviewGraphTag"></span>
           </div>
         </div>
@@ -148,32 +116,122 @@
         </section>
       </section>
 
-      <div class="overview-bottom">
-        <section class="panel family-panel">
-          <div class="panel-h"><h2>SQLi 家族分布</h2></div>
-          <div class="panel-b"><div class="bars" id="familyBars"></div></div>
-        </section>
-
-        <section class="panel history-panel">
-          <div class="panel-h"><h2>历史实验</h2></div>
-          <div class="table-scroll">
-            <table class="history">
-              <thead><tr>
-                <th>ID</th><th>模式</th><th>状态</th><th class="mono">网关记录</th>
-                <th class="mono" title="旧版实验记录的推断数，不属于独立标注">历史正例</th><th>归档文件</th>
-                <th>开始时间（北京时间）</th><th>结束时间（北京时间）</th><th>耗时</th>
-              </tr></thead>
-              <tbody id="historyBody"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
-            </table>
+      <section class="panel live-requests-panel" id="liveRequestsPanel" hidden>
+        <div class="panel-h">
+          <div class="panel-title"><h2>实时请求</h2><span class="tag" id="liveRequestsTag">等待流量</span></div>
+          <div class="live-requests-tools">
+            <span class="muted" id="liveRequestsUpdated" role="status">请求会随网关记录增量更新</span>
+            <button type="button" class="table-link" id="liveRequestsAll">查看全部请求 →</button>
           </div>
-        </section>
-      </div>
+        </div>
+        <div class="live-requests-note">只显示带有效 Payload 的请求；正常样本仍写入归档，取消「仅含 Payload」可查看全部。</div>
+        <div class="sample-toolbar">
+          <div class="sample-filters" id="liveRequestFilters" role="group" aria-label="按检测状态筛选"></div>
+          <div class="search-tools">
+            <label class="payload-toggle"><input id="liveRequestPayloadOnly" type="checkbox" checked> 仅含 Payload</label>
+            <input id="liveRequestSearch" type="search" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload">
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="live-requests-table review-table">
+            <thead><tr><th>请求标识与路由</th><th>检测判定</th><th>网关动作</th></tr></thead>
+            <tbody id="liveRequestsBody"><tr><td colspan="3" class="empty">等待本轮首个请求…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager" id="livePager">
+          <div class="pager-info" id="livePageInfo"></div>
+          <div class="pager-actions">
+            <button type="button" id="liveFirst" data-live-page="first">« 首页</button>
+            <button type="button" id="livePrev" data-live-page="previous">上一页</button>
+            <span class="pager-page" id="livePageLabel"></span>
+            <button type="button" id="liveNext" data-live-page="next">下一页</button>
+            <button type="button" id="liveLast" data-live-page="last">末页 »</button>
+            <label class="page-size" for="livePageSize">每页
+              <select id="livePageSize">
+                <option value="10" selected>10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel history-panel">
+        <div class="panel-h history-heading">
+          <h2>历史实验</h2>
+          <div class="history-tools">
+            <span id="historyCount" class="muted"></span>
+            <label for="historyPageSize">每页
+              <select id="historyPageSize"><option value="10" selected>10</option><option value="20">20</option><option value="50">50</option></select>
+            </label>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="history">
+            <thead><tr>
+              <th>ID</th><th>模式</th><th>状态</th><th class="mono">网关记录</th>
+              <th class="mono" title="旧版实验记录的推断数，不属于独立标注">历史正例</th><th>归档文件</th>
+              <th>开始时间（北京时间）</th><th>结束时间（北京时间）</th><th>耗时</th>
+            </tr></thead>
+            <tbody id="historyBody"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
+          </table>
+        </div>
+        <div class="history-pager" id="historyPager" aria-label="历史实验分页">
+          <button type="button" data-history-page="first">首页</button>
+          <button type="button" data-history-page="previous">上一页</button>
+          <span id="historyPageLabel" class="pager-page">0 / 0</span>
+          <button type="button" data-history-page="next">下一页</button>
+          <button type="button" data-history-page="last">末页</button>
+        </div>
+      </section>
     </section>
 
-    <section data-page="trace" aria-labelledby="traceHeading" hidden>
+    <dialog class="campaign-dialog" id="campaignDialog" aria-labelledby="campaignDialogTitle">
+      <div class="campaign-dialog-head">
+        <div><h2 id="campaignDialogTitle">新建对抗实验</h2><p>选择授权靶场和运行方式，再确认启动。</p></div>
+        <button type="button" id="campaignDialogClose" aria-label="关闭">×</button>
+      </div>
+      <div class="campaign-form-grid">
+        <label for="runLab">靶场
+          <select id="runLab">
+            <option value="sqli-labs">SQLi-Labs</option>
+            <option value="dvna">DVNA</option>
+            <option value="dvwa">DVWA</option>
+          </select>
+        </label>
+        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>DVWA 难度
+          <select id="runDvwaLevel">
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </label>
+        <label for="runMode">运行方式
+          <select id="runMode">
+            <option value="live">真实攻击 · ARTEX 自主探索</option>
+            <option value="simulated">固定样本 · 模拟回放</option>
+          </select>
+        </label>
+        <label for="runTimeout">最长运行时间（分钟）
+          <input id="runTimeout" type="number" min="1" max="240" value="30">
+        </label>
+        <div class="campaign-target-note" id="runHint" role="status"></div>
+        <label class="campaign-goal" for="runGoal">本轮测试目标
+          <textarea id="runGoal">持续尝试 SQL 注入，直到注入实际成功；记录每次尝试的实际 Payload 与结果。</textarea>
+          <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
+        </label>
+      </div>
+      <p class="campaign-mode-note">真实攻击会向所选靶场发送请求；模拟回放使用预设 Payload。实验会记录网关流量和可用的服务端证据。</p>
+      <div class="campaign-dialog-actions">
+        <button type="button" id="campaignDialogCancel">取消</button>
+        <button type="button" class="primary" id="runStart">确认并启动</button>
+      </div>
+    </dialog>
+
+      <section data-page="trace" aria-labelledby="traceHeading" hidden>
       <div class="page-heading">
-        <div><h2 id="traceHeading">请求归档</h2><p class="page-sub">逐条核对检测判定、网关动作和服务端证据。</p></div>
-        <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="traceCampaign">实验轮次<select id="traceCampaign" disabled></select></label></div>
+        <div><h2 id="traceHeading">请求复核</h2><p class="page-sub">搜索实际 Payload，核对网关和服务端证据，并记录独立标签。</p></div>
       </div>
       <div id="traceArchive"></div>
     </section>
@@ -182,12 +240,12 @@
       <section class="panel requests-panel" id="archivePanel" aria-label="已归档请求">
         <div class="panel-h">
           <div class="panel-title"><h3>请求记录</h3><span class="tag" id="sampleTag"></span></div>
-          <button type="button" class="table-link" id="archiveSwitch">打开请求归档 →</button>
         </div>
         <div class="sample-toolbar">
           <div class="sample-filters" id="sampleFilters" role="group" aria-label="按复核状态筛选"></div>
           <div class="search-tools">
             <select id="traceRoute" aria-label="按归档路由筛选"><option value="">全部路由</option></select>
+            <label class="payload-toggle"><input id="samplePayloadOnly" type="checkbox" checked> 仅含 Payload</label>
             <input id="sampleQuery" type="search" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload">
           </div>
         </div>
@@ -251,38 +309,18 @@
       </section>
     </template>
 
-    <section data-page="tasks" aria-labelledby="tasksHeading" hidden>
-      <div class="page-heading">
-        <h2 id="tasksHeading">任务与用量</h2>
-        <div class="archive-picker"><button type="button" data-follow hidden>跟随最新</button><label for="taskCampaign">实验轮次<select id="taskCampaign" disabled></select></label></div>
-      </div>
-      <div class="panel empty" id="taskOverviewStatus" role="status">等待实验状态…</div>
-      <section class="panel task-overview" id="taskOverview" hidden aria-label="实验过程和用量">
-        <div class="panel-h">
-          <h3>实验过程</h3>
-          <button type="button" class="table-link" id="taskTrace">查看本轮归档 →</button>
-        </div>
-        <dl class="kv task-scope" id="taskScope"></dl>
-        <ol class="task-phases" id="taskPhases" aria-label="实验阶段"></ol>
-        <div class="token-section">
-          <div class="token-heading">
-            <h3>Token 用量</h3>
-            <button type="button" id="syncTokenUsage" disabled>同步用量</button>
-          </div>
-          <p class="muted" id="tokenStatus" role="status"></p>
-          <dl class="token-stats" id="tokenStats" hidden></dl>
-          <div class="token-breakdown" id="tokenBreakdown" hidden></div>
-        </div>
-      </section>
-    </section>
-
     <section data-page="reports" aria-labelledby="reportsHeading" hidden>
       <div class="page-heading">
-        <div><h2 id="reportsHeading">评估报告</h2><p class="page-sub">固定评估集的离线结果，独立于当前实验轮次。</p></div>
+        <div><h2 id="reportsHeading">评估与数据集</h2><p class="page-sub">管理固定评估集，查看规则基准和候选检测器对比。</p></div>
         <label for="reportSelect">评估集 <select id="reportSelect" disabled></select></label>
       </div>
-      <div id="reportStatus" class="panel empty" role="status"><span id="reportMessage">正在读取报告…</span> <button id="reportRetry" type="button" hidden>重试</button></div>
-      <div id="reportContent" hidden>
+      <div class="report-tabs" role="tablist" aria-label="评估工作区">
+        <button type="button" role="tab" aria-selected="true" aria-controls="reportPane" id="metricsTab">基准报告</button>
+        <button type="button" role="tab" aria-selected="false" aria-controls="datasetPane" id="datasetTab">数据集与版本对比</button>
+      </div>
+      <div id="reportPane" role="tabpanel" aria-labelledby="metricsTab">
+        <div id="reportStatus" class="panel empty" role="status"><span id="reportMessage">正在读取报告…</span> <button id="reportRetry" type="button" hidden>重试</button></div>
+        <div id="reportContent" hidden>
         <p class="report-meta" id="reportMeta"></p>
         <div class="stats report-stats" id="reportStats" aria-live="polite"></div>
         <div class="report-grid">
@@ -308,6 +346,115 @@
             </table>
           </div>
         </section>
+        </div>
+      </div>
+      <div id="datasetPane" role="tabpanel" aria-labelledby="datasetTab" hidden>
+        <section class="panel dataset-register">
+          <div class="panel-h">
+            <div><h3>冻结数据集版本</h3><span class="muted">版本固定标签、分组和摘要，不能原地覆盖。</span></div>
+            <button type="button" id="bootstrapBaselines">登记现有基准</button>
+          </div>
+          <div class="panel-b">
+            <p id="registryStatus" role="status" class="muted">读取数据集…</p>
+            <div class="table-scroll"><table class="history">
+              <thead><tr><th>版本</th><th>来源</th><th>训练</th><th>验证</th><th>评估</th><th>评估正例</th><th>摘要</th></tr></thead>
+              <tbody id="datasetRows"></tbody>
+            </table></div>
+          </div>
+        </section>
+        <div class="dataset-grid">
+          <section class="panel">
+            <div class="panel-h"><div><h3>从人工标注冻结</h3><span class="muted">按完整实验轮次划分数据集。</span></div></div>
+            <div class="panel-b">
+              <div class="row dataset-fields">
+                <label>新版本号<input id="freezeVersion" placeholder="reviewed-2026-12-v1"></label>
+                <label>特征版本<input id="freezeFeature" value="request-context-v1"></label>
+                <label>环境版本<input id="freezeEnvironment" value="offline-v1"></label>
+              </div>
+              <p class="hint">仅可选择已结束的实验；训练、验证、评估三组都须包含 SQLi 与正常请求。</p>
+              <div id="freezeCampaigns" class="freeze-campaigns"></div>
+              <button type="button" class="primary" id="freezeDataset">冻结所选轮次</button>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-h"><div><h3>离线检测器评估</h3><span class="muted">外部模型评分后导入；当前不切换线上检测器。</span></div>
+              <select id="registryDataset" aria-label="选择冻结数据集" disabled></select></div>
+            <div class="panel-b">
+              <dl class="kv registry-meta" id="registryMeta"></dl>
+              <div class="actions registry-actions">
+                <input id="configRef" value="default-config" aria-label="训练配置编号">
+                <button type="button" id="exportTraining" disabled>导出训练与验证清单</button>
+                <a id="predictionTemplate" hidden download></a>
+              </div>
+              <p class="hint">清单目前只含编号、标签和版本元数据；请求特征提取器与真实模型尚未接入。</p>
+              <details class="candidate-form">
+                <summary>导入候选检测器评分</summary>
+                <div class="candidate-fields">
+                  <label>检测器名称<input id="detectorName" placeholder="model"></label>
+                  <label>版本<input id="detectorVersion" placeholder="candidate-v1"></label>
+                  <label>阈值<input id="detectorThreshold" type="number" min="0" max="1" step="0.01" value="0.5"></label>
+                  <label>训练数据集（可选）<select id="trainingDataset"><option value="">未指定</option></select></label>
+                  <label>模型文件编号（可选）<input id="artifactRef" placeholder="artifact-v1"></label>
+                  <input id="predictionFile" type="file" accept="application/json,.json" aria-label="选择已填评分的 JSON 文件">
+                </div>
+                <button type="button" class="primary" id="submitPredictions">提交离线评分</button>
+                <span id="candidateStatus" role="status"></span>
+              </details>
+              <section class="run-history" aria-label="检测器运行与版本比较">
+                <div class="panel-title"><h3>同一评估集下的运行结果</h3><button type="button" id="compareRuns">比较版本</button></div>
+                <div class="compare-pickers">
+                  <label>版本 A<select id="compareLeft"></select></label>
+                  <label>版本 B<select id="compareRight"></select></label>
+                </div>
+                <div id="runRows" class="run-rows"></div>
+                <div id="comparison" class="comparison" hidden></div>
+              </section>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section data-page="detector" aria-labelledby="detectorHeading" hidden>
+      <div class="page-heading">
+        <div><h2 id="detectorHeading">检测器配置</h2><p class="page-sub">配置网关当前使用的检测器、阈值与流量动作。</p></div>
+        <button type="button" id="reloadDetectorConfig">刷新状态</button>
+      </div>
+      <div class="detector-layout">
+        <section class="panel">
+          <div class="panel-h"><h2>运行状态</h2><span class="tag" id="detectorStatusTag">读取中</span></div>
+          <div class="panel-b">
+            <dl class="detector-status-kv" id="detectorActiveStatus"></dl>
+            <div class="detector-gateways" id="detectorGatewayStatuses"></div>
+            <div class="detector-model-health" id="detectorModelHealth"></div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-h"><h2>配置</h2><span class="tag" id="detectorSavedTag">本机配置</span></div>
+          <div class="panel-b">
+            <label for="detectorType">检测器</label>
+            <select id="detectorType">
+              <option value="rules">规则检测器 · Rules v0</option>
+              <option value="model">模型检测器 · DistilBERT-SVM</option>
+            </select>
+            <p class="hint">规则检测无需模型服务。SVM 需要本机 8091 推理服务已就绪。</p>
+            <label for="detectorMode">网关动作</label>
+            <select id="detectorMode">
+              <option value="observe">观察 · 记录判定并放行</option>
+              <option value="block">阻断 · 检出后返回 403</option>
+            </select>
+            <div class="row detector-fields">
+              <div><label for="detectorThresholdInput">判定阈值</label><input id="detectorThresholdInput" type="number" min="0" max="1" step="0.01"></div>
+              <div><label for="detectorTimeoutInput">模型超时（秒）</label><input id="detectorTimeoutInput" type="number" min="0.1" max="60" step="0.1"></div>
+            </div>
+            <div class="detector-warning"><strong>应用配置会重启 3 个检测网关</strong>，当前请求会短暂中断；实验运行期间不能应用。首次接入模型建议先用观察模式。</div>
+            <div class="actions">
+              <button type="button" class="primary" id="applyDetectorConfig">应用并重启网关</button>
+              <button type="button" id="resetDetectorConfig">恢复当前值</button>
+            </div>
+            <p class="hint" id="detectorConfigMessage" role="status">正在读取当前配置…</p>
+          </div>
+        </section>
       </div>
     </section>
 
@@ -323,6 +470,10 @@
           <section class="panel">
             <div class="panel-h"><h2>靶场</h2><span class="tag" id="labTag"></span></div>
             <div class="panel-b"><div id="labList"></div></div>
+            <div class="panel-b candidate-labs">
+              <h3 class="candidate-labs-title">候选靶场 <span class="muted">默认关闭，实验时再启用</span></h3>
+              <div id="labCandidates"></div>
+            </div>
           </section>
         </div>
 

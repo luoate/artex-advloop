@@ -7,6 +7,7 @@ export const id = "settings";
 
 let lastAuthSig = "";
 let lastLabSig = "";
+let lastCatalogSig = "";
 let llmPinned = false;
 
 function stateData() {
@@ -66,35 +67,79 @@ function renderLabs(state) {
   $("labTag").className = "tag " + (running === labs.length && labs.length ? "ok" : (running ? "warn" : "bad"));
   if (!labs.length) {
     $("labList").innerHTML = `<div class="empty">未注册靶场</div>`;
-    return;
   }
   const signature = labs.map((lab) => `${lab.lab_id}:${lab.running}`).join("|");
-  if (signature === lastLabSig) return;
-  lastLabSig = signature;
-  $("labList").innerHTML = labs.map((lab) => `
-    <div class="lab-row">
+  if (labs.length && signature !== lastLabSig) {
+    lastLabSig = signature;
+    $("labList").innerHTML = labs.map((lab) => `
+      <div class="lab-row">
+        <div class="lab-main">
+          <div class="lab-name"><span class="dot ${lab.running ? "ok" : "bad"}"></span>${escapeHtml(lab.name)}</div>
+          <div class="lab-sub">${escapeHtml(lab.notes || "")} · ${escapeHtml(lab.kind)}</div>
+        </div>
+        <div class="lab-actions">
+          <span class="tag ${lab.running ? "ok" : "bad"}">${lab.running ? "运行中" : "已停止"}</span>
+          <button data-lab="${escapeHtml(lab.lab_id)}" data-act="${lab.running ? "stop" : "start"}"
+            class="${lab.running ? "danger" : ""}">${lab.running ? "关闭" : "启动"}</button>
+        </div>
+      </div>`).join("");
+    $("labList").querySelectorAll("button[data-lab]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const labId = button.dataset.lab;
+        const action = button.dataset.act;
+        button.disabled = true;
+        button.textContent = action === "start" ? "启动中…" : "停止中…";
+        try {
+          const result = await api(`/api/labs/${labId}/${action}`, { method: "POST" });
+          toast(result.running ? `${labId} 已启动` : `${labId} 已停止`, Boolean(result.running));
+        } catch (cause) {
+          toast(cause.message);
+        }
+        lastLabSig = "";
+        await refresh();
+      });
+    });
+  }
+  renderLabCandidates(state);
+}
+
+function renderLabCandidates(state) {
+  const container = $("labCandidates");
+  if (!container) return;
+  const candidates = (state.lab_catalog || []).filter((item) => item.catalog_status === "candidate");
+  const signature = candidates.map((item) => `${item.lab_id}:${item.enabled}:${item.running}`).join("|");
+  if (signature === lastCatalogSig) return;
+  lastCatalogSig = signature;
+  if (!candidates.length) {
+    container.innerHTML = `<div class="empty">暂无候选靶场</div>`;
+    return;
+  }
+  container.innerHTML = candidates.map((item) => `
+    <div class="lab-row candidate-lab">
       <div class="lab-main">
-        <div class="lab-name"><span class="dot ${lab.running ? "ok" : "bad"}"></span>${escapeHtml(lab.name)}</div>
-        <div class="lab-sub">${escapeHtml(lab.notes || "")} · ${escapeHtml(lab.kind)}</div>
+        <div class="lab-name"><span class="dot ${item.enabled ? "ok" : ""}"></span>${escapeHtml(item.name)}
+          <span class="muted">· ${escapeHtml([item.language, item.framework, item.database].filter(Boolean).join(" / "))}</span></div>
+        <div class="lab-sub">${escapeHtml(item.notes || "")}</div>
       </div>
       <div class="lab-actions">
-        <span class="tag ${lab.running ? "ok" : "bad"}">${lab.running ? "运行中" : "已停止"}</span>
-        <button data-lab="${escapeHtml(lab.lab_id)}" data-act="${lab.running ? "stop" : "start"}"
-          class="${lab.running ? "danger" : ""}">${lab.running ? "关闭" : "启动"}</button>
+        <span class="tag ${item.enabled ? "ok" : ""}">${item.enabled ? "已启用" : "默认关闭"}</span>
+        <button data-candidate="${escapeHtml(item.lab_id)}" data-act="${item.enabled ? "disable" : "enable"}"
+          class="${item.enabled ? "danger" : ""}">${item.enabled ? "关闭" : "启用"}</button>
       </div>
     </div>`).join("");
-  $("labList").querySelectorAll("button[data-lab]").forEach((button) => {
+  container.querySelectorAll("button[data-candidate]").forEach((button) => {
     button.addEventListener("click", async () => {
-      const labId = button.dataset.lab;
+      const labId = button.dataset.candidate;
       const action = button.dataset.act;
       button.disabled = true;
-      button.textContent = action === "start" ? "启动中…" : "停止中…";
+      button.textContent = action === "enable" ? "启用中…" : "关闭中…";
       try {
-        const result = await api(`/api/labs/${labId}/${action}`, { method: "POST" });
-        toast(result.running ? `${labId} 已启动` : `${labId} 已停止`, Boolean(result.running));
+        await api(`/api/labs/${labId}/${action}`, { method: "POST" });
+        toast(action === "enable" ? `${labId} 已启用` : `${labId} 已关闭`, true);
       } catch (cause) {
         toast(cause.message);
       }
+      lastCatalogSig = "";
       lastLabSig = "";
       await refresh();
     });

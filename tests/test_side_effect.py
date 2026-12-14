@@ -49,3 +49,30 @@ def test_injected_where_clause_is_structurally_different():
     assert truth.success
     assert "query_struct_diff" in truth.evidence
     assert "side_effect" not in truth.evidence
+
+
+def test_expected_insert_is_not_a_side_effect():
+    # Registration writes by design; only the literal changes.
+    baseline = ["SELECT `id` FROM `Users` WHERE `email` = 'a@example.com'",
+                "INSERT INTO `Users` (`name`,`login`) VALUES ('A','a')"]
+    truth = analyze(
+        request_id="r-5",
+        statements=_stmts(
+            "SELECT `id` FROM `Users` WHERE `email` = 'b@example.com'",
+            "INSERT INTO `Users` (`name`,`login`) VALUES ('B','b')",
+        ),
+        baseline_sql=baseline,
+    )
+    assert "side_effect" not in truth.evidence
+    assert "query_struct_diff" not in truth.evidence
+    assert truth.success is False
+
+
+def test_unexpected_write_is_still_a_side_effect():
+    truth = analyze(
+        request_id="r-6",
+        statements=_stmts("SELECT 1", "INSERT INTO `Audit` (`note`) VALUES ('x')"),
+        baseline_sql="SELECT 1",
+    )
+    assert "side_effect" in truth.evidence
+    assert truth.success

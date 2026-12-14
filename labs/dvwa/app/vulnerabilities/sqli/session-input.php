@@ -9,6 +9,11 @@ $page = dvwaPageNewGrab();
 $page[ 'title' ] = 'SQL Injection Session Input' . $page[ 'title_separator' ].$page[ 'title' ];
 
 if( isset( $_POST[ 'id' ] ) ) {
+	/* gt-request-handoff-marker */
+	if (!empty($_SERVER['HTTP_X_GT_REQUEST_ID'])) {
+		$_SESSION['_gt_pending_request_id'] = preg_replace(
+			'/[^A-Za-z0-9._-]/', '', $_SERVER['HTTP_X_GT_REQUEST_ID']);
+	}
 	$_SESSION[ 'id' ] =  $_POST[ 'id' ];
 	//$page[ 'body' ] .= "Session ID set!<br /><br /><br />";
 	$page[ 'body' ] .= "Session ID: {$_SESSION[ 'id' ]}<br /><br /><br />";

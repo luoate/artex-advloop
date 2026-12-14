@@ -6,7 +6,7 @@
 # labs/sqli-labs/app (see labs/README.md).
 set -euo pipefail
 
-ROOT=/mnt/c/Users/admin/Desktop/artex-advloop
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/labs/sqli-labs/app"
 GT_DIR="$ROOT/labs/sqli-labs/gt"
 LOG="$GT_DIR/general.log"

@@ -21,6 +21,8 @@ export function showView(name, params = null) {
   if (!view) return;
   active = name;
   activeParams = params;
+  const campaignPicker = document.getElementById("globalCampaign")?.closest(".archive-picker");
+  if (campaignPicker) campaignPicker.hidden = !["overview", "trace"].includes(name);
   for (const button of document.querySelectorAll("[data-view]")) {
     if (button.dataset.view === name) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");

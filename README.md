@@ -5,8 +5,9 @@
 ```
 artex-advloop/
 ├─ artex/            # ARTEX 攻击框架部署（Docker Compose）
-├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA 已接入）
+├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA、Juice Shop 已接入）
 ├─ gateway/          # 检测网关（反向代理 + 归一化 + 规则/模型打分 + 录制）
+├─ model_service/    # 本地模型推理服务（DistilBERT 特征 + SVM 分类器）
 ├─ groundtruth/      # 真值：MySQL general log 解析、SQL 结构对比、canary
 ├─ artex_adapter/    # ARTEX 适配：API 客户端、流量提取、回放
 ├─ loop/             # 闭环编排、自动化 campaign、评估、变异
@@ -17,6 +18,14 @@ artex-advloop/
 ```
 
 设计说明见 [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)。
+
+## 一键启动（Windows）
+
+双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、SQLi-Labs、DVNA、DVWA、Juice Shop、检测网关和控制台，最后打开控制台页面。脚本会保留已在线的靶场，重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
+
+启动窗口会保持打开；输入 `STOP` 并回车会停止本项目的控制台、模型服务、网关、靶场、MariaDB 与 ARTEX 容器。直接点击窗口关闭按钮时，Windows 不会可靠地运行批处理清理步骤；这种情况下请再双击 `stop-artex-advloop.bat`。启动记录写入 `logs/startup.log`。
+
+首次使用前需按下方步骤完成依赖安装、ARTEX 的 `artex/.env` 配置，以及 WSL 发行版 `DockerEngine` 初始化。DVWA 的安全等级在控制台“新建实验”中选择；启动脚本会准备 Low、Medium、High 三种会话。
 
 ## 1. 启动 ARTEX
 
@@ -62,17 +71,21 @@ Docker Hub 镜像层下载在本机长期 ~30KB/s，无法拉取靶场镜像，�
 | --- | --- | --- | --- |
 | SQLi-Labs | http://localhost:18080 | `scripts/setup-sqli-labs-native.sh` | 8080 |
 | DVNA | http://localhost:18082 | `scripts/setup-dvna-native.sh` | 8081 |
-| DVWA | http://localhost:18081 | `scripts/setup-dvwa-native.sh low\|medium` | 8082 |
+| DVWA | http://localhost:18081 | `scripts/setup-dvwa-native.sh all` | 8082 |
+| Juice Shop | http://localhost:18083 | `scripts/setup-juice-shop-native.sh` | 8083 |
 
 ```powershell
 wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-sqli-labs-native.sh"
 wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvna-native.sh"
 ```
 
-- 真值日志共用 `labs/sqli-labs/gt/general.log`，按 `@gt_req` 标记归属到请求。
+- 真值日志共用 `labs/sqli-labs/gt/general.log`，按 `@gt_req` 标记归属到请求；
+  Juice Shop 运行在 SQLite 上，由 `labs/juice-shop/gt-prepend.js` 把 Sequelize 查询写入
+  `labs/juice-shop/gt/queries.jsonl`，按网关传入的 `X-GT-Request-ID` 归属到请求。
 - SQLi-Labs：`gt-prepend.php` 提供 `mysql_*` 兼容层与标记；
   DVNA：`gt-prepend.js` 包住 mysql2 的查询并标记；
-  DVWA：改 `dvwaDatabaseConnect()` 一处加标记。
+  DVWA：改 `dvwaDatabaseConnect()` 一处加标记；
+  Juice Shop：包住 Sequelize 构造函数注入 `logging` 回调（同时过滤挑战检查产生的噪声 SQL）。
 - 每个靶场一个网关端口，因为 ARTEX 用 IP 访问、Host 头无法选上游。
 - 细节见 [labs/README.md](labs/README.md)。
 
@@ -84,7 +97,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-三个网关端口（8080/8081/8082）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
+四个网关端口（8080/8081/8082/8083）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
 
 ```bash
 GATEWAY_MODE=block bash scripts/gateways.sh restart
@@ -99,6 +112,14 @@ GATEWAY_MODE=observe bash scripts/gateways.sh restart
 
 > Windows 下 httpx 默认读取系统代理，本项目所有本地请求均已设 `trust_env=False`。
 > Git Bash 会把 `/Less-1/` 当路径转换，命令行前加 `MSYS_NO_PATHCONV=1`。
+
+### DistilBERT-SVM 检测器
+
+一键脚本会尝试加载 `../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl`，并用该项目的 `.eval_venv` 启动 `model_service/` 中的服务，监听本机 `127.0.0.1:8091`。服务提供 `GET /health` 和 `POST /v1/detect`；检测网关通过统一的 `RemoteModelDetector` 接口调用它。模型文件只包含 SVC 分类器，推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（未缓存时 Transformers 会尝试下载）。脚本会校验 SVM 文件 SHA-256；校验失败或服务依赖不满足时会退回规则检测器。
+
+推理预处理与训练脚本对齐：候选文本先 `lower().strip()`，再由 `DistilBertTokenizerFast` 截断到 128 token，取 DistilBERT 最后一层 `[CLS]` 的 768 维向量，最后调用 SVC 的 `predict_proba`。训练数据源是 `samples_black_white.csv` 转换出的 `Query`/`Label`；SVM 按 `random_state=42` 的 70/30 划分，只在训练分区拟合。
+
+新模型刚接入时建议先用观察模式评估召回和误报，再决定是否阻断。启动脚本默认保持 `block`；可以在启动前设置 `GATEWAY_MODE=observe`（PowerShell：`$env:GATEWAY_MODE="observe"`）以确保请求会到达靶场并得到真值。离线评估模型时必须使用原训练流程留出的测试分区，不能用整份 CSV 报告泛化指标；线上 ARTEX 流量可作为独立评估集。
 
 单请求真值自测：
 
@@ -136,15 +157,15 @@ dashboard/static/
 ├─ index.html        # 只保留页面骨架
 ├─ css/
 │  ├─ base.css       # 主题、侧栏、表单、表格等通用组件
-│  └─ pages.css      # 请求链路 / 攻击过程 / 任务用量 / 报告
+│  └─ pages.css      # 总览 / 实时请求 / 检测器配置 / 报告
 └─ js/
    ├─ app.js         # 启动、轮询、顶栏状态、注册页面
    ├─ core/          # api、store、router、dom、campaigns、exploration、toast
-   └─ views/         # overview / graph / trace / tasks / reports / settings
+   └─ views/         # overview / trace / reports / detector / settings
 ```
 
-页面按“实验总览 → 攻击过程 → 请求链路 → 任务与用量 → 评估报告 → 环境与设置”组织；
-共享状态由 `core/store.js` 统一轮询，路由和页面渲染分别由 `core/router.js` 与 `views/*.js` 负责。
+页面按“实验总览 → 请求复核 → 评估与数据集 → 检测器配置 → 环境与设置”组织；
+共享状态由 `core/store.js` 维护，快速实验状态与环境健康检查分开轮询，路由和页面渲染由 `core/router.js` 与 `views/*.js` 负责。
 界面时间统一按北京时间（`Asia/Shanghai`，UTC+8）显示；归档文件仍保存 UTC ISO 时间，便于跨时区比较。
 
 1. **连接 ARTEX**：控制台启动时会自动读取本机凭据并登录，界面不再要求输入密码。
@@ -156,22 +177,28 @@ dashboard/static/
    - `真实`：控制台在 ARTEX 里创建任务（`POST /api/tasks`），轮询到终态，再把网关这轮新增的
      请求取出、逐条回真值、算指标。实际请求和 Payload 由 ARTEX 的 planner/worker 自主发出，
      控制台只负责创建任务、录制流量和读取数据库真值。需要先配好 LLM。
+     ARTEX 的 planner 可能一发现漏洞就调用 `goal_met` 提前结束；控制台会在任务于超时前半段
+     就 `done` 时，通过 `POST /api/tasks/<id>/goals` 追加一个续跑目标（最多 2 次），
+     让任务恢复并继续覆盖。任务目标里也会写明完成标准（覆盖主要入口并完成若干次尝试）。
    - `模拟`：回放 `labs/sqli-labs/payloads.jsonl`，不依赖 LLM，用来验证闭环本身。
    点击「开始实验」后总览会自动切到新轮次，并锁定运行中的表单，避免误改当前配置。
    基线请求也由后端自动选择：优先用目标描述里写的 `/Less-N/`，否则用靶场默认接口；
    前端不再暴露基线路由，脚本调用 `POST /api/campaigns` 时仍可用 `path` 显式覆盖。
 4. **靶场面板**：列出已注册靶场及其在线状态，可一键启动/关闭。
-   三个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
+   四个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
    SQLi-Labs 用 `scripts/setup-sqli-labs-native.sh`，DVNA 用 `scripts/setup-dvna-native.sh`，
-   DVWA 用 `scripts/setup-dvwa-native.sh low|medium`。
+   DVWA 用 `scripts/setup-dvwa-native.sh all`，Juice Shop 用 `scripts/setup-juice-shop-native.sh`；
+   DVWA 由一个靶场配置提供 Low、Medium、High 三档实验。
 5. **看结果**：总览顶部可在最近 50 轮 campaign 之间切换（选项里带北京时间开始时间），下方统计、攻击家族、日志和历史都跟随所选轮次。
    「实验配置与状态」会显示开始时间、结束时间、耗时、状态、模式、靶场、目标、LLM 模型与思考等级、
    网关模式/地址、超时和 ARTEX 任务号。历史 Campaign 表同样列出状态、开始/结束时间和耗时。
    这些配置在 campaign 创建时写入 `reports/campaigns/<id>.json` 的 `config` 字段，之后改 LLM 或网关模式不会影响已有归档。
-   请求表只保留**带有效 Payload 的请求**，并默认列出这一轮的全部此类请求。用
-   「全部 / 未检出（绕过） / 已检出 / 已阻断 / 待标注 / 可评分 / 标识异常」一键筛选：
-   「未检出（绕过）」是真值确认注入成功、但规则未检出的请求；「已检出」是规则判为 SQLi 的请求；
-   「已阻断」是网关实际拦截的请求。搜索框可按实际 Payload、路径、request_id、SQLi 家族过滤。
+   请求表默认只列出**带有效 Payload 的请求**并显示载荷摘要；正常样本仍完整写入归档，
+   需要时取消「仅含 Payload」即可查看。
+   用「全部 / 未检出 / 已检出 / 待标注 / 可评分 / 标识异常」一键筛选：
+   「未检出」只表示检测器判为正常（不代表它是正常请求，也不代表它是绕过），是否为攻击留给人工标注；
+   「已检出」是规则判为 SQLi 的请求，包含被网关阻断的请求（阻断动作在表格「网关动作」列单独显示）。
+   需要只看攻击载荷时勾选「仅含 Payload」。搜索框可按实际 Payload、路径、request_id、SQLi 家族过滤。
    表格底部是页码分页：首页 / 上一页 / 下一页 / 末页、当前页码和总页数，默认每页 10 条，可选 10 / 20 / 50 / 100 条；
    翻页时保持筛选条件和搜索词，轮询更新时停留在当前页。
    样本表和「请求链路」页会显示实际攻击 Payload（如 `1' or 1=1`），点击请求可看完整链路。
@@ -179,12 +206,15 @@ dashboard/static/
    `observe` 只记录并放行，`block` 检出后返回 403 且请求不到靶场。被阻断的请求列为「不适用」，
    且真值显示「已阻断（未观测）」——它没有到达数据库，不能算作注入成功，也不能算作逃逸。
    当前模式看顶栏「网关」标签，具体动作看「请求链路」的网关模式 / 网关动作 / Server 是否收到。
-6. **攻击过程**：读取 ARTEX 的 `/api/exploration/graph?task=<id>`，按 起点 / 目标 / 意图 / 事实 / 漏洞 / 提示
-   渲染探索链路图，边上标注 派生 / 意图链 / 产出 / 证明。总览页内嵌了所选轮次的紧凑探索图，
-   点击节点会在图下方展开该节点的摘要、证据 PoC 和原始 JSON，不会离开总览页；再点一次或「收起」即可关闭。
-   需要大图时点右上角「完整视图 →」，进入「攻击过程」页并保留当前选中的节点。
-   模拟回放轮次没有 ARTEX 任务，会提示选择真实攻击轮次。
-7. **Token 用量**：「ARTEX 任务」页按任务汇总输入 / 输出 / 缓存读写，并按 worker 和会话拆分。
+6. **实时观察**：总览的「实时请求」默认只列带有效 Payload 的请求（取消「仅含 Payload」看全部），样式和筛选与请求复核一致：
+   「全部 / 未检出 / 已检出」分类 + 搜索框 + 「仅含 Payload」+ 分页（默认每页 10 条）。
+   实验运行中直接读网关日志，带 Payload 的请求会显示载荷，未检出不代表绕过；
+   运行中约每 2 秒刷新。ARTEX 探索图在任务运行时约每 4.5 秒刷新。
+   点请求 ID 或「查看全部请求 →」进入请求复核页，可查看完整链路并做独立标注。
+7. **检测器配置**：可选择 Rules v0 或 DistilBERT-SVM，设置阈值、观察/阻断模式和模型超时。
+   点击「应用并重启网关」会重启所有网关，配置保存在 `.local/detector.json`；实验运行时禁止应用，
+   避免切换检测器中断正在执行的任务。SVM 选项需要本机模型服务健康。
+8. **Token 用量**：总览中显示任务输入 / 输出 / 缓存读写，并按 worker 和会话拆分。
    首次打开已归档任务时会自动从 ARTEX 同步一次，快照保存在 `reports/token-usage/<campaign>.json`。
 
 ### 思考等级
@@ -197,7 +227,10 @@ LLM 卡片里的「思考等级」映射到 ARTEX 的 `reasoning_effort`：低 /
 ARTEX 只在 BaseURL 后追加 `/chat/completions`，不会补 `/v1`。控制台对 openai 系 provider
 自动补 `/v1`：填 `http://192.168.38.36` 实际保存为 `http://192.168.38.36/v1`。
 
-实时状态来自 `GET /api/state`（含最近 50 轮 campaign），前端每 2.5 秒轮询。campaign 记录在
+快速状态来自 `GET /api/campaign-live`，实验运行时约每 1.2 秒轮询；环境健康与 ARTEX 配置约每 20 秒刷新。
+实时请求面板走 `GET /api/campaigns/<id>/live-review?category=all|undetected|detected|blocked&q=&offset=0&limit=10&payload_only=0`，
+默认只返回带 Payload 的请求并给出分类计数（`payload_only=0` 时返回全部）；归档存在时按复核投影，否则回退到网关原始记录。
+底层增量接口 `GET /api/campaigns/<id>/live-requests?cursor=<byte-offset>` 仍保留。campaign 记录在
 `reports/campaigns/<id>.json`，样本在 `dataset/samples/<id>.jsonl`。
 单轮请求列表走 `GET /api/campaigns/<id>/requests?filter=all|evaded|attack|blocked|benign&q=<关键词>&offset=0&limit=200`，
 返回 `counts`（各筛选命中数）、`matched`、`total` 和当前页 `items`。
@@ -223,14 +256,14 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 
 ## 当前状态
 
-已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA 三个靶场原生运行；请求级真值
-（查询结构 diff + 响应耗时）；网关录制与判定；回放、评估、变异；闭环 pipeline；
+已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA、Juice Shop 四个靶场原生运行；请求级真值
+（查询结构 diff + 响应耗时；SQLite 靶场走 JSONL 查询日志）；网关录制与判定；回放、评估、变异；闭环 pipeline；
 ARTEX 任务自动化；浅色可视化控制台。
 
 真实 campaign 已实测：ARTEX 用 `deepseek-flash`（思考等级中）在 SQLi-Labs 上跑过一轮
 232 个网关请求、176 次攻击尝试、91 次阻断、85 次规则逃逸，规则 v0 召回约 51.7%。
 
 未完成：canary 表；困难样本（evaded）的去重、分组和规则迭代流程；`general.log` 轮转。
-DVWA 的 low/medium 会话由 setup 脚本生成，PHPSESSID 过期后需要重新生成再跑自动化 campaign。
+DVWA 的 low/medium/high 会话由 setup 脚本生成，PHPSESSID 过期后需要重新生成再跑自动化 campaign。
 注意真实流量的 precision 不可比：没有人工标注的 benign 语料时，检测器误报会表现为
 "已正确拦截的攻击尝试"。

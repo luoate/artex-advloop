@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, count, el, selectOptions, text } from "../core/dom.js";
+import { $, count, el, percent, selectOptions, text } from "../core/dom.js";
 
 let ready = false;
 let datasets = [];

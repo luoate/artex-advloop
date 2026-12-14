@@ -99,6 +99,9 @@ async def health() -> dict:
         "ok": True,
         "mode": config.mode,
         "detector": config.detector,
+        "threshold": config.threshold,
+        "model_configured": bool(config.model_url),
+        "model_timeout_s": config.model_timeout_s,
         "upstreams": config.upstreams,
     }
 

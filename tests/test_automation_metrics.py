@@ -84,12 +84,34 @@ def test_successful_injection_that_evades_is_counted(tmp_path, monkeypatch):
     provider = StubProvider({"r-evade": GroundTruth(request_id="r-evade", success=True)})
     state = CampaignState(campaign_id="c-test", mode="live")
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-evade", "benign")
+    record["query"] = {"id": ["1' OR 1=1--"]}
+    record["url"] = "http://lab/Less-1/?id=1%27%20OR%201%3D1--"
 
-    _runner(provider)._evaluate(state, [_record("r-evade", "benign")])
+    _runner(provider)._evaluate(state, [record])
 
     assert state.samples == 1                  # injected, even though not flagged
     assert state.metrics["evasion"]["evaded"] == 1
     assert state.metrics["detection"]["fn"] == 1
+
+
+def test_undetected_sample_keeps_its_payload_for_review(tmp_path, monkeypatch):
+    # The pipeline records what it saw; it does not decide that a benign
+    # detection is "not an attack". Reviewers label it later.
+    provider = StubProvider({"r-plain": GroundTruth(request_id="r-plain", success=True,
+                                                   evidence=["query_struct_diff"])})
+    state = CampaignState(campaign_id="c-plain", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-plain", "benign")
+    record["query"] = {"id": ["admin@example.com"]}
+    record["url"] = "http://lab/Less-1/?id=admin%40example.com"
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-plain.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["labels"]["evaded"] is True
+    assert sample["payload"]["raw"] == "admin@example.com"
+    assert sample["ground_truth"]["success"] is True
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
@@ -155,3 +177,79 @@ def test_campaign_archive_keeps_start_time_and_config_snapshot(tmp_path, monkeyp
     assert archived["config"]["gateway"]["mode"] == "block"
     assert archived["config"]["llm"]["model"] == "deepseek-flash"
     assert archived["config"]["timeout_min"] == 15
+
+
+class FakeArtex:
+    def __init__(self):
+        self.goals = []
+
+    def create_task(self, **kwargs):
+        return {"id": "1", "status": "running"}
+
+    def wait_terminal(self, task_id, *, timeout_s, interval_s, on_tick, stop_event):
+        return {"id": task_id, "status": "done"}
+
+    def add_goal(self, task_id, text, vulnclass=""):
+        self.goals.append((task_id, text))
+        return {"id": str(len(self.goals))}
+
+    def control(self, task_ids, action):
+        return {}
+
+
+def _run_runner(tmp_path, monkeypatch, **runner_kwargs):
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = tmp_path / "requests.jsonl"
+    record.write_text("", encoding="utf-8")
+    artex = FakeArtex()
+    runner = CampaignRunner(
+        artex=artex,
+        provider=StubProvider({}),
+        gateway_url="http://gw",
+        record_path=str(record),
+        lab_id="sqli-labs",
+        artex_target="http://gw",
+        **runner_kwargs,
+    )
+    state = CampaignState(campaign_id="c-extend", mode="live", goal="测试")
+    runner.run(state, timeout_min=10)
+    return artex, state
+
+
+def test_early_goal_met_is_extended_with_a_new_goal(tmp_path, monkeypatch):
+    artex, state = _run_runner(tmp_path, monkeypatch, max_extensions=2, extension_attempts=5)
+    # wait_terminal returns instantly and stubbed "done" → two bounded extensions.
+    assert len(artex.goals) == 2
+    assert all(task_id == "1" for task_id, _ in artex.goals)
+    assert "再获得 5 次可验证的成功注入" in artex.goals[0][1]
+    assert state.stage == "done"
+    assert any("已追加目标续跑" in line for line in state.log)
+
+
+def test_no_extension_when_disabled(tmp_path, monkeypatch):
+    artex, state = _run_runner(tmp_path, monkeypatch, max_extensions=0)
+    assert artex.goals == []
+    assert state.stage == "done"
+
+
+def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
+    captured = {}
+
+    class CaptureArtex(FakeArtex):
+        def create_task(self, **kwargs):
+            captured.update(kwargs)
+            return super().create_task(**kwargs)
+
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = tmp_path / "requests.jsonl"
+    record.write_text("", encoding="utf-8")
+    runner = CampaignRunner(
+        artex=CaptureArtex(), provider=StubProvider({}), gateway_url="http://gw",
+        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
+        max_extensions=0,
+    )
+    runner.run(CampaignState(campaign_id="c-goal", mode="live", goal="测试"), timeout_min=10)
+    assert "注入实际成功" in captured["goal"]
+    assert "goal_met" in captured["goal"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -9,6 +10,12 @@ import httpx
 
 WSL_DISTRO = os.getenv("WSL_DISTRO", "DockerEngine")
 LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
+# Source of truth for every lab (integrated + candidate). Candidates ship with
+# `enabled: false`; flip the flag or pass LABS_ENABLED=id1,id2 for one session.
+CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
+# Runtime enable/disable toggles live outside the tracked catalog so the repo
+# defaults stay "all candidates off".
+OVERRIDE_PATH = Path(os.getenv("LABS_OVERRIDE", str(LABS_ROOT.parent / ".local" / "labs.json")))
 # Running the setup script on demand needs WSL sudo. This account is passwordless
 # for root; override with LAB_SUDO="" if you run as root already.
 LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n")
@@ -23,47 +30,165 @@ class LabSpec:
     start_cmd: str                # executed inside WSL bash
     stop_cmd: str
     notes: str = ""
+    enabled: bool = True
+    status: str = "integrated"    # "integrated" | "candidate"
+    language: str = ""
+    framework: str = ""
+    database: str = ""
+    scenarios: tuple[str, ...] = ()
+    gateway_port: int | None = None
+    upstream: str = ""
+    truth: str = ""
+    setup: str = ""
+    docs: str = ""
+    priority: int | None = None
 
 
 def _wsl_script(script: str) -> list[str]:
     return ["wsl", "-d", WSL_DISTRO, "-e", "bash", "-lc", script]
 
 
-LABS: dict[str, LabSpec] = {
-    "sqli-labs": LabSpec(
-        lab_id="sqli-labs",
-        name="SQLi-Labs",
-        kind="native",
-        health_url="http://127.0.0.1:18080/Less-1/?id=1",
-        start_cmd=(
-            f"bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-sqli-labs-native.sh"
-        ),
-        stop_cmd="pkill -f 'php -S 0.0.0.0:18080' ; service mariadb stop",
-        notes="PHP 8 + MariaDB，general_log 真值埋点",
-    ),
-    "dvna": LabSpec(
-        lab_id="dvna",
-        name="DVNA",
-        kind="native",
-        health_url="http://127.0.0.1:18082/login",
-        start_cmd=(
-            "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvna-native.sh"
-        ),
-        stop_cmd="pkill -f 'node -r ./gt-prepend.js server.js'",
-        notes="Node + MariaDB，JSON body 注入，复用 general_log 真值链",
-    ),
-    "dvwa": LabSpec(
-        lab_id="dvwa",
-        name="DVWA",
-        kind="native",
-        health_url="http://127.0.0.1:18081/login.php",
-        start_cmd=(
-            "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvwa-native.sh low"
-        ),
-        stop_cmd="pkill -f '[p]hp -S 0.0.0.0:18081'",
-        notes="PHP + MariaDB，low/medium/high 难度，过滤绕过样本",
-    ),
-}
+def _wsl_root() -> str:
+    """Repo root as seen from inside WSL (C:\\Users\\... -> /mnt/c/Users/...)."""
+    root = LABS_ROOT.parent
+    drive = root.drive.rstrip(":").lower()
+    if not drive:
+        return str(root).replace("\\", "/")
+    rest = str(root)[len(root.drive):].replace("\\", "/").lstrip("/")
+    return f"/mnt/{drive}/{rest}"
+
+
+def _substitute(value: str) -> str:
+    return value.replace("{wsl_root}", _wsl_root())
+
+
+def _parse_env_set(name: str) -> set[str]:
+    return {item.strip() for item in os.getenv(name, "").split(",") if item.strip()}
+
+
+def _read_overrides() -> dict[str, bool]:
+    try:
+        data = json.loads(OVERRIDE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    enabled = data.get("enabled") if isinstance(data, dict) else None
+    if not isinstance(enabled, dict):
+        return {}
+    return {str(key): bool(value) for key, value in enabled.items()}
+
+
+def _write_overrides(overrides: dict[str, bool]) -> None:
+    OVERRIDE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pending = OVERRIDE_PATH.with_suffix(".json.tmp")
+    pending.write_text(json.dumps({"enabled": overrides}, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+    pending.replace(OVERRIDE_PATH)
+
+
+def _read_catalog() -> dict[str, dict]:
+    try:
+        data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    labs = data.get("labs") if isinstance(data, dict) else None
+    return labs if isinstance(labs, dict) else {}
+
+
+def _resolve_enabled(lab_id: str, default: bool, overrides: dict[str, bool],
+                     env_on: set[str], env_off: set[str]) -> bool:
+    # Precedence: explicit environment (session only) > local override > catalog.
+    if lab_id in env_off:
+        return False
+    if lab_id in env_on:
+        return True
+    if lab_id in overrides:
+        return overrides[lab_id]
+    return bool(default)
+
+
+def _spec_from_entry(lab_id: str, raw: dict, enabled: bool) -> LabSpec:
+    scenarios = raw.get("scenarios") or []
+    port = raw.get("gateway_port")
+    return LabSpec(
+        lab_id=lab_id,
+        name=str(raw.get("name") or lab_id),
+        kind=str(raw.get("kind") or "native"),
+        health_url=str(raw.get("health_url") or ""),
+        start_cmd=_substitute(str(raw.get("start_cmd") or "")),
+        stop_cmd=_substitute(str(raw.get("stop_cmd") or "")),
+        notes=str(raw.get("notes") or ""),
+        enabled=enabled,
+        status=str(raw.get("status") or ("integrated" if raw.get("start_cmd") else "candidate")),
+        language=str(raw.get("language") or ""),
+        framework=str(raw.get("framework") or ""),
+        database=str(raw.get("database") or ""),
+        scenarios=tuple(str(item) for item in scenarios if isinstance(item, str)),
+        gateway_port=port if type(port) is int else None,
+        upstream=str(raw.get("upstream") or ""),
+        truth=str(raw.get("truth") or ""),
+        setup=str(raw.get("setup") or ""),
+        docs=str(raw.get("docs") or ""),
+        priority=raw.get("priority") if type(raw.get("priority")) is int else None,
+    )
+
+
+def reload() -> None:
+    """(Re)load the catalog and its runtime overrides into module globals."""
+    global CATALOG, LABS
+    overrides = _read_overrides()
+    env_on, env_off = _parse_env_set("LABS_ENABLED"), _parse_env_set("LABS_DISABLED")
+    catalog: dict[str, LabSpec] = {}
+    for lab_id, raw in _read_catalog().items():
+        if not isinstance(raw, dict):
+            continue
+        enabled = _resolve_enabled(lab_id, raw.get("enabled", False), overrides, env_on, env_off)
+        catalog[str(lab_id)] = _spec_from_entry(str(lab_id), raw, enabled)
+    CATALOG = catalog
+    LABS = {lab_id: spec for lab_id, spec in catalog.items() if spec.enabled}
+
+
+CATALOG: dict[str, LabSpec] = {}
+LABS: dict[str, LabSpec] = {}
+reload()
+
+
+def get(lab_id: str) -> LabSpec | None:
+    """Enabled lab only."""
+    return LABS.get(lab_id)
+
+
+def list_catalog() -> list[dict]:
+    """Every catalog entry with its enabled flag, for the console/config view."""
+    output = []
+    for lab_id, spec in CATALOG.items():
+        state = state_of(spec, probe=spec.enabled and bool(spec.health_url))
+        state.update({
+            "enabled": spec.enabled,
+            "catalog_status": spec.status,
+            "language": spec.language,
+            "framework": spec.framework,
+            "database": spec.database,
+            "scenarios": list(spec.scenarios),
+            "gateway_port": spec.gateway_port,
+            "upstream": spec.upstream,
+            "truth": spec.truth,
+            "setup": spec.setup,
+            "docs": spec.docs,
+            "priority": spec.priority,
+        })
+        output.append(state)
+    return output
+
+
+def set_enabled(lab_id: str, enabled: bool) -> dict:
+    if lab_id not in _read_catalog():
+        return {"ok": False, "error": "未知靶场"}
+    overrides = _read_overrides()
+    overrides[lab_id] = bool(enabled)
+    _write_overrides(overrides)
+    reload()
+    return {"ok": True, "lab_id": lab_id, "enabled": bool(enabled),
+            "running": lab_id in LABS and health(LABS[lab_id])["ok"] if lab_id in LABS else False}
 
 
 def _run(script: str, timeout: int = 180) -> dict:
@@ -95,6 +220,8 @@ def _quote(value: str) -> str:
 
 
 def health(spec: LabSpec, timeout_s: float = 3.0) -> dict:
+    if not spec.health_url:
+        return {"ok": False, "status": 0}
     try:
         with httpx.Client(timeout=timeout_s, trust_env=False) as client:
             response = client.get(spec.health_url)
@@ -103,8 +230,8 @@ def health(spec: LabSpec, timeout_s: float = 3.0) -> dict:
         return {"ok": False, "status": 0}
 
 
-def state_of(spec: LabSpec) -> dict:
-    health_result = health(spec)
+def state_of(spec: LabSpec, *, probe: bool = True) -> dict:
+    health_result = health(spec) if probe else {"ok": False, "status": 0}
     return {
         "lab_id": spec.lab_id,
         "name": spec.name,
@@ -117,13 +244,18 @@ def state_of(spec: LabSpec) -> dict:
 
 
 def list_states() -> list[dict]:
+    """Enabled labs only; candidates stay hidden until switched on."""
     return [state_of(spec) for spec in LABS.values()]
 
 
 def start(lab_id: str) -> dict:
     spec = LABS.get(lab_id)
     if spec is None:
+        if lab_id in CATALOG:
+            return {"ok": False, "error": "靶场未启用（默认关闭，请在配置或控制台开启后再实验）"}
         return {"ok": False, "error": "未知靶场"}
+    if not spec.start_cmd:
+        return {"ok": False, "error": "该靶场尚未接入部署脚本"}
     if health(spec)["ok"]:
         return {"ok": True, "already_running": True, "message": "已在运行"}
     result = _run(spec.start_cmd, timeout=300)
@@ -135,7 +267,11 @@ def start(lab_id: str) -> dict:
 def stop(lab_id: str) -> dict:
     spec = LABS.get(lab_id)
     if spec is None:
+        if lab_id in CATALOG:
+            return {"ok": False, "error": "靶场未启用"}
         return {"ok": False, "error": "未知靶场"}
+    if not spec.stop_cmd:
+        return {"ok": False, "error": "该靶场尚未接入停用脚本"}
     result = _run(spec.stop_cmd, timeout=120)
     result["lab_id"] = lab_id
     result["running"] = health(spec)["ok"]

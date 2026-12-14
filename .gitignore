@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 .env
 logs/
+.local/
 dataset/raw/
 dataset/samples/
 dataset/versions/
@@ -20,7 +21,9 @@ artex/config.json
 
 # 靶场运行时产物
 labs/**/data/
+labs/dvwa/session-*.json
 labs/**/gt/*.log
+labs/**/gt/*.jsonl
 # 第三方靶场源码（按 labs/README 重新获取）
 labs/sqli-labs/app/
 

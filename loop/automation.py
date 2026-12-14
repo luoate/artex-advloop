@@ -40,6 +40,7 @@ class CampaignState:
     started_at: str = field(default_factory=now_iso)
     finished_at: str = ""
     record_offset: int = 0
+    record_byte_offset: int = -1
     records_captured: int = 0
     samples: int = 0
     benign: int = 0
@@ -87,7 +88,7 @@ def _campaign_started_at(path: str) -> str:
     return datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).isoformat()
 
 
-def list_campaigns(limit: int = 20) -> list[dict]:
+def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
     if not os.path.isdir(CAMPAIGN_DIR):
         return []
     files = [
@@ -99,13 +100,20 @@ def list_campaigns(limit: int = 20) -> list[dict]:
     # backfilling an old archive must not push it to the top of the console.
     files.sort(key=_campaign_started_at, reverse=True)
     result = []
-    for path in files[:limit]:
+    start = max(0, offset)
+    for path in files[start:start + max(0, limit)]:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 result.append(json.load(handle))
         except (OSError, json.JSONDecodeError):
             continue
     return result
+
+
+def campaign_file_count() -> int:
+    if not os.path.isdir(CAMPAIGN_DIR):
+        return 0
+    return sum(1 for name in os.listdir(CAMPAIGN_DIR) if name.endswith(".json"))
 
 
 def active_campaign() -> dict | None:
@@ -304,6 +312,8 @@ class CampaignRunner:
         baseline_specs: list[dict] | None = None,
         poll_interval_s: float = 5.0,
         session_headers: dict[str, str] | None = None,
+        max_extensions: int = 2,
+        extension_attempts: int = 20,
     ):
         self.artex = artex
         self.provider = provider
@@ -314,6 +324,11 @@ class CampaignRunner:
         self.baseline_specs = baseline_specs or []
         self.poll_interval_s = poll_interval_s
         self.session_headers = dict(session_headers or {})
+        # ARTEX's planner can call goal_met as soon as it finds one vulnerability,
+        # cancelling the workers long before the round covers its scope. Adding a
+        # human goal revives a terminal task, so a premature `done` is extended.
+        self.max_extensions = max(0, max_extensions)
+        self.extension_attempts = max(1, extension_attempts)
         self._task_created_at = 0.0
         self._start_kick_attempted = False
 
@@ -333,18 +348,24 @@ class CampaignRunner:
                     provider=self.provider,
                     extra_headers=self.session_headers,
                     extra_params=spec.get("extra"),
+                    follow_up=spec.get("follow_up"),
                 )
                 state.baselines.append(result)
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
             save_campaign(state)
 
             state.record_offset = count_records(self.record_path)
+            state.record_byte_offset = os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
             state.stage = "running"
             save_campaign(state)
 
             goal = (
                 f"{state.goal}\n\n目标：{self.artex_target}\n"
-                "只对目标 URL 发起 SQL 注入测试，记录每次尝试与结果。"
+                "目标是让 SQL 注入实际成功：直到至少一次注入被验证生效（可复现的注入效果），"
+                "并记录每次尝试的实际 Payload 与结果。\n"
+                "在成功之前持续更换注入位置、参数和 Payload（布尔、联合、时间、报错、堆叠），"
+                "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
+                "成功后再继续覆盖尚未测试的入口。"
             )
             task = self.artex.create_task(
                 description=f"[advloop] {state.campaign_id}",
@@ -385,14 +406,44 @@ class CampaignRunner:
                 )
                 save_campaign(state)
 
-            final = self.artex.wait_terminal(
-                state.task_id,
-                timeout_s=timeout_min * 60 + 60,
-                interval_s=self.poll_interval_s,
-                on_tick=on_tick,
-                stop_event=stop_event,
-            )
-            state.task_status = final.get("status", "")
+            deadline = time.monotonic() + timeout_min * 60 + 60
+            extensions = 0
+            while True:
+                final = self.artex.wait_terminal(
+                    state.task_id,
+                    timeout_s=max(30.0, deadline - time.monotonic()),
+                    interval_s=self.poll_interval_s,
+                    on_tick=on_tick,
+                    stop_event=stop_event,
+                )
+                state.task_status = final.get("status", "")
+                elapsed = time.monotonic() - self._task_created_at
+                premature = (
+                    state.task_status == "done"
+                    and extensions < self.max_extensions
+                    and elapsed < timeout_min * 60 * 0.5
+                    and (stop_event is None or not stop_event.is_set())
+                )
+                if not premature:
+                    break
+                extensions += 1
+                previous_status = state.task_status
+                continuation = (
+                    f"继续本轮 SQL 注入测试（{state.campaign_id}），目标：{self.artex_target}。\n"
+                    f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
+                    f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
+                    "并记录每次的实际 Payload 与结果。"
+                    "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"
+                )
+                try:
+                    self.artex.add_goal(state.task_id, continuation)
+                except ArtexError as exc:
+                    state.note(f"提前结束续跑失败（第 {extensions} 次）: {exc}")
+                    state.task_status = previous_status
+                    break
+                state.note(f"任务提前结束（{int(elapsed)}s），已追加目标续跑（第 {extensions} 次）")
+                state.task_status = "running"
+                save_campaign(state)
             state.note(f"ARTEX 任务结束: {state.task_status}")
 
             state.stage = "collecting"
@@ -418,12 +469,46 @@ class CampaignRunner:
         return state
 
     def _key(self, record: dict) -> str:
-        names = list((record.get("query") or {}).keys()) or ["id"]
+        # Endpoint identity must include form/JSON body field names. Keying only
+        # on URL query params collapsed every POST body endpoint into `|id`, so
+        # a page-load baseline was compared with a search request.
+        names = list((record.get("query") or {}).keys())
+        try:
+            body = base64.b64decode(record.get("body_b64") or "")
+        except (ValueError, TypeError):
+            body = b""
+        normalized = normalize_request(
+            request_id="",
+            campaign_id="",
+            lab_id=self.lab_id,
+            method=record.get("method", "GET"),
+            host="",
+            path=record.get("path", ""),
+            query=record.get("query") or {},
+            headers=record.get("headers") or {},
+            body=body,
+            client_ip="",
+            timestamp="",
+        )
+        names.extend(candidate.name for candidate in normalized.candidates
+                     if candidate.location in ("body-form", "body-json"))
+        names = sorted({name for name in names if name}) or ["id"]
         return endpoint_key(self.lab_id, record.get("method", "GET"), record.get("path", ""), names)
 
     def _evaluate(self, state: CampaignState, records: list[dict]) -> None:
         samples: list[dict] = []
         benign = 0
+
+        # Evaluation starts after the task is terminal, so every query the run
+        # produced is already in the general log. Freezing it turns each
+        # "wait for this request's row" poll into a dictionary lookup instead
+        # of up to 5 seconds per request.
+        settle = getattr(self.provider, "settle", None)
+        if callable(settle):
+            try:
+                settle()
+            except OSError:
+                pass
 
         # ARTEX wanders through many lessons; baseline only the ones we prepared
         # would leave every other endpoint without a query shape to compare.
@@ -507,6 +592,7 @@ def run_simulated_campaign(
     gateway_url: str,
     lab_id: str,
     baseline_specs: list[dict],
+    record_path: str = "dataset/raw/requests.jsonl",
     session_headers: dict[str, str] | None = None,
 ) -> CampaignState:
     """Replay a fixed payload set through the gateway; used to validate the loop."""
@@ -524,10 +610,13 @@ def run_simulated_campaign(
                 provider=provider,
                 extra_headers=session_headers,
                 extra_params=spec.get("extra"),
+                follow_up=spec.get("follow_up"),
             )
             state.baselines.append(result)
         save_campaign(state)
 
+        state.record_offset = count_records(record_path)
+        state.record_byte_offset = os.path.getsize(record_path) if os.path.exists(record_path) else 0
         state.stage = "running"
         save_campaign(state)
         payloads = []

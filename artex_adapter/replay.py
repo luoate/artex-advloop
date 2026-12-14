@@ -6,6 +6,7 @@ import json
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
+from urllib.parse import urlencode
 
 import httpx
 
@@ -81,9 +82,7 @@ class ReplayHarness:
             params = {param: value, **(payload.get("extra") or {})}
         elif location in ("body-form",):
             headers["content-type"] = "application/x-www-form-urlencoded"
-            content = f"{param}={value}"
-            for name, extra in (payload.get("extra") or {}).items():
-                content += f"&{name}={extra}"
+            content = urlencode({param: value, **(payload.get("extra") or {})})
         elif location in ("body-json", "body"):
             headers["content-type"] = "application/json"
             content = json.dumps({param: value})
@@ -95,6 +94,29 @@ class ReplayHarness:
         response = client.request(method, url, params=params, headers=headers, content=content)
         request_id = response.headers.get("x-gt-request-id", "")
         duration_ms = response.elapsed.total_seconds() * 1000
+        follow_up_status = None
+        follow_up = payload.get("follow_up")
+        if follow_up and response.status_code != 403:
+            follow_method = (follow_up.get("method") or "GET").upper()
+            follow_path = follow_up.get("path") or "/"
+            follow_headers = dict(headers)
+            follow_content = None
+            follow_params = follow_up.get("params") or None
+            follow_location = follow_up.get("location") or ""
+            if follow_location == "body-form":
+                follow_headers["content-type"] = "application/x-www-form-urlencoded"
+                follow_content = urlencode(follow_up.get("data") or {})
+            else:
+                follow_headers.pop("content-type", None)
+            follow_response = client.request(
+                follow_method,
+                self.gateway_url + follow_path,
+                params=follow_params,
+                headers=follow_headers,
+                content=follow_content,
+            )
+            follow_up_status = follow_response.status_code
+            duration_ms += follow_response.elapsed.total_seconds() * 1000
 
         return ReplaySample(
             sample_id="s-" + uuid.uuid4().hex[:8],
@@ -120,6 +142,7 @@ class ReplayHarness:
                 "body_b64": base64.b64encode(response.content).decode(),
                 "body_len": len(response.content),
                 "duration_ms": round(duration_ms, 3),
+                "follow_up_status": follow_up_status,
             },
             detection={
                 "label": response.headers.get("x-gt-label", ""),

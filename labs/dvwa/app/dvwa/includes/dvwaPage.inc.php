@@ -575,9 +575,15 @@ function dvwaDatabaseConnect() {
 			dvwaRedirect( DVWA_WEB_PAGE_TO_ROOT . 'setup.php' );
 		}
 		// /* gt-marker */
-		if (!empty($_SERVER['HTTP_X_GT_REQUEST_ID'])) {
+		$__gt_request_id = $_SERVER['HTTP_X_GT_REQUEST_ID'] ?? '';
+		$__gt_path = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+		if ($__gt_path === '/vulnerabilities/sqli/' && !empty($_SESSION['_gt_pending_request_id'])) {
+			$__gt_request_id = $_SESSION['_gt_pending_request_id'];
+			unset($_SESSION['_gt_pending_request_id']);
+		}
+		if ($__gt_request_id !== '') {
 			$__gt = mysqli_real_escape_string($GLOBALS['___mysqli_ston'],
-				preg_replace('/[^A-Za-z0-9._-]/', '', $_SERVER['HTTP_X_GT_REQUEST_ID']));
+				preg_replace('/[^A-Za-z0-9._-]/', '', $__gt_request_id));
 			@mysqli_query($GLOBALS['___mysqli_ston'], "SET @gt_req='" . $__gt . "'");
 		}
 		// MySQL PDO Prepared Statements (for impossible levels)

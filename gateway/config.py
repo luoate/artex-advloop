@@ -19,26 +19,26 @@ def _parse_upstreams(raw: str) -> dict[str, str]:
 
 @dataclass(slots=True)
 class GatewayConfig:
-    mode: str = "observe"
+    mode: str = "block"
     threshold: float = 0.5
     detector: str = "rules"
     upstreams: dict[str, str] = field(default_factory=dict)
     default_upstream: str = ""
     record_path: str = "dataset/raw/requests.jsonl"
     model_url: str = ""
-    model_timeout_s: float = 0.05
+    model_timeout_s: float = 3.0
 
     @classmethod
     def from_env(cls) -> "GatewayConfig":
         return cls(
-            mode=os.getenv("GATEWAY_MODE", "observe").lower(),
+            mode=os.getenv("GATEWAY_MODE", "block").lower(),
             threshold=float(os.getenv("GATEWAY_THRESHOLD", "0.5")),
             detector=os.getenv("GATEWAY_DETECTOR", "rules").lower(),
             upstreams=_parse_upstreams(os.getenv("GATEWAY_UPSTREAMS", "")),
             default_upstream=os.getenv("GATEWAY_DEFAULT_UPSTREAM", ""),
             record_path=os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
             model_url=os.getenv("GATEWAY_MODEL_URL", ""),
-            model_timeout_s=float(os.getenv("GATEWAY_MODEL_TIMEOUT_S", "0.05")),
+            model_timeout_s=float(os.getenv("GATEWAY_MODEL_TIMEOUT_S", "3.0")),
         )
 
     def upstream_for(self, host: str) -> str:

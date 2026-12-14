@@ -14,6 +14,10 @@ let pinnedId = "";
 
 export function chooseArchive(id = "") {
   pinnedId = id;
+  const select = document.getElementById("globalCampaign");
+  if (select && id && [...select.options].some((option) => option.value === id)) select.value = id;
+  const follow = select?.closest(".archive-picker")?.querySelector("[data-follow]");
+  if (follow) follow.hidden = !id;
 }
 
 export function archiveChoice(state) {

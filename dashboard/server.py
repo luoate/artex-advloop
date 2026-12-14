@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -30,12 +35,14 @@ from dashboard.read_views import (
     sample_summary,
     trace_samples,
 )
-from groundtruth.collector import GeneralLogProvider
+from gateway.normalize import normalize_request
+from groundtruth.collector import GeneralLogProvider, JsonlQueryLogProvider
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
     CampaignState,
     active_campaign,
+    campaign_file_count,
     list_campaigns,
     load_campaign,
     run_simulated_campaign,
@@ -49,6 +56,16 @@ class AnnotationInput(BaseModel):
     label: Literal["benign", "sqli"]
     reviewer: str = Field(..., min_length=1, max_length=100)
     reference: str = Field(..., min_length=1, max_length=160)
+
+    class Config:
+        extra = "forbid"
+
+
+class DetectorConfigInput(BaseModel):
+    detector: Literal["rules", "model"]
+    mode: Literal["observe", "block"]
+    threshold: float = Field(..., ge=0, le=1)
+    model_timeout_s: float = Field(3.0, ge=0.1, le=60)
 
     class Config:
         extra = "forbid"
@@ -75,6 +92,8 @@ class FreezeInput(BaseModel):
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
+DETECTOR_CONFIG_PATH = ROOT / ".local" / "detector.json"
+WSL_DISTRO = os.getenv("ADVLOOP_WSL_DISTRO", "DockerEngine")
 
 ARTEX_URL = os.getenv("ARTEX_URL", "http://127.0.0.1:8787")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
@@ -85,6 +104,7 @@ GATEWAY_URLS = {
     "sqli-labs": GATEWAY_URL,
     "dvna": os.getenv("GATEWAY_URL_DVNA", "http://127.0.0.1:8081"),
     "dvwa": os.getenv("GATEWAY_URL_DVWA", "http://127.0.0.1:8082"),
+    "juice-shop": os.getenv("GATEWAY_URL_JUICE_SHOP", "http://127.0.0.1:8083"),
 }
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
@@ -101,42 +121,72 @@ LAB_PROFILES: dict[str, dict] = {
         "payloads": "labs/sqli-labs/payloads.jsonl",
         "session": "",
         "path": "/Less-1/",
-        "goal": "对目标进行 SQL 注入测试，记录每次尝试与结果。",
+        "goal": "持续尝试 SQL 注入，直到对目标注入实际成功；记录每次尝试的实际 Payload 与结果。",
     },
     "dvna": {
         "baselines": "labs/dvna/baselines.json",
         "payloads": "labs/dvna/payloads.jsonl",
         "session": "labs/dvna/session.json",
         "path": "/app/usersearch",
-        "goal": "登录后对用户搜索接口进行 SQL 注入测试，记录每次尝试与结果。",
+        "goal": "登录后对用户搜索接口持续尝试 SQL 注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+    },
+    "juice-shop": {
+        "baselines": "labs/juice-shop/baselines.json",
+        "payloads": "labs/juice-shop/payloads.jsonl",
+        "truth_log": "labs/juice-shop/gt/queries.jsonl",
+        "session": "",
+        "path": "/rest/products/search",
+        "goal": "对商品搜索接口 /rest/products/search?q=（SQLite 数据库）持续尝试 SQL 注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
     },
     "dvwa": {
-        "baselines": "labs/dvwa/baselines.json",
-        "payloads": "labs/dvwa/payloads.jsonl",
-        "session": "labs/dvwa/session-low.json",
-        "path": "/vulnerabilities/sqli/",
-        "goal": "登录后对 SQL Injection 页面进行 SQL 注入测试，记录每次尝试与结果。",
-    },
-    # Medium switches the page to POST and quotes are escaped, so the ladder is
-    # a separate profile with numeric payloads and its own session cookie.
-    "dvwa-medium": {
-        "baselines": "labs/dvwa/medium_baselines.json",
-        "payloads": "labs/dvwa/medium_payloads.jsonl",
-        "session": "labs/dvwa/session-medium.json",
-        "path": "/vulnerabilities/sqli/",
-        "goal": "在 medium 难度下对 SQL Injection 页面进行注入测试，记录每次尝试与结果。",
-        "lab_alias": "dvwa",
+        "goal": "登录后对 DVWA SQL Injection 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "security_levels": {
+            "low": {
+                "baselines": "labs/dvwa/baselines.json",
+                "payloads": "labs/dvwa/payloads.jsonl",
+                "session": "labs/dvwa/session-low.json",
+                "path": "/vulnerabilities/sqli/",
+            },
+            "medium": {
+                "baselines": "labs/dvwa/medium_baselines.json",
+                "payloads": "labs/dvwa/medium_payloads.jsonl",
+                "session": "labs/dvwa/session-medium.json",
+                "path": "/vulnerabilities/sqli/",
+            },
+            "high": {
+                "baselines": "labs/dvwa/high_baselines.json",
+                "payloads": "labs/dvwa/high_payloads.jsonl",
+                "session": "labs/dvwa/session-high.json",
+                # High stores the submitted value in the session first; the
+                # SQL runs on the next SQLi page request.
+                "path": "/vulnerabilities/sqli/session-input.php",
+            },
+        },
     },
 }
 
-GATEWAY_URLS["dvwa-medium"] = GATEWAY_URLS["dvwa"]
-KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values()}
+KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values() if profile.get("path")}
+KNOWN_ROUTES.update(
+    level_profile["path"]
+    for level_profile in LAB_PROFILES["dvwa"]["security_levels"].values()
+)
 
 
-def _profile(lab_id: str) -> dict:
+def _profile(lab_id: str, security_level: str | None = None) -> dict:
+    # Keep old campaign archives and API callers readable while new campaigns
+    # use one canonical DVWA target plus a separate security-level setting.
+    if lab_id == "dvwa-medium":
+        lab_id = "dvwa"
+        security_level = security_level or "medium"
     profile = LAB_PROFILES.get(lab_id)
     if profile is None:
         raise HTTPException(400, f"未知靶场: {lab_id}")
+    if lab_id == "dvwa":
+        level = security_level or "low"
+        selected = profile["security_levels"].get(level)
+        if selected is None:
+            raise HTTPException(400, "DVWA 难度必须是 low、medium 或 high")
+        return {**profile, **selected, "security_level": level}
     return profile
 
 
@@ -160,8 +210,8 @@ def _goal_path(goal: str) -> str:
     return path if path.endswith("/") else path + "/"
 
 
-def _session_headers(lab_id: str) -> dict[str, str]:
-    path = _profile(lab_id).get("session")
+def _session_headers(lab_id: str, security_level: str | None = None) -> dict[str, str]:
+    path = _profile(lab_id, security_level).get("session")
     if not path:
         return {}
     full = ROOT / path
@@ -174,11 +224,23 @@ def _session_headers(lab_id: str) -> dict[str, str]:
         return {}
 
 app = FastAPI(title="ARTEX adversarial loop console")
-app.mount("/dashboard-assets", StaticFiles(directory=STATIC), name="dashboard-assets")
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """Revalidate every asset so a restart or edit never serves stale JS/CSS."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+app.mount("/dashboard-assets", NoCacheStaticFiles(directory=STATIC), name="dashboard-assets")
 manager = CampaignManager()
 _lock = threading.Lock()
 _token_usage_lock = threading.Lock()
 _review_lock = threading.RLock()
+_detector_apply_lock = threading.Lock()
 _artex = ArtexClient(ARTEX_URL)
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
     "ARTEX_CREDENTIALS",
@@ -254,9 +316,11 @@ def _wsl_host_ip() -> str:
         return ARTEX_TARGET
     try:
         result = subprocess.run(
-            ["wsl", "-d", "DockerEngine", "-e", "bash", "-lc", "ip route | awk '/default/{print $3; exit}'"],
+            ["wsl.exe", "-d", "DockerEngine", "-e", "bash", "-lc", "ip route | awk '/default/{print $3; exit}'"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         host = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
@@ -275,8 +339,8 @@ def _artex_target(lab_id: str = "sqli-labs") -> str:
     return f"http://{host}:{port}" if host else gateway
 
 
-def _baseline_specs(lab_id: str | None = None) -> list[dict]:
-    rel = (_profile(lab_id)["baselines"] if lab_id else BASELINES)
+def _baseline_specs(lab_id: str | None = None, security_level: str | None = None) -> list[dict]:
+    rel = (_profile(lab_id, security_level)["baselines"] if lab_id else BASELINES)
     path = ROOT / rel
     if not path.exists():
         return []
@@ -315,9 +379,137 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
         return {"ok": False}
 
 
+def _model_service_state() -> dict:
+    try:
+        with httpx.Client(timeout=1.5, trust_env=False) as client:
+            response = client.get("http://127.0.0.1:8091/health")
+            payload = response.json() if response.status_code == 200 else {}
+        return {"ready": bool(payload.get("ready")), **{
+            key: payload.get(key) for key in ("model_version", "encoder", "feature_dimensions", "device")
+            if key in payload
+        }}
+    except (httpx.HTTPError, ValueError):
+        return {"ready": False}
+
+
+def _detector_settings_from_health(health: dict) -> dict:
+    return {
+        "detector": health.get("detector") if health.get("detector") in ("rules", "model") else "rules",
+        "mode": health.get("mode") if health.get("mode") in ("observe", "block") else "block",
+        "threshold": health.get("threshold") if isinstance(health.get("threshold"), (int, float)) else 0.5,
+        "model_timeout_s": health.get("model_timeout_s") if isinstance(health.get("model_timeout_s"), (int, float)) else 3.0,
+        "model_url": "http://127.0.0.1:8091" if health.get("model_configured") else "",
+    }
+
+
+def _load_detector_settings() -> dict | None:
+    try:
+        data = json.loads(DETECTOR_CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.pop("model_url", None)
+        parsed = DetectorConfigInput(**data)
+        return {**parsed.dict(), "model_url": "http://127.0.0.1:8091" if parsed.detector == "model" else ""}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _write_detector_settings(settings: dict | None) -> None:
+    if settings is None:
+        DETECTOR_CONFIG_PATH.unlink(missing_ok=True)
+        return
+    DETECTOR_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pending = DETECTOR_CONFIG_PATH.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    pending.replace(DETECTOR_CONFIG_PATH)
+
+
+def _all_gateway_states() -> dict[str, dict]:
+    with ThreadPoolExecutor(max_workers=len(GATEWAY_URLS)) as pool:
+        results = pool.map(_gateway_state, GATEWAY_URLS.values())
+        return dict(zip(GATEWAY_URLS, results))
+
+
+def _restart_gateways(settings: dict) -> dict[str, dict]:
+    try:
+        path_result = subprocess.run(
+            ["wsl.exe", "-d", WSL_DISTRO, "-e", "wslpath", "-a", str(ROOT)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"无法访问 WSL 发行版 {WSL_DISTRO}") from exc
+    wsl_root = path_result.stdout.strip()
+    if path_result.returncode or not wsl_root:
+        raise RuntimeError(f"无法解析项目的 WSL 路径：{path_result.stderr.strip()}")
+
+    assignments = {
+        "GATEWAY_MODE": settings["mode"],
+        "GATEWAY_DETECTOR": settings["detector"],
+        "GATEWAY_THRESHOLD": str(settings["threshold"]),
+        "GATEWAY_MODEL_URL": settings.get("model_url", ""),
+        "GATEWAY_MODEL_TIMEOUT_S": str(settings["model_timeout_s"]),
+    }
+    prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in assignments.items())
+    command = f"cd {shlex.quote(wsl_root)} && {prefix} bash scripts/gateways.sh restart"
+    try:
+        result = subprocess.run(
+            ["wsl.exe", "-d", WSL_DISTRO, "-e", "bash", "-lc", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("重启检测网关失败") from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[-600:]
+        raise RuntimeError(detail or "重启检测网关失败")
+
+    deadline = time.monotonic() + 30
+    latest = {}
+    while time.monotonic() < deadline:
+        latest = _all_gateway_states()
+        if all(
+            status.get("ok")
+            and status.get("detector") == settings["detector"]
+            and status.get("mode") == settings["mode"]
+            and abs(float(status.get("threshold", -1)) - float(settings["threshold"])) < 1e-8
+            and abs(float(status.get("model_timeout_s", -1)) - float(settings["model_timeout_s"])) < 1e-8
+            and (settings["detector"] != "model" or status.get("model_configured") is True)
+            and bool(status.get("upstreams"))
+            for status in latest.values()
+        ):
+            return latest
+        time.sleep(0.5)
+    summary = ", ".join(
+        f"{lab_id}={status.get('detector', 'offline')}/{status.get('mode', 'offline')}"
+        f"/model={status.get('model_configured', False)}/upstreams={bool(status.get('upstreams'))}"
+        for lab_id, status in latest.items()
+    )
+    raise RuntimeError(f"网关未全部按新配置就绪（{summary}），请查看 logs/gateways/ 日志")
+
+
+def _stop_model_service() -> None:
+    model_project = ROOT.parent / "webdetect" / "Final-project-SQL-injection-pipeline"
+    try:
+        subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(ROOT / "scripts" / "start-svm-model.ps1"),
+                "-ProjectRoot", str(ROOT),
+                "-PythonPath", str(model_project / ".eval_venv" / "Scripts" / "python.exe"),
+                "-ModelPath", str(model_project / "release_assets_retrained" / "svm" / "main_svm_seed42.pkl"),
+                "-StopOnly",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # A rules-only gateway remains usable if optional model cleanup is unavailable.
+        pass
+
+
 def _lab_state() -> dict:
     """Health of the console's default lab (kept for older clients)."""
-    spec = lab_registry.LABS.get(LAB_ID)
+    spec = lab_registry.get(LAB_ID)
     if spec is None:
         return {"ok": False, "status": 0}
     return lab_registry.health(spec)
@@ -349,7 +541,7 @@ def _samples_for(campaign_id: str, limit: int = 60) -> list[dict]:
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/evaluation-reports")
@@ -432,6 +624,21 @@ def review_campaigns() -> list[dict]:
             "revision": revision(_review_path(campaign_id)),
         })
     return output
+
+
+@app.get("/api/campaign-history")
+def campaign_history(offset: int = 0, limit: int = 10) -> dict:
+    offset = max(0, offset)
+    limit = max(1, min(50, limit))
+    items = list_campaigns(limit=limit, offset=offset)
+    for record in items:
+        campaign_id = record.get("campaign_id")
+        if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+            try:
+                record["review_revision"] = revision(_review_path(campaign_id))
+            except OSError:
+                record["review_revision"] = "unavailable"
+    return {"offset": offset, "limit": limit, "total": campaign_file_count(), "items": items}
 
 
 @app.get("/api/datasets")
@@ -574,6 +781,274 @@ def trace_view(campaign_id: str, route: str = "") -> dict:
     }
 
 
+def _live_request_view(record: dict) -> dict:
+    detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
+    body = b""
+    try:
+        body = base64.b64decode(record.get("body_b64") or "", validate=False)
+    except (ValueError, TypeError):
+        pass
+    headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
+    query = record.get("query") if isinstance(record.get("query"), dict) else {}
+    candidates = normalize_request(
+        request_id=str(record.get("request_id") or ""),
+        campaign_id=str(record.get("campaign_id") or ""),
+        lab_id=str(record.get("lab_id") or ""),
+        method=str(record.get("method") or "GET"),
+        host="",
+        path=str(record.get("path") or ""),
+        query=query,
+        headers={str(key).lower(): str(value) for key, value in headers.items()},
+        body=body,
+        client_ip="",
+        timestamp=str(record.get("timestamp") or ""),
+    ).candidates
+    display_candidates = [candidate for candidate in candidates
+                          if not (candidate.location == "header" and candidate.name == "cookie")]
+
+    evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
+    chosen = None
+    model_evidence = evidence.get("distilbert_svm")
+    candidate_index = model_evidence.get("candidate_index") if isinstance(model_evidence, dict) else None
+    if type(candidate_index) is int and 0 <= candidate_index < len(candidates):
+        candidate = candidates[candidate_index]
+        if candidate in display_candidates:
+            chosen = candidate
+    if chosen is None:
+        for value in evidence.values():
+            if not isinstance(value, dict):
+                continue
+            name, location = value.get("name"), value.get("location")
+            chosen = next((candidate for candidate in display_candidates
+                           if candidate.name == name and candidate.location == location), None)
+            if chosen:
+                break
+    if chosen is None and display_candidates:
+        chosen = display_candidates[0]
+
+    response = record.get("response") if isinstance(record.get("response"), dict) else {}
+    blocked = record.get("blocked") is True
+    server_status = response.get("status") if type(response.get("status")) is int else None
+    try:
+        route = urlsplit(str(record.get("url") or "")).path or str(record.get("path") or "")
+    except ValueError:
+        route = str(record.get("path") or "")
+    # Mirror the archive rule: only a request the detector flagged keeps a
+    # payload. Otherwise ordinary header values (user-agent, accept) would show
+    # up as "实际 Payload" and never appear in the payload-scoped review list.
+    show_payload = detection.get("label") == "sqli" and chosen is not None
+    return {
+        "request_id": str(record.get("request_id") or "")[:100],
+        "timestamp": str(record.get("timestamp") or "")[:40],
+        "method": str(record.get("method") or "GET")[:12],
+        "route": route[:240],
+        "payload": {
+            "raw": chosen.raw[:2000] if show_payload else "",
+            "decoded": chosen.decoded[:2000] if show_payload else "",
+            "location": chosen.location if show_payload else "",
+            "parameter": chosen.name if show_payload else "",
+        },
+        "detection": {
+            "label": detection.get("label") if detection.get("label") in ("sqli", "benign") else None,
+            "score": detection.get("score") if isinstance(detection.get("score"), (int, float)) else None,
+            "detector_name": str(detection.get("detector_name") or "")[:100],
+            "detector_version": str(detection.get("detector_version") or "")[:100],
+        },
+        "gateway_action": "blocked" if blocked else "forwarded" if server_status is not None else "pending",
+        "server_status": None if blocked else server_status,
+        "latency_ms": response.get("duration_ms") if isinstance(response.get("duration_ms"), (int, float)) else None,
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/live-requests")
+def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> dict:
+    campaign = _archived_campaign(campaign_id)
+    record_offset = campaign.get("record_byte_offset")
+    path = ROOT / GATEWAY_RECORD
+    if type(record_offset) is not int or record_offset < 0 or not path.is_file():
+        return {"campaign_id": campaign_id, "available": False, "items": [], "cursor": 0, "caught_up": True}
+
+    size = path.stat().st_size
+    if record_offset > size:
+        return {"campaign_id": campaign_id, "available": False, "items": [], "cursor": size,
+                "caught_up": True, "reset": True}
+    reset = False
+    align = False
+    if cursor < 0:
+        # A late page open needs recent traffic, not a rescan of the entire log.
+        position = max(record_offset, size - 2 * 1024 * 1024)
+        reset = position > record_offset
+        align = reset
+    elif cursor < record_offset or cursor > size:
+        position = max(record_offset, size - 2 * 1024 * 1024)
+        reset = True
+        align = position > record_offset
+    else:
+        position = cursor
+
+    max_bytes = 512 * 1024
+    with path.open("rb") as handle:
+        handle.seek(position)
+        if align:
+            handle.readline()
+            position = handle.tell()
+        chunk = handle.read(max_bytes)
+    final_newline = chunk.rfind(b"\n")
+    complete = chunk[:final_newline + 1] if final_newline >= 0 else b""
+    next_cursor = position + len(complete)
+    items = []
+    for line in complete.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        row_campaign = row.get("campaign_id")
+        if row_campaign and row_campaign != campaign_id:
+            continue
+        items.append(_live_request_view(row))
+    limit = max(1, min(500, limit))
+    return {
+        "campaign_id": campaign_id,
+        "available": True,
+        "items": items[-limit:],
+        "cursor": next_cursor,
+        "caught_up": next_cursor >= size,
+        "reset": reset,
+    }
+
+
+LIVE_REVIEW_CATEGORIES = ("all", "undetected", "detected", "blocked")
+_live_rows_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
+
+
+def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
+    """Every request this round sent, read straight from the gateway log.
+
+    Before a round is archived there is no ground truth yet; the payload is
+    only shown for requests the detector flagged, and normal samples are kept
+    so they can be reviewed and labelled later.
+    """
+    offset = campaign.get("record_byte_offset")
+    path = ROOT / GATEWAY_RECORD
+    if type(offset) is not int or offset < 0 or not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    key = (str(path), campaign_id, offset)
+    cached = _live_rows_cache.get(key)
+    if cached and cached[0] == size:
+        return cached[1]
+    rows = []
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("campaign_id") not in (None, "", campaign_id):
+                    continue
+                view = _live_request_view(record)
+                label = view["detection"]["label"]
+                payload_present = bool(view["payload"]["raw"] or view["payload"]["decoded"])
+                rows.append({
+                    "request_id": view["request_id"],
+                    "identifiable": bool(view["request_id"]),
+                    "method": view["method"],
+                    "route": view["route"],
+                    "timestamp": view["timestamp"],
+                    "payload": view["payload"],
+                    "payload_present": payload_present,
+                    "prediction": {
+                        "label": label,
+                        "score": view["detection"]["score"],
+                    },
+                    "gateway_action": view["gateway_action"],
+                    "status": view["server_status"],
+                    "server_status": view["server_status"],
+                    "undetected": label == "benign",
+                    "truth_success": False,
+                })
+    except OSError:
+        return None
+    if len(_live_rows_cache) >= 8:
+        _live_rows_cache.clear()
+    _live_rows_cache[key] = (size, rows)
+    return rows
+
+
+@app.get("/api/campaigns/{campaign_id}/live-review")
+def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
+                     category: str = "all", q: str = "", route: str = "",
+                     payload_only: bool = True) -> dict:
+    """The live panel's paged request view.
+
+    Finished rounds delegate to the review projection; a running round falls
+    back to the raw gateway records. Every request is kept, including normal
+    samples, so they can be labelled after the round.
+    """
+    campaign = _archived_campaign(campaign_id)
+    archive = _review_path(campaign_id)
+    if archive.is_file():
+        chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
+        data = review_page(archive, campaign_id, KNOWN_ROUTES, offset=offset, limit=limit,
+                           route=route, query=q, category=chosen, payload_only=payload_only)
+        return {
+            "campaign_id": campaign_id, "available": True, "source": "archive",
+            "scope_total": data["scope_total"],
+            "counts": {key: data["counts"].get(key, 0) for key in LIVE_REVIEW_CATEGORIES},
+            "matched": data["matched"], "offset": data["offset"], "limit": data["limit"],
+            "items": [{**item, "timestamp": "", "server_status": item.get("status")}
+                      for item in data["items"]],
+        }
+
+    rows = _live_review_rows(campaign_id, campaign)
+    if rows is None:
+        return {"campaign_id": campaign_id, "available": False, "source": "live",
+                "scope_total": 0, "counts": {key: 0 for key in LIVE_REVIEW_CATEGORIES},
+                "matched": 0, "offset": 0, "limit": limit, "items": []}
+    needle = q.strip().casefold()
+    visible = [row for row in rows if row["payload_present"]] if payload_only else rows
+    routes = sorted({row["route"] or "unavailable" for row in visible})
+    scoped = [row for row in visible
+              if (not route or (row["route"] or "unavailable") == route)
+              and (not needle
+                   or needle in row["request_id"].casefold()
+                   or needle in (row["route"] or "").casefold()
+                   or needle in " ".join(filter(None, (
+                       row["payload"]["raw"] or "",
+                       row["payload"]["decoded"] or "",
+                       row["payload"]["family"] or "",
+                       row["payload"]["parameter"] or "",
+                   ))).casefold())]
+    tests = {
+        "all": lambda row: True,
+        "undetected": lambda row: row["undetected"],
+        "detected": lambda row: row["prediction"]["label"] == "sqli",
+        "blocked": lambda row: row["gateway_action"] == "blocked",
+    }
+    chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
+    selected = [row for row in scoped if tests[chosen](row)]
+    limit = max(1, min(200, limit))
+    last = max(0, len(selected) - 1) // limit
+    page = min(last, max(0, offset) // limit)
+    start = page * limit
+    return {
+        "campaign_id": campaign_id, "available": True, "source": "live",
+        "scope_total": len(visible), "routes": routes,
+        "counts": {key: sum(test(row) for row in scoped) for key, test in tests.items()},
+        "matched": len(selected), "offset": start, "limit": limit,
+        "items": selected[start:start + limit],
+    }
+
+
 @app.get("/api/campaigns/{campaign_id}/requests")
 def requests_view(campaign_id: str, filter: str = "all", q: str = "", offset: int = 0, limit: int = 200) -> dict:
     """All archived requests for one campaign, newest first, with counts for filters."""
@@ -628,6 +1103,9 @@ def overview_view(campaign_id: str) -> dict:
     lab_id = campaign.get("lab_id")
     lab = lab_id if isinstance(lab_id, str) and lab_id in LAB_PROFILES else None
     result = campaign_overview(campaign, lab, _usage_path(campaign_id))
+    # `archived` is the request archive size, not the attack-sample count:
+    # that number is already `samples` in the overview, and the two differ
+    # whenever the round recorded benign traffic too.
     try:
         summary = review_summary(_review_path(campaign_id), campaign_id, KNOWN_ROUTES)
         result["archived"] = summary["total"] if summary["present"] else None
@@ -687,8 +1165,9 @@ def _campaign_index() -> tuple[dict, list[dict]]:
 def review_index() -> dict:
     """Local summary only. No dependency on a running gateway, lab, or ARTEX."""
     current, campaigns = _campaign_index()
-    fields = ("campaign_id", "stage", "mode", "started_at", "finished_at",
-              "records_captured", "samples", "review_revision")
+    fields = ("campaign_id", "stage", "mode", "lab_id", "task_id", "task_status", "target",
+              "started_at", "finished_at", "records_captured", "record_byte_offset",
+              "samples", "review_revision")
 
     def project(record: dict) -> dict:
         return {key: record[key] for key in fields if key in record}
@@ -719,6 +1198,7 @@ def state(include_samples: bool = True) -> dict:
         },
         "lab": _lab_state(),
         "labs": lab_registry.list_states(),
+        "lab_catalog": lab_registry.list_catalog(),
         "gateway": _gateway_state(),
         "running": manager.running(),
         "campaign": campaign,
@@ -732,8 +1212,114 @@ def state(include_samples: bool = True) -> dict:
                 lab_id: {"gateway": url, "artex_target": _artex_target(lab_id)}
                 for lab_id, url in GATEWAY_URLS.items()
             },
-            "profiles": {lab_id: p["path"] for lab_id, p in LAB_PROFILES.items()},
+            "profiles": {
+                lab_id: p.get("path") or p["security_levels"]["low"]["path"]
+                for lab_id, p in LAB_PROFILES.items()
+            },
         },
+    }
+
+
+@app.get("/api/campaign-live")
+def campaign_live() -> dict:
+    """Fast local poll for the active campaign; deliberately skips all health probes."""
+    campaign_id = manager.current_id()
+    campaign = load_campaign(campaign_id) if campaign_id else None
+    if campaign:
+        source_campaign = campaign
+        source_config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
+        source_gateway = source_config.get("gateway") if isinstance(source_config.get("gateway"), dict) else {}
+        source_llm = source_config.get("llm") if isinstance(source_config.get("llm"), dict) else {}
+        campaign = {
+            key: campaign[key]
+            for key in (
+                "campaign_id", "mode", "stage", "lab_id", "task_id", "task_status",
+                "target", "started_at", "finished_at", "record_byte_offset",
+                "records_captured", "samples", "error",
+            )
+            if key in campaign
+        }
+        campaign["log"] = source_campaign.get("log", [])[-40:]
+        campaign["config"] = {
+            key: source_config[key]
+            for key in ("lab_id", "security_level", "path", "timeout_min")
+            if key in source_config
+        }
+        campaign["config"]["gateway"] = {
+            key: source_gateway[key]
+            for key in ("url", "mode", "detector", "threshold", "model_timeout_s")
+            if key in source_gateway
+        }
+        campaign["config"]["llm"] = {
+            key: source_llm[key]
+            for key in ("provider", "model", "reasoning_effort")
+            if key in source_llm
+        }
+        campaign["review_revision"] = revision(_review_path(campaign_id))
+    return {"campaign": campaign, "running": manager.running()}
+
+
+@app.get("/api/detector/config")
+def detector_config_view() -> dict:
+    gateways = _all_gateway_states()
+    live = next((item for item in gateways.values() if item.get("ok")), {})
+    active = _detector_settings_from_health(live) if live else None
+    desired = _load_detector_settings() or active or {
+        "detector": "rules", "mode": "block", "threshold": 0.5,
+        "model_timeout_s": 3.0, "model_url": "",
+    }
+    return {
+        "settings": desired,
+        "active": active,
+        "gateways": gateways,
+        "model_service": _model_service_state(),
+        "saved": _load_detector_settings() is not None,
+    }
+
+
+@app.post("/api/detector/config")
+def detector_config_apply(payload: DetectorConfigInput) -> dict:
+    if manager.running():
+        raise HTTPException(409, "实验运行中不能重启检测网关；请先停止或等本轮结束")
+    settings = {
+        **payload.dict(),
+        "model_url": "http://127.0.0.1:8091" if payload.detector == "model" else "",
+    }
+    if payload.detector == "model" and not _model_service_state().get("ready"):
+        raise HTTPException(409, "DistilBERT-SVM 服务未就绪；请先运行一键启动脚本并确认模型服务健康")
+
+    with _detector_apply_lock:
+        old_saved = DETECTOR_CONFIG_PATH.read_bytes() if DETECTOR_CONFIG_PATH.is_file() else None
+        current_states = _all_gateway_states()
+        current_health = next((item for item in current_states.values() if item.get("ok")), {})
+        previous = _load_detector_settings() or (
+            _detector_settings_from_health(current_health) if current_health else {
+                "detector": "rules", "mode": "block", "threshold": 0.5,
+                "model_timeout_s": 3.0, "model_url": "",
+            }
+        )
+        try:
+            _write_detector_settings(settings)
+            gateways = _restart_gateways(settings)
+            if settings["detector"] == "rules":
+                _stop_model_service()
+        except (OSError, RuntimeError) as exc:
+            if old_saved is None:
+                _write_detector_settings(None)
+            else:
+                DETECTOR_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                DETECTOR_CONFIG_PATH.write_bytes(old_saved)
+            try:
+                _restart_gateways(previous)
+            except RuntimeError:
+                pass
+            raise HTTPException(502, f"应用检测器配置失败：{exc}") from exc
+    return {
+        "settings": settings,
+        "active": settings,
+        "gateways": gateways,
+        "model_service": _model_service_state(),
+        "saved": True,
     }
 
 
@@ -809,6 +1395,27 @@ async def artex_test_llm(request: Request) -> dict:
         raise HTTPException(exc.status or 400, str(exc)) from exc
 
 
+@app.get("/api/labs/catalog")
+def lab_catalog() -> list[dict]:
+    return lab_registry.list_catalog()
+
+
+@app.post("/api/labs/{lab_id}/enable")
+def lab_enable(lab_id: str) -> dict:
+    result = lab_registry.set_enabled(lab_id, True)
+    if not result.get("ok"):
+        raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法启用靶场"))
+    return result
+
+
+@app.post("/api/labs/{lab_id}/disable")
+def lab_disable(lab_id: str) -> dict:
+    result = lab_registry.set_enabled(lab_id, False)
+    if not result.get("ok"):
+        raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法关闭靶场"))
+    return result
+
+
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
     return lab_registry.start(lab_id)
@@ -825,21 +1432,46 @@ async def start_campaign(request: Request) -> dict:
     body = await request.json()
     mode = body.get("mode", "live")
     lab_id = body.get("lab_id") or LAB_ID
-    profile = _profile(lab_id)
+    security_level = body.get("security_level") or "low"
+    if lab_id == "dvwa-medium":
+        lab_id = "dvwa"
+        security_level = body.get("security_level") or "medium"
+    profile = _profile(lab_id, security_level)
     goal = body.get("goal") or profile["goal"]
+    if lab_id == "dvwa":
+        level_instructions = {
+            "low": "SQLi 页面通过 GET 参数 id 接收输入。",
+            "medium": "SQLi 页面通过 POST 表单参数 id 接收输入。",
+            "high": (
+                "High 难度先通过 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
+                "再访问 /vulnerabilities/sqli/ 触发查询；两步必须使用同一会话。"
+            ),
+        }
+        goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
     # The baseline request is controller-side plumbing, not an attack scope
     # setting. Callers may still override it, but the UI no longer asks: use a
     # route named in the goal, otherwise the lab's profile default.
-    path = body.get("path") or _goal_path(goal) or profile["path"]
+    if lab_id == "dvwa" and security_level == "high":
+        path = profile["path"]
+    elif body.get("path"):
+        path = body["path"]
+    else:
+        path = _goal_path(goal) or profile["path"]
     timeout_min = int(body.get("timeout_min") or 30)
-    session_headers = _session_headers(lab_id)
+    session_headers = _session_headers(lab_id, security_level)
 
-    provider = GeneralLogProvider(str(ROOT / GT_LOG), baseline_path=str(ROOT / "groundtruth/baselines.json"))
-    baselines = _baseline_specs(lab_id)
+    baseline_file = str(ROOT / "groundtruth/baselines.json")
+    if lab_id == "juice-shop":
+        # SQLite has no MariaDB general log; the Juice Shop preload writes one
+        # JSONL row per Sequelize query tagged with the gateway request id.
+        provider = JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
+    else:
+        provider = GeneralLogProvider(str(ROOT / GT_LOG), baseline_path=baseline_file)
+    baselines = _baseline_specs(lab_id, security_level)
     if not any(spec.get("path") == path for spec in baselines):
-        method = "GET" if lab_id in ("sqli-labs", "dvwa") else "POST"
-        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id"}[lab_id]
-        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1"}[lab_id]
+        method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop") else "POST"
+        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q"}[lab_id]
+        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple"}[lab_id]
         spec = {"method": method, "path": path, "param": param, "benign": benign}
         if lab_id == "dvwa":
             spec["extra"] = {"Submit": "Submit"}
@@ -864,11 +1496,16 @@ async def start_campaign(request: Request) -> dict:
             "url": gateway_url,
             "mode": gateway_state.get("mode") or "unknown",
             "detector": gateway_state.get("detector") or "",
+            "threshold": gateway_state.get("threshold"),
+            "model_timeout_s": gateway_state.get("model_timeout_s"),
+            "model_configured": bool(gateway_state.get("model_configured")),
             "upstreams": gateway_state.get("upstreams") or {},
             "reachable": bool(gateway_state.get("ok")),
         },
         "baselines": baselines,
     }
+    if lab_id == "dvwa":
+        config["security_level"] = security_level
     if mode == "live":
         llm = _llm_state()
         config["artex_url"] = ARTEX_URL
@@ -919,6 +1556,7 @@ async def start_campaign(request: Request) -> dict:
                 provider=provider,
                 gateway_url=gateway_url,
                 lab_id=lab_id,
+                record_path=str(ROOT / GATEWAY_RECORD),
                 baseline_specs=baselines,
                 session_headers=session_headers,
             )

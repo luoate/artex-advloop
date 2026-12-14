@@ -1,20 +1,52 @@
 import { api } from "../core/api.js";
-import { archiveChoice, bindArchivePicker, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
-import { $, beijingLog, beijingTime, count, el, escapeHtml } from "../core/dom.js";
-import { mountReview } from "./review.js";
+import { archiveChoice, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
+import { $, badge, beijingLog, beijingTime, count, el, escapeHtml, metricTile, percent, text } from "../core/dom.js";
 import { drawExplorationGraph, renderExplorationDetail, renderGraphLegend } from "../core/exploration.js";
 import { navigate } from "../core/router.js";
-import { getState, refresh } from "../core/store.js";
+import { getState, refreshCampaign } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
 export const id = "overview";
 
 let overviewCampaignId = "";
 let historyKey = "";
+let historyLoadKey = "";
+let historyPage = 0;
+let historyPageSize = 10;
+let historyRows = [];
+let historyTotal = 0;
+let historyRequest = 0;
+let historyLoading = false;
+let historyError = "";
+let historicalSelection = null;
+let auditKey = "";
+let auditLoad = 0;
 let overviewGraph = null;
+const overviewGraphCache = new Map();
 let overviewGraphKey = "";
+let overviewGraphErrorKey = "";
+let overviewGraphPendingKey = "";
 let overviewGraphLoad = 0;
+let overviewGraphTimer = null;
+let overviewGraphTimerCampaign = "";
 let overviewSelectedNode = "";
+let liveData = null;
+let liveCategory = "all";
+let liveQuery = "";
+let livePayloadOnly = true;
+let liveOffset = 0;
+let liveLimit = 10;
+let liveRequestCampaign = "";
+let liveRequestTimer = null;
+let liveRequestLoading = false;
+let liveRequestSeq = 0;
+let liveSearchTimer = null;
+let tokenOverview = null;
+let tokenKey = "";
+let tokenLoad = 0;
+let syncingTokens = false;
+let tokenMessage = "";
+const autoSyncedTokens = new Set();
 
 function stateData() {
   return getState() || {};
@@ -35,17 +67,96 @@ function stageInfo(stage) {
 }
 
 function selectedCampaign(state) {
-  return findCampaign(state, archiveChoice(state)) || {};
+  const id = archiveChoice(state);
+  const current = findCampaign(state, id);
+  const history = historyRows.find((item) => item.campaign_id === id);
+  if (state?.indexOnly && history) return { ...history, ...current };
+  return current
+    || (historicalSelection?.campaign_id === id ? historicalSelection : null)
+    || history
+    || {};
 }
 
 function updateCampaignChoice(state) {
-  const next = updateArchivePicker($("overviewCampaign"), state);
+  const next = archiveChoice(state);
   if (next !== overviewCampaignId) {
     overviewCampaignId = next;
     overviewGraph = null;
     overviewGraphKey = "";
+    overviewGraphErrorKey = "";
     overviewGraphLoad++;
     clearOverviewNode();
+  }
+}
+
+function auditMessage(message, { error = false, empty = false } = {}) {
+  $("auditContent").hidden = true;
+  $("auditMessage").hidden = false;
+  text("auditMessage", message);
+  badge("auditTag", error ? "读取失败" : empty ? "未归档" : "读取中", error ? "bad" : empty ? "warn" : "");
+}
+
+function renderAuditSummary(summary, campaign) {
+  if (!summary?.present) {
+    auditMessage("本轮尚无请求归档。", { empty: true });
+    return;
+  }
+  const metrics = summary.detection || {};
+  const positives = (metrics.tp || 0) + (metrics.fn || 0);
+  const known = Number.isInteger(metrics.known_labels);
+  $("auditMessage").hidden = true;
+  $("auditContent").hidden = false;
+  badge("auditTag", summary.pending ? "待独立标注" : summary.ambiguous ? "需核对标识" : summary.total ? "已归档" : "暂无记录",
+    summary.pending || summary.ambiguous ? "warn" : "");
+  $("stats").replaceChildren(
+    metricTile("网关记录", count(campaign?.records_captured), "本轮采集"),
+    metricTile("已归档", count(summary.total), "归属本轮"),
+    metricTile("独立标注", count(summary.total - summary.pending), "含来源与版本"),
+    metricTile("可评分", count(metrics.total), "标识唯一且判定有效"),
+  );
+  const rows = [
+    ["历史推断为正例", count(summary.legacy_positive) + " / " + count(summary.total)],
+    ["含服务端证据", count(summary.evidence) + " / " + count(summary.total)],
+    ["按归档文件确认轮次", count(summary.inherited) + " 条"],
+  ];
+  if (summary.ambiguous || summary.conflicts) {
+    rows.push(["已排除", "标识异常 " + count(summary.ambiguous) + " 条 · 轮次冲突 " + count(summary.conflicts) + " 条"]);
+  }
+  $("auditRows").replaceChildren(...rows.map(([label, value]) => {
+    const line = el("div");
+    line.append(el("span", label), el("strong", value));
+    return line;
+  }));
+  text("auditScore", positives ? "独立召回率 " + percent(metrics.recall) : "召回率不可计算");
+  text("auditNote", !known ? "缺少可唯一归属的独立标签，历史推断不计入评分。"
+    : !positives ? "本轮没有可评分的正例。" : "检出 " + metrics.tp + " / " + positives + " 条已评分正例");
+}
+
+async function loadAuditSummary(campaign) {
+  if (!campaign.campaign_id) {
+    auditKey = "";
+    auditLoad++;
+    auditMessage("选择一轮实验后查看请求复核进度。", { empty: true });
+    return;
+  }
+  const key = JSON.stringify([campaign.campaign_id, campaign.review_revision, campaign.stage, campaign.finished_at]);
+  if (key === auditKey) return;
+  auditKey = key;
+  if (["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage)
+      && campaign.review_revision === "missing") {
+    auditMessage("实验正在运行；请求会实时显示，完整复核记录将在本轮归档后生成。", { empty: true });
+    return;
+  }
+  const request = ++auditLoad;
+  auditMessage("正在读取请求复核进度…");
+  try {
+    const page = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/review?limit=1`);
+    if (request !== auditLoad || archiveChoice(stateData()) !== campaign.campaign_id) return;
+    renderAuditSummary(page.summary, campaign);
+  } catch (cause) {
+    if (request !== auditLoad) return;
+    auditKey = "";
+    auditMessage("读取请求复核进度失败：" + cause.message, { error: true });
   }
 }
 
@@ -75,14 +186,17 @@ function renderCampaign(campaign) {
   const running = ["created", "baseline", "running", "collecting", "evaluating"].includes(stage);
   const rows = [];
   if (campaign.campaign_id) {
-    rows.push(["状态", label]);
     rows.push(["开始时间", beijingTime(campaign.started_at) || "—"]);
     rows.push(["结束时间", campaign.finished_at ? beijingTime(campaign.finished_at) : running ? "进行中" : "—"]);
     const elapsed = durationText(campaign.started_at, campaign.finished_at);
     if (elapsed) rows.push(["耗时", elapsed]);
     rows.push(["Campaign", campaign.campaign_id]);
     rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
-    rows.push(["靶场", config.lab_id || campaign.lab_id || "—"]);
+    const labId = config.lab_id || campaign.lab_id || "—";
+    const labName = labId === "dvwa" && config.security_level
+      ? `DVWA · ${config.security_level.toUpperCase()}`
+      : labId;
+    rows.push(["靶场", labName]);
     rows.push(["目标", campaign.target || "—"]);
     if (config.path) rows.push(["起始路径", config.path]);
     if (llm.provider || llm.model) {
@@ -91,13 +205,15 @@ function renderCampaign(campaign) {
       rows.push(["LLM", model + thinking]);
     }
     if (gateway.url) {
-      rows.push(["网关", `${gateway.mode || "unknown"} · ${gateway.url}`]);
+      const detectorName = gateway.detector === "model" ? "DistilBERT-SVM"
+        : gateway.detector === "rules" ? "Rules v0" : gateway.detector || "未知检测器";
+      const threshold = Number.isFinite(gateway.threshold) ? ` · 阈值 ${Number(gateway.threshold).toFixed(2)}` : "";
+      rows.push(["网关", `${detectorName} · ${gateway.mode || "unknown"}${threshold} · ${gateway.url}`]);
     }
     if (config.timeout_min) rows.push(["超时", `${config.timeout_min} 分钟`]);
     if (campaign.task_id) {
       rows.push(["ARTEX 任务", campaign.task_id + (campaign.task_status ? " · " + campaign.task_status : "")]);
     }
-    rows.push(["网关请求", String(campaign.records_captured ?? 0)]);
     if (campaign.error) rows.push(["错误", campaign.error]);
   }
   $("campaignKv").innerHTML = rows.length
@@ -113,18 +229,6 @@ function renderCampaign(campaign) {
     if (atEnd || logNode.dataset.id !== campaign.campaign_id) logNode.scrollTop = logNode.scrollHeight;
     logNode.dataset.id = campaign.campaign_id || "";
   }
-}
-
-function renderFamilies(campaign) {
-  const families = campaign.families || {};
-  const entries = Object.entries(families);
-  const total = entries.reduce((sum, [, value]) => sum + value, 0) || 1;
-  $("familyBars").innerHTML = entries.length
-    ? entries.sort((a, b) => b[1] - a[1]).map(([name, value]) => `
-      <div class="bar"><span class="n">${escapeHtml(name)}</span>
-        <span class="t"><i style="width:${Math.max(3, Math.round((value / total) * 100))}%"></i></span>
-        <span class="v">${value}</span></div>`).join("")
-    : `<div class="empty">暂无数据</div>`;
 }
 
 function clearOverviewNode() {
@@ -201,6 +305,7 @@ async function loadOverviewGraph(campaign) {
   if (!campaign.campaign_id) {
     overviewGraph = null;
     overviewGraphKey = "";
+    overviewGraphPendingKey = "";
     overviewGraphLoad++;
     graphMessage("选择一轮真实攻击查看 ARTEX 探索链路。");
     return;
@@ -208,20 +313,37 @@ async function loadOverviewGraph(campaign) {
   if (!campaign.task_id) {
     overviewGraph = null;
     overviewGraphKey = "";
+    overviewGraphPendingKey = "";
     overviewGraphLoad++;
-    graphMessage("模拟回放没有 ARTEX 任务与探索链路；请选择真实攻击轮次。", {
-      tag: "模拟回放",
+    const active = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+    const liveTaskPending = campaign.mode === "live" && active;
+    graphMessage(liveTaskPending
+      ? "ARTEX 任务建立后会自动读取并刷新探索链路。"
+      : "模拟回放没有 ARTEX 任务与探索链路；请选择真实攻击轮次。", {
+      tag: liveTaskPending ? "等待任务" : "模拟回放",
     });
     return;
   }
   const key = JSON.stringify([
     campaign.campaign_id, campaign.stage, campaign.finished_at, campaign.task_id,
-    Math.floor((campaign.records_captured || 0) / 25),
   ]);
-  if (key === overviewGraphKey && overviewGraph) return;
+  const activeStage = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+  if (key === overviewGraphPendingKey) return;
+  if (key === overviewGraphKey && (overviewGraph || overviewGraphErrorKey === key)
+      && !campaign.forceGraphRefresh) return;
+  const cached = overviewGraphCache.get(campaign.campaign_id);
+  if (cached) {
+    overviewGraph = cached.graph;
+    renderOverviewGraph(cached.graph, campaign);
+    if (cached.final && !activeStage && !campaign.forceGraphRefresh) {
+      overviewGraphKey = key;
+      return;
+    }
+  }
   overviewGraphKey = key;
+  overviewGraphPendingKey = key;
   const requestId = ++overviewGraphLoad;
-  if (!overviewGraph || String(overviewGraph.task_id) !== String(campaign.task_id)) {
+  if (!cached && (!overviewGraph || String(overviewGraph.task_id) !== String(campaign.task_id))) {
     overviewGraph = null;
     graphMessage("正在读取 ARTEX 探索链路…", { tag: "加载中" });
   }
@@ -229,50 +351,376 @@ async function loadOverviewGraph(campaign) {
     const result = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/graph`);
     if (requestId !== overviewGraphLoad) return;
     overviewGraph = result;
+    const latest = findCampaign(getState(), campaign.campaign_id) || campaign;
+    const latestActive = ["created", "baseline", "running", "collecting", "evaluating"].includes(latest.stage);
+    overviewGraphCache.set(campaign.campaign_id, { graph: result, final: !latestActive });
+    while (overviewGraphCache.size > 20) {
+      overviewGraphCache.delete(overviewGraphCache.keys().next().value);
+    }
+    overviewGraphErrorKey = "";
     renderOverviewGraph(result, campaign);
   } catch (cause) {
     if (requestId !== overviewGraphLoad) return;
-    graphMessage("读取探索链路失败：" + cause.message, { tag: "读取失败" });
+    overviewGraphErrorKey = key;
+    if (cached) {
+      text("overviewGraphHint", "链路刷新失败，暂时显示最近一次成功读取的结果：" + cause.message);
+    } else {
+      graphMessage("读取探索链路失败：" + cause.message, { tag: "读取失败" });
+    }
+  } finally {
+    if (overviewGraphPendingKey === key) overviewGraphPendingKey = "";
   }
 }
 
-function renderHistory(state) {
-  const rows = state.campaigns || [];
-  const key = JSON.stringify([overviewCampaignId, rows.map(c => [c.campaign_id, c.stage, c.records_captured,
-    c.samples, c.review_revision, c.started_at, c.finished_at, c.mode])]);
+function scheduleGraphRefresh(campaign) {
+  const live = campaign?.stage === "running" && campaign.task_id;
+  if (!live) {
+    clearTimeout(overviewGraphTimer);
+    overviewGraphTimer = null;
+    overviewGraphTimerCampaign = "";
+    return;
+  }
+  if (overviewGraphTimer && overviewGraphTimerCampaign === campaign.campaign_id) return;
+  clearTimeout(overviewGraphTimer);
+  overviewGraphTimerCampaign = campaign.campaign_id;
+  overviewGraphTimer = setTimeout(async () => {
+    overviewGraphTimer = null;
+    if (document.hidden || document.querySelector('[data-page="overview"]')?.hidden) return;
+    const current = findCampaign(getState(), campaign.campaign_id) || campaign;
+    await loadOverviewGraph({ ...current, forceGraphRefresh: true });
+    scheduleGraphRefresh(current);
+  }, 4500);
+}
+
+const LIVE_REVIEW_CATEGORIES = [
+  ["all", "全部"],
+  ["undetected", "未检出"],
+  ["detected", "已检出"],
+];
+
+function renderLiveFilters() {
+  const counts = liveData?.counts || {};
+  $("liveRequestFilters").replaceChildren(...LIVE_REVIEW_CATEGORIES.map(([key, name]) => {
+    const button = el("button", name, "sample-filter");
+    button.type = "button";
+    button.dataset.liveCategory = key;
+    button.setAttribute("aria-pressed", String(liveCategory === key));
+    button.append(el("span", count(counts[key] ?? 0), "n"));
+    return button;
+  }));
+}
+
+function renderLiveRequests(campaign) {
+  const panel = $("liveRequestsPanel");
+  const available = Boolean(campaign?.campaign_id && liveData?.available !== false);
+  panel.hidden = !available;
+  if (!available) {
+    $("liveRequestsBody").innerHTML = "";
+    return;
+  }
+  const live = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+  const matched = count(liveData?.matched ?? 0);
+  badge("liveRequestsTag", live ? `实时更新 · ${matched} 条` : `${matched} 条 · 本轮结束`, live ? "ok" : "");
+  text("liveRequestsUpdated", live
+    ? "约每两秒刷新；取消「仅含 Payload」可查看全部请求"
+    : liveData?.source === "archive" ? "已读取本轮归档，分类与请求复核一致" : "正在补齐最后的请求记录…");
+  $("liveRequestsAll").hidden = !campaign.campaign_id;
+  if ($("liveRequestPayloadOnly")) $("liveRequestPayloadOnly").checked = livePayloadOnly;
+  renderLiveFilters();
+  const body = $("liveRequestsBody");
+  const items = liveData?.items || [];
+  if (!items.length) {
+    body.innerHTML = `<tr><td colspan="3" class="empty">${live ? "本轮还没有可显示的请求。" : "当前筛选没有匹配请求。"}</td></tr>`;
+  } else {
+    body.replaceChildren(...items.map(row => {
+      const tr = el("tr");
+      const title = el("td");
+      const rawPayload = row.payload?.raw || row.payload?.decoded || "";
+      const linkable = row.identifiable && liveData?.source === "archive";
+      if (linkable) {
+        const request = el("button", row.request_id || "缺少有效请求 ID", "record-link");
+        request.type = "button";
+        request.title = "在请求复核中打开该请求";
+        request.addEventListener("click", () => navigate("trace", { campaignId: campaign.campaign_id, requestId: row.request_id }));
+        title.append(request);
+      } else {
+        title.append(el("span", row.request_id || "缺少有效请求 ID", "mono"));
+      }
+      const when = beijingTime(row.timestamp || "");
+      title.append(el("span", [[row.method, row.route || "未记录路由"].filter(Boolean).join(" "), when].filter(Boolean).join(" · "), "record-route"));
+      if (rawPayload) {
+        const snippet = rawPayload.length > 96 ? rawPayload.slice(0, 96) + "…" : rawPayload;
+        const payloadNode = el("code", snippet, "record-payload");
+        payloadNode.title = rawPayload;
+        title.append(payloadNode);
+      }
+      tr.append(title);
+      const label = row.prediction?.label;
+      const detection = label === "sqli" ? "检出 SQLi" : label === "benign" ? "判为正常" : "待判定";
+      const score = Number.isFinite(row.prediction?.score) ? ` · ${Number(row.prediction.score).toFixed(2)}` : "";
+      tr.append(el("td", detection + score));
+      const action = row.gateway_action === "blocked" ? "已阻断"
+        : row.gateway_action === "forwarded" ? `已放行${row.server_status ? ` · HTTP ${row.server_status}` : ""}` : "处理中";
+      tr.append(el("td", action));
+      return tr;
+    }));
+  }
+  const limit = liveData?.limit || liveLimit;
+  const matchedTotal = liveData?.matched ?? 0;
+  const pages = Math.max(1, Math.ceil(matchedTotal / limit));
+  const page = Math.floor((liveData?.offset || 0) / limit) + 1;
+  text("livePageInfo", matchedTotal ? `${(liveData.offset || 0) + 1}–${(liveData.offset || 0) + items.length} / ${count(matchedTotal)} 条` : "");
+  text("livePageLabel", `${page} / ${pages}`);
+  $("liveFirst").disabled = $("livePrev").disabled = page <= 1;
+  $("liveLast").disabled = $("liveNext").disabled = page >= pages;
+  $("livePageSize").value = String(limit);
+}
+
+async function fetchLiveRequests(campaign) {
+  if (!campaign?.campaign_id || liveRequestLoading) return;
+  const requestId = ++liveRequestSeq;
+  liveRequestLoading = true;
+  try {
+    const params = new URLSearchParams({
+      offset: String(liveOffset), limit: String(liveLimit),
+      category: liveCategory, q: liveQuery, payload_only: livePayloadOnly ? "1" : "0",
+    });
+    const result = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/live-review?${params}`);
+    if (requestId !== liveRequestSeq || liveRequestCampaign !== campaign.campaign_id) return;
+    liveData = result;
+    liveOffset = result.offset || 0;
+    liveLimit = result.limit || liveLimit;
+  } catch {
+    // Keep the last visible page; the next tick retries.
+  } finally {
+    liveRequestLoading = false;
+    if (requestId === liveRequestSeq && liveRequestCampaign === campaign.campaign_id) {
+      renderLiveRequests(findCampaign(getState(), campaign.campaign_id) || campaign);
+    }
+  }
+}
+
+function scheduleLiveRequestRefresh(campaign) {
+  if (!campaign?.campaign_id) {
+    clearTimeout(liveRequestTimer);
+    liveRequestTimer = null;
+    liveRequestCampaign = "";
+    liveData = null;
+    renderLiveRequests(null);
+    return;
+  }
+  if (campaign.campaign_id !== liveRequestCampaign) {
+    clearTimeout(liveRequestTimer);
+    liveRequestCampaign = campaign.campaign_id;
+    liveData = null;
+    liveCategory = "all";
+    liveQuery = "";
+    livePayloadOnly = true;
+    liveOffset = 0;
+    $("liveRequestSearch").value = "";
+    if ($("liveRequestPayloadOnly")) $("liveRequestPayloadOnly").checked = true;
+    fetchLiveRequests(campaign);
+    return;
+  }
+  renderLiveRequests(campaign);
+  const active = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+  if (!active || liveRequestTimer || liveRequestLoading) return;
+  liveRequestTimer = setTimeout(async () => {
+    liveRequestTimer = null;
+    if (liveRequestCampaign !== campaign.campaign_id) return;
+    if (document.hidden || document.querySelector('[data-page="overview"]')?.hidden) return;
+    await fetchLiveRequests(findCampaign(getState(), campaign.campaign_id) || campaign);
+    if (liveRequestCampaign === campaign.campaign_id) {
+      scheduleLiveRequestRefresh(findCampaign(getState(), campaign.campaign_id) || campaign);
+    }
+  }, 2000);
+}
+
+function liveChangePage(offset) {
+  liveOffset = Math.max(0, offset);
+  fetchLiveRequests(liveCampaign());
+}
+
+function liveChangeCategory(category) {
+  if (category === liveCategory) return;
+  liveCategory = category;
+  liveOffset = 0;
+  fetchLiveRequests(liveCampaign());
+}
+
+function liveCampaign() {
+  return selectedCampaign(stateData());
+}
+
+function tokenRowsTable(title, rows) {
+  const group = el("section", null, "token-group");
+  group.append(el("h4", title));
+  const table = document.createElement("table");
+  const head = document.createElement("tr");
+  ["名称", "输入", "输出", "缓存读"].forEach(label => head.append(el("th", label)));
+  table.createTHead().append(head);
+  const body = table.createTBody();
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    [row.name, row.input_tokens, row.output_tokens, row.cache_read_tokens]
+      .forEach((value, index) => tr.append(el("td", index ? count(value) : value, index ? "mono" : "")));
+    body.append(tr);
+  }
+  group.append(table);
+  return group;
+}
+
+function renderTokenUsage(state) {
+  const campaign = tokenOverview;
+  const usage = campaign?.token_usage;
+  const connected = Boolean(state?.artex?.connected);
+  const taskId = campaign?.task_id;
+  $("syncTokenUsage").disabled = syncingTokens || !taskId || !connected;
+  $("overviewTokenStats").hidden = !usage;
+  text("overviewTokenStatus", tokenMessage || (usage
+    ? `ARTEX 任务累计 · 记录于 ${beijingTime(usage.recorded_at)}（北京时间）`
+    : !campaign?.campaign_id ? "选择实验后查看 Token 用量。"
+      : !taskId ? "该实验没有关联 ARTEX 任务。"
+        : !connected ? "尚无用量记录；连接 ARTEX 后可同步。"
+          : "正在读取该任务的 Token 用量…"));
+  const breakdownPanel = $("overviewTokenBreakdownPanel");
+  const breakdown = $("overviewTokenBreakdown");
+  if (!usage) {
+    $("overviewTokenStats").replaceChildren();
+    breakdownPanel.hidden = true;
+    breakdown.replaceChildren();
+    if (campaign?.campaign_id && taskId && connected && !syncingTokens
+        && !autoSyncedTokens.has(campaign.campaign_id)) {
+      autoSyncedTokens.add(campaign.campaign_id);
+      window.setTimeout(() => {
+        if (tokenOverview?.campaign_id === campaign.campaign_id && getState()?.artex?.connected) syncTokenUsage();
+      }, 0);
+    }
+    return;
+  }
+  const metrics = [
+    ["输入", usage.input_tokens], ["输出", usage.output_tokens],
+    ["输入 + 输出", usage.input_tokens + usage.output_tokens],
+    ["缓存读取", usage.cache_read_tokens], ["缓存写入", usage.cache_write_tokens],
+  ];
+  $("overviewTokenStats").replaceChildren(...metrics.map(([label, value]) => {
+    const group = document.createElement("div");
+    group.append(el("dt", label), el("dd", count(value)));
+    return group;
+  }));
+  const groups = [];
+  if (usage.workers?.length) groups.push(["按 worker", usage.workers]);
+  if (usage.sessions?.length) groups.push(["按会话", usage.sessions]);
+  breakdownPanel.hidden = groups.length === 0;
+  breakdown.replaceChildren(...groups.map(([title, rows]) => tokenRowsTable(title, rows)));
+}
+
+async function loadTokenUsage(campaign, state) {
+  if (!campaign.campaign_id) {
+    tokenLoad++;
+    tokenKey = "";
+    tokenOverview = null;
+    tokenMessage = "";
+    renderTokenUsage(state);
+    return;
+  }
+  const key = JSON.stringify([campaign.campaign_id, campaign.task_id, campaign.stage, campaign.finished_at]);
+  if (key === tokenKey) {
+    renderTokenUsage(state);
+    return;
+  }
+  tokenKey = key;
+  const request = ++tokenLoad;
+  tokenOverview = { campaign_id: campaign.campaign_id, task_id: campaign.task_id, token_usage: null };
+  tokenMessage = "正在读取该任务的 Token 用量…";
+  renderTokenUsage(state);
+  try {
+    const data = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/overview`);
+    if (request !== tokenLoad || archiveChoice(stateData()) !== campaign.campaign_id) return;
+    if (data.campaign_id !== campaign.campaign_id) throw new Error("实验轮次不匹配");
+    tokenOverview = data;
+    tokenMessage = "";
+    renderTokenUsage(stateData());
+  } catch (cause) {
+    if (request !== tokenLoad) return;
+    tokenMessage = "读取用量失败 · " + cause.message;
+    renderTokenUsage(stateData());
+  }
+}
+
+async function syncTokenUsage() {
+  const campaignId = tokenOverview?.campaign_id;
+  if (!campaignId || syncingTokens) return;
+  syncingTokens = true;
+  tokenMessage = "正在同步 ARTEX 用量…";
+  renderTokenUsage(stateData());
+  try {
+    const usage = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/token-usage`, { method: "POST" });
+    if (tokenOverview?.campaign_id === campaignId) {
+      tokenOverview.token_usage = usage;
+      tokenMessage = "用量已同步";
+    }
+  } catch (cause) {
+    if (tokenOverview?.campaign_id === campaignId) tokenMessage = "同步失败 · " + cause.message;
+  } finally {
+    syncingTokens = false;
+    renderTokenUsage(stateData());
+  }
+}
+
+function historySourceKey(state) {
+  return JSON.stringify((state.campaigns || []).map(c => [c.campaign_id, c.stage,
+    c.review_revision, c.finished_at]));
+}
+
+function renderHistory() {
+  const pageCount = Math.max(1, Math.ceil(historyTotal / historyPageSize));
+  historyPage = Math.min(historyPage, pageCount - 1);
+  const start = historyPage * historyPageSize;
+  const key = JSON.stringify([overviewCampaignId, historyPage, historyPageSize, historyTotal,
+    historyLoading, historyError, historyRows.map(c => [c.campaign_id, c.stage, c.records_captured,
+      c.review_revision, c.started_at, c.finished_at, c.mode])]);
+  text("historyCount", historyTotal
+    ? `${count(start + 1)}–${count(Math.min(start + historyPageSize, historyTotal))} / ${count(historyTotal)} 条`
+    : historyLoading ? "正在读取…" : "0 条实验");
+  text("historyPageLabel", historyTotal ? `${historyPage + 1} / ${pageCount}` : "0 / 0");
+  $("historyPageSize").value = String(historyPageSize);
+  $("historyPager").querySelector('[data-history-page="first"]').disabled = historyPage === 0 || !historyTotal || historyLoading;
+  $("historyPager").querySelector('[data-history-page="previous"]').disabled = historyPage === 0 || !historyTotal || historyLoading;
+  $("historyPager").querySelector('[data-history-page="next"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
+  $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   if (key === historyKey) return;
   historyKey = key;
   const body = $("historyBody");
-  $("roundTotal").textContent = count(rows.length) + " 轮";
-  $("roundList").replaceChildren(...rows.map(c => {
-    const button = el("button");
-    button.type = "button";
-    button.dataset.overviewCampaign = c.campaign_id;
-    button.setAttribute("aria-pressed", String(c.campaign_id === overviewCampaignId));
-    const start = beijingTime(c.started_at).slice(5, 16).replace("-", "/");
-    const when = el("span", start || "时间未知");
-    when.append(el("small", c.campaign_id.slice(-4)));
-    button.append(when, el("span", c.mode === "live" ? "真实" : "模拟"), el("span", count(c.records_captured)));
-    return button;
-  }));
-  if (!rows.length) {
-    $("roundList").append(el("div", "暂无实验", "empty"));
+  if (historyLoading) {
+    body.innerHTML = '<tr><td colspan="9" class="empty">正在读取历史实验…</td></tr>';
+    return;
+  }
+  if (historyError) {
+    body.replaceChildren();
+    const row = el("tr");
+    const cell = el("td", null, "empty");
+    cell.colSpan = 9;
+    cell.append(el("span", "读取历史实验失败 · " + historyError + " "));
+    const retry = el("button", "重试");
+    retry.type = "button";
+    retry.dataset.historyRetry = "1";
+    cell.append(retry);
+    row.append(cell);
+    body.append(row);
+    return;
+  }
+  if (!historyRows.length) {
     body.innerHTML = '<tr><td colspan="9" class="empty">暂无记录</td></tr>';
     return;
   }
-  const selected = $("roundList").querySelector('[aria-pressed="true"]');
-  if (selected) {
-    const list = $("roundList");
-    if (selected.offsetTop < list.scrollTop || selected.offsetTop + selected.offsetHeight > list.scrollTop + list.clientHeight) {
-      list.scrollTop = selected.offsetTop;
-    }
-  }
-  body.replaceChildren(...rows.map(c => {
+  body.replaceChildren(...historyRows.map(c => {
     const tr = el("tr");
     const title = el("td", null, "mono");
     const button = el("button", c.campaign_id, "table-link");
     button.type = "button";
     button.dataset.overviewCampaign = c.campaign_id;
+    button.setAttribute("aria-pressed", String(c.campaign_id === overviewCampaignId));
     title.append(button);
     const [stage, tone] = stageInfo(c.stage || "idle");
     const cell = el("td");
@@ -287,117 +735,313 @@ function renderHistory(state) {
   }));
 }
 
+async function loadHistoryPage(state = stateData(), force = false) {
+  const source = historySourceKey(state);
+  const key = JSON.stringify([historyPage, historyPageSize, source]);
+  if (!force && key === historyLoadKey) {
+    renderHistory();
+    return;
+  }
+  historyLoadKey = key;
+  historyLoading = true;
+  historyError = "";
+  historyRows = [];
+  historyKey = "";
+  const request = ++historyRequest;
+  renderHistory();
+  try {
+    const params = new URLSearchParams({ offset: historyPage * historyPageSize, limit: historyPageSize });
+    const page = await api("/api/campaign-history?" + params);
+    if (request !== historyRequest) return;
+    historyTotal = page.total;
+    const pageCount = Math.max(1, Math.ceil(historyTotal / historyPageSize));
+    if (historyPage >= pageCount) {
+      historyPage = pageCount - 1;
+      historyLoadKey = "";
+      historyLoading = false;
+      return loadHistoryPage(state, true);
+    }
+    historyRows = page.items || [];
+    const selectedRecord = historyRows.find(item => item.campaign_id === overviewCampaignId);
+    if (selectedRecord && !findCampaign(stateData(), overviewCampaignId)) historicalSelection = selectedRecord;
+    historyLoading = false;
+    renderHistory();
+    if (selectedRecord) render(stateData());
+  } catch (cause) {
+    if (request !== historyRequest) return;
+    historyLoading = false;
+    historyError = cause.message;
+    historyTotal = 0;
+    historyKey = "";
+    renderHistory();
+  }
+}
+
+let runLabSignature = "";
+
+function syncRunLabOptions(state) {
+  const select = $("runLab");
+  const profiles = new Set(Object.keys(state.targets?.profiles || {}));
+  const labs = (state.labs || []).filter((lab) => !profiles.size || profiles.has(lab.lab_id));
+  if (!labs.length) return;
+  const signature = labs.map((lab) => `${lab.lab_id}:${lab.name}`).join("|");
+  if (signature === runLabSignature) return;
+  runLabSignature = signature;
+  const previous = select.value;
+  select.replaceChildren(...labs.map((lab) => {
+    const option = document.createElement("option");
+    option.value = lab.lab_id;
+    option.textContent = lab.name;
+    return option;
+  }));
+  if (labs.some((lab) => lab.lab_id === previous)) select.value = previous;
+  else select.value = labs[0].lab_id;
+}
+
 function renderRunControls(state) {
   const running = Boolean(state.running);
   const connected = Boolean((state.artex || {}).connected);
-  $("runStart").disabled = running || !connected;
-  $("runStop").disabled = !running;
-  for (const field of ["runLab", "runMode", "runTimeout", "runGoal"]) {
-    $(field).disabled = running;
+  syncRunLabOptions(state);
+  const labId = $("runLab").value || "sqli-labs";
+  const healthId = labId;
+  $("runDvwaLevelField").hidden = labId !== "dvwa";
+  const lab = (state.labs || []).find(item => item.lab_id === healthId);
+  const labReady = lab?.running !== false;
+  $("runStart").disabled = running || !connected || !labReady;
+  const selected = selectedCampaign(state);
+  const isSelectedRun = running && selected.campaign_id === state.campaign?.campaign_id;
+  $("runStop").hidden = !isSelectedRun;
+  $("runStop").disabled = !isSelectedRun;
+  const notice = $("overviewRunNotice");
+  notice.hidden = !running || isSelectedRun;
+  notice.textContent = running && !isSelectedRun
+    ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
+    : "";
+  $("openCampaign").disabled = running;
+  if (running) $("openCampaign").title = "当前已有实验运行中，请先停止后再新建";
+  else {
+    $("openCampaign").disabled = Boolean(state.indexOnly);
+    $("openCampaign").removeAttribute("title");
   }
-  const tag = $("runStateTag");
-  tag.textContent = running ? "运行中" : connected ? "待机" : "未连接";
-  tag.className = "tag " + (running ? "ok" : connected ? "" : "warn");
-  const lab = $("runLab").value || "sqli-labs";
   const byLab = state.targets?.by_lab || {};
-  const target = (byLab[lab] || {}).artex_target || state.targets?.artex_target || "";
+  const target = (byLab[labId] || {}).artex_target || state.targets?.artex_target || "";
+  const level = $("runDvwaLevel").value;
+  const levelNote = labId === "dvwa"
+    ? `所选 DVWA 难度：<strong>${escapeHtml(level.toUpperCase())}</strong>${level === "high" ? "；High 通过会话输入后续页面触发查询。" : "。"} `
+    : "";
   $("runHint").innerHTML = running
-    ? "campaign 运行中，样本会在结束后汇总。"
-    : `所选靶场的 ARTEX 目标地址 <code>${escapeHtml(target)}</code>`;
+    ? "当前已有实验运行中，完成或停止后才能新建实验。"
+    : !labReady ? "所选靶场当前已停止，请先在环境与设置中启动后再创建。"
+    : !connected ? "ARTEX 尚未连接。请先到环境与设置完成连接。"
+      : `${levelNote}此靶场的目标地址由环境配置提供：<code>${escapeHtml(target)}</code>`;
 }
 
 function render(state) {
   if (!state) return;
   updateCampaignChoice(state);
   const campaign = selectedCampaign(state);
-  mountReview(id);
-  renderHistory(state);
+  if (campaign.campaign_id) {
+    historyRows = historyRows.map(item => item.campaign_id === campaign.campaign_id
+      ? { ...item, ...campaign } : item);
+  }
+  loadHistoryPage(state);
   if (state.indexOnly) {
+    $("overviewTokenStats").hidden = true;
+    $("overviewTokenBreakdownPanel").hidden = true;
+    text("overviewTokenStatus", "环境状态仍在读取，用量情况稍后显示。");
+    const selected = selectedCampaign(state);
+    renderCampaign(selected);
+    $("openCampaign").disabled = true;
     $("runStart").disabled = true;
-    $("runStop").disabled = true;
-    $("runStateTag").textContent = "环境状态未知";
-    $("campaignKv").textContent = "完整状态尚未加载";
-    $("overviewGraphHint").textContent = "完整状态尚未加载";
+    const active = Boolean(state.running && selected.campaign_id === state.campaign?.campaign_id);
+    $("runStop").hidden = !active;
+    $("runStop").disabled = !active;
+    const anotherRunning = Boolean(state.running && !active);
+    $("overviewRunNotice").hidden = !anotherRunning;
+    text("overviewRunNotice", anotherRunning
+      ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
+      : "");
+    text("runHint", "实验归档已加载；正在读取环境状态。");
+    loadAuditSummary(selected);
+    loadOverviewGraph(selected);
+    scheduleGraphRefresh(selected);
+    scheduleLiveRequestRefresh(selected);
     return;
   }
+  loadTokenUsage(campaign, state);
   renderCampaign(campaign);
-  renderFamilies(campaign);
   renderRunControls(state);
+  loadAuditSummary(campaign);
   loadOverviewGraph(campaign);
+  scheduleGraphRefresh(campaign);
+  scheduleLiveRequestRefresh(campaign);
 }
 
 async function startCampaign() {
   const button = $("runStart");
+  if (button.disabled) return;
+  // Empty means "use the lab's default goal"; the backend fills it in.
+  const goal = $("runGoal").value.trim();
+  const timeout = Number($("runTimeout").value);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 240) {
+    toast("最长运行时间需在 1 到 240 分钟之间。");
+    $("runTimeout").focus();
+    return;
+  }
   button.disabled = true;
+  $("campaignDialogCancel").disabled = true;
+  $("campaignDialogClose").disabled = true;
+  for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = true;
   try {
     const result = await api("/api/campaigns", {
       method: "POST",
       body: JSON.stringify({
         lab_id: $("runLab").value,
+        security_level: $("runLab").value === "dvwa" ? $("runDvwaLevel").value : undefined,
         mode: $("runMode").value,
-        goal: $("runGoal").value,
-        timeout_min: Number($("runTimeout").value) || 30,
+        goal,
+        timeout_min: timeout,
       }),
     });
-    toast("campaign 已启动: " + result.campaign_id, true);
-    await refresh();
-    selectCampaign(result.campaign_id);
+    $("campaignDialog").close();
+    toast("实验已启动: " + result.campaign_id, true);
+    await refreshCampaign();
+    if (!findCampaign(stateData(), result.campaign_id)) await refreshCampaign();
+    selectCampaign(result.campaign_id, null, { firstPage: true });
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (cause) {
-    toast(cause.message);
+    toast("启动失败 · " + cause.message);
   } finally {
+    $("campaignDialogCancel").disabled = false;
+    $("campaignDialogClose").disabled = false;
+    for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = false;
     button.disabled = false;
     renderRunControls(stateData());
   }
 }
 
 async function stopCampaign() {
+  const button = $("runStop");
+  if (button.disabled) return;
+  button.disabled = true;
   try {
     const campaignId = stateData().campaign?.campaign_id;
     await api(`/api/campaigns/${encodeURIComponent(campaignId)}/stop`, { method: "POST" });
     toast("已请求停止", true);
-    await refresh();
+    await refreshCampaign();
   } catch (cause) {
     toast(cause.message);
+  } finally {
+    renderRunControls(stateData());
   }
 }
 
-function selectCampaign(campaignId) {
+function selectCampaign(campaignId, campaignRecord = null, { firstPage = false } = {}) {
+  if (campaignRecord) historicalSelection = campaignRecord;
   chooseArchive(campaignId);
+  updateArchivePicker($("globalCampaign"), stateData());
+  if (firstPage) {
+    historyPage = 0;
+    historyKey = "";
+    historyLoadKey = "";
+    loadHistoryPage(stateData(), true);
+  }
   render(stateData());
 }
 
 export function init() {
-  bindArchivePicker($("overviewCampaign"), () => render(stateData()));
   $("openCampaign").addEventListener("click", () => {
-    const panel = $("configuration");
-    if (panel) panel.open = true;
-    panel?.scrollIntoView({ block: "start", behavior: "smooth" });
-    setTimeout(() => $("runGoal")?.focus({ preventScroll: true }), 280);
+    const dialog = $("campaignDialog");
+    if (!dialog.open && !$("openCampaign").disabled) dialog.showModal();
+    $("runLab").focus({ preventScroll: true });
   });
-  $("goTasks").addEventListener("click", () => navigate("tasks", { campaignId: overviewCampaignId }));
-  $("goReports").addEventListener("click", () => navigate("reports"));
-  $("roundList").addEventListener("click", event => {
-    const id = event.target.closest("[data-overview-campaign]")?.dataset.overviewCampaign;
-    if (id) selectCampaign(id);
+  $("goTrace").addEventListener("click", () => navigate("trace", { campaignId: overviewCampaignId }));
+  $("liveRequestsAll").addEventListener("click", () => {
+    if (overviewCampaignId) navigate("trace", { campaignId: overviewCampaignId });
   });
+  $("liveRequestFilters").addEventListener("click", event => {
+    const button = event.target.closest("[data-live-category]");
+    if (button) liveChangeCategory(button.dataset.liveCategory);
+  });
+  $("liveRequestSearch").addEventListener("input", () => {
+    clearTimeout(liveSearchTimer);
+    liveSearchTimer = setTimeout(() => {
+      liveQuery = $("liveRequestSearch").value.trim();
+      liveOffset = 0;
+      fetchLiveRequests(liveCampaign());
+    }, 250);
+  });
+  $("liveRequestPayloadOnly").addEventListener("change", () => {
+    livePayloadOnly = $("liveRequestPayloadOnly").checked;
+    liveOffset = 0;
+    fetchLiveRequests(liveCampaign());
+  });
+  $("livePager").addEventListener("click", event => {
+    const action = event.target.closest("[data-live-page]")?.dataset.livePage;
+    if (!action) return;
+    const limit = liveData?.limit || liveLimit;
+    const pages = Math.max(1, Math.ceil((liveData?.matched ?? 0) / limit));
+    const page = Math.floor((liveData?.offset || 0) / limit);
+    const next = ({ first: 0, previous: Math.max(0, page - 1),
+      next: Math.min(pages - 1, page + 1), last: pages - 1 })[action];
+    liveChangePage(next * limit);
+  });
+  $("livePageSize").addEventListener("change", () => {
+    liveLimit = Number($("livePageSize").value) || 10;
+    liveOffset = 0;
+    fetchLiveRequests(liveCampaign());
+  });
+  $("campaignDialogCancel").addEventListener("click", () => $("campaignDialog").close());
+  $("campaignDialogClose").addEventListener("click", () => $("campaignDialog").close());
+  $("campaignDialog").addEventListener("click", event => {
+    if (event.target === $("campaignDialog")) $("campaignDialog").close();
+  });
+  $("runLab").addEventListener("change", () => renderRunControls(stateData()));
   $("overviewNodeDetailClose").addEventListener("click", clearOverviewNode);
-  $("runLab").addEventListener("change", () => {
-    renderRunControls(stateData());
+  $("syncTokenUsage").addEventListener("click", syncTokenUsage);
+  $("historyPageSize").addEventListener("change", () => {
+    historyPageSize = Number($("historyPageSize").value) || 10;
+    historyPage = 0;
+    historyLoadKey = "";
+    loadHistoryPage(stateData(), true);
+  });
+  $("historyPager").addEventListener("click", event => {
+    const action = event.target.closest("[data-history-page]")?.dataset.historyPage;
+    if (!action) return;
+    const pageCount = Math.max(1, Math.ceil(historyTotal / historyPageSize));
+    historyPage = ({ first: 0, previous: Math.max(0, historyPage - 1),
+      next: Math.min(pageCount - 1, historyPage + 1), last: pageCount - 1 })[action];
+    historyLoadKey = "";
+    loadHistoryPage(stateData(), true);
   });
   $("runStart").addEventListener("click", startCampaign);
   $("runStop").addEventListener("click", stopCampaign);
+  $("runLab").addEventListener("change", () => renderRunControls(stateData()));
+  $("runDvwaLevel").addEventListener("change", () => renderRunControls(stateData()));
   $("historyBody").addEventListener("click", (event) => {
+    if (event.target.closest("[data-history-retry]")) {
+      historyLoadKey = "";
+      loadHistoryPage(stateData(), true);
+      return;
+    }
     const campaignId = event.target.closest("[data-overview-campaign]")?.dataset.overviewCampaign;
     if (campaignId) {
-      selectCampaign(campaignId);
+      selectCampaign(campaignId, historyRows.find(item => item.campaign_id === campaignId));
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   });
 }
 
 export function onShow(params) {
-  mountReview(id, params);
+  if (params?.campaignId) {
+    chooseArchive(params.campaignId);
+    updateArchivePicker($("globalCampaign"), stateData());
+  }
+  historyLoadKey = "";
+  loadHistoryPage(stateData(), true);
+  render(stateData());
+  scheduleGraphRefresh(selectedCampaign(stateData()));
+  scheduleLiveRequestRefresh(selectedCampaign(stateData()));
 }
 
 export function onState(state) {

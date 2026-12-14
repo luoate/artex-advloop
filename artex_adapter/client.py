@@ -187,6 +187,14 @@ class ArtexClient:
             "POST", "/api/tasks/control/batch", json={"task_ids": task_ids, "action": action}
         )
 
+    def add_goal(self, task_id: str, text: str, vulnclass: str = "") -> dict:
+        """Append a human goal. ARTEX revives a terminal task when this is added,
+        which is how an early `goal_met` completion is resumed."""
+        payload = {"text": text}
+        if vulnclass:
+            payload["vulnclass"] = vulnclass
+        return self._request("POST", f"/api/tasks/{task_id}/goals", json=payload)
+
     def health(self) -> dict:
         return self._request("GET", "/api/health", auth=False)
 

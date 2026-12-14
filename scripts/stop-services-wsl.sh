@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set +e
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT" || exit 1
+status=0
+
+echo "Stopping detection gateways..."
+bash scripts/gateways.sh stop || status=1
+
+echo "Stopping SQLi-Labs, DVWA, DVNA, and Juice Shop..."
+pkill -f '[p]hp -S 0.0.0.0:18080' 2>/dev/null || true
+pkill -f '[p]hp -S 0.0.0.0:18081' 2>/dev/null || true
+pkill -f '[n]ode -r ./gt-prepend.js server.js' 2>/dev/null || true
+pkill -f '[g]t-prepend.js build/app.js' 2>/dev/null || true
+
+echo "Stopping project MariaDB..."
+service mariadb stop >/dev/null 2>&1 || true
+
+if [[ -f "$ROOT/artex/.env" ]]; then
+  echo "Stopping ARTEX compose services..."
+  (cd "$ROOT/artex" && docker compose down) || status=1
+else
+  echo "No artex/.env; skipping ARTEX compose services."
+fi
+
+exit "$status"

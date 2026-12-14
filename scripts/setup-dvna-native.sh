@@ -3,7 +3,7 @@
 #   wsl -d DockerEngine -e bash /mnt/c/.../scripts/setup-dvna-native.sh
 set -euo pipefail
 
-ROOT=/mnt/c/Users/admin/Desktop/artex-advloop
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/labs/dvna/app"
 PORT="${DVNA_PORT:-18082}"
 DB_NAME=dvna

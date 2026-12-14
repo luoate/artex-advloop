@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Native (no-Docker) OWASP Juice Shop in WSL with per-request SQL truth logging.
+#   wsl -d DockerEngine -e bash /mnt/c/.../scripts/setup-juice-shop-native.sh
+#
+# Uses the prebuilt Linux release bundle (v17.3.0, Node 18, includes
+# node_modules and the compiled server) instead of npm install, because the
+# repo's devDependencies pull a git dependency from GitHub.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORT="${JUICE_SHOP_PORT:-18083}"
+VERSION="${JUICE_SHOP_VERSION:-17.3.0}"
+LOG_DIR="$ROOT/labs/juice-shop/gt"
+LOG="$LOG_DIR/queries.jsonl"
+PREPEND="$ROOT/labs/juice-shop/gt-prepend.js"
+NODE_BIN="${JUICE_SHOP_NODE:-/opt/artex-labs/node18/bin/node}"
+RUN_DIR=/opt/artex-labs/juice-shop
+RELEASE_ROOT=/opt/artex-labs/juice-shop-release
+DOWNLOAD_DIR=/opt/artex-labs/downloads
+TARBALL="$DOWNLOAD_DIR/juice-shop-${VERSION}_node18_linux_x64.tgz"
+RELEASE_URL="https://github.com/juice-shop/juice-shop/releases/download/v${VERSION}/juice-shop-${VERSION}_node18_linux_x64.tgz"
+
+[ -f "$PREPEND" ] || { echo "missing $PREPEND" >&2; exit 1; }
+
+# The release's native modules (libxmljs, sqlite3) are compiled for the
+# official Node 18 ABI (108). Ubuntu's node package here reports a different
+# ABI, so use an official Node 18 binary installed under /opt.
+if [ ! -x "$NODE_BIN" ]; then
+  mkdir -p /opt/artex-labs
+  NODE_URL="${JUICE_SHOP_NODE_URL:-https://npmmirror.com/mirrors/node/v18.20.4/node-v18.20.4-linux-x64.tar.xz}"
+  echo "installing Node 18 runtime from $NODE_URL..."
+  curl -sS -L --retry 3 -m 300 -o /opt/artex-labs/node18.tar.xz "$NODE_URL"
+  rm -rf /opt/artex-labs/node18 /opt/artex-labs/node18tmp
+  mkdir -p /opt/artex-labs/node18tmp
+  tar xJf /opt/artex-labs/node18.tar.xz -C /opt/artex-labs/node18tmp --strip-components=1
+  mv /opt/artex-labs/node18tmp /opt/artex-labs/node18
+  rm -f /opt/artex-labs/node18.tar.xz
+fi
+
+# --- release bundle: reuse the extracted copy, fetch only when absent ---
+SRC="$RELEASE_ROOT/juice-shop_${VERSION}"
+if [ ! -f "$SRC/build/app.js" ]; then
+  mkdir -p "$DOWNLOAD_DIR" "$RELEASE_ROOT"
+  if [ ! -f "$TARBALL" ]; then
+    echo "downloading Juice Shop ${VERSION} release bundle..."
+    curl -L --retry 3 -m 600 -o "$TARBALL" "$RELEASE_URL"
+  fi
+  tar xzf "$TARBALL" -C "$RELEASE_ROOT"
+fi
+[ -f "$SRC/build/app.js" ] || { echo "release bundle is missing build/app.js" >&2; exit 1; }
+
+# Run from the WSL ext4 disk; /mnt/c 9p cannot host node_modules reliably.
+mkdir -p "$RUN_DIR"
+if [ ! -f "$RUN_DIR/.release-ok" ]; then
+  echo "installing Juice Shop runtime into $RUN_DIR..."
+  mkdir -p "$RUN_DIR"
+  # The release's data/ carries static assets the app copies at startup; only
+  # the sqlite database is discarded (removed below).
+  rsync -a "$SRC/" "$RUN_DIR/"
+  touch "$RUN_DIR/.release-ok"
+fi
+cp -f "$PREPEND" "$RUN_DIR/gt-prepend.js"
+rm -rf "$RUN_DIR/data/juiceshop.sqlite" "$RUN_DIR/data/juiceshop.sqlite-journal" 2>/dev/null || true
+
+mkdir -p "$LOG_DIR"
+touch "$LOG"
+chmod 666 "$LOG" 2>/dev/null || true
+: > "$LOG"
+
+# --- start the app (PORT is read directly by build/server.js) ---
+pkill -f '[g]t-prepend.js build/app.js' 2>/dev/null || true
+sleep 1
+cd "$RUN_DIR"
+export PORT="$PORT" GT_SQL_LOG="$LOG" NODE_ENV=production
+# setsid: detach from the wsl bash session, otherwise the process is reaped
+# when this script exits.
+setsid nohup "$NODE_BIN" -r ./gt-prepend.js build/app.js >/tmp/juice-shop.log 2>&1 < /dev/null &
+
+for _ in $(seq 1 90); do
+  code="$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$PORT/rest/products/search?q=apple" || true)"
+  [ "$code" = "200" ] && break
+  sleep 1
+done
+code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:$PORT/rest/products/search?q=apple" || true)"
+echo "juice-shop http $code on port $PORT"
+if [ "$code" != "200" ]; then
+  echo "juice-shop did not become ready; log tail:" >&2
+  tail -n 40 /tmp/juice-shop.log >&2 || true
+  exit 1
+fi
+
+echo "sql truth log: $LOG"
+tail -n 6 /tmp/juice-shop.log

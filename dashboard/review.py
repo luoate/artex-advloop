@@ -61,10 +61,10 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     truth_success = truth.get("success") is True
     legacy_evaded = labels.get("evaded") is True
     payload_present = bool(raw_payload or decoded_payload)
-    # A "bypass" is only meaningful for a request that carried a payload, was
-    # forwarded, was not flagged by the detector, and has server-side success.
-    undetected = (payload_present and action != "blocked" and answer == "benign"
-                  and (truth_success or legacy_evaded))
+    # Report what was observed, not a conclusion: "undetected" only means the
+    # detector answered benign. Whether the request is an attack, normal
+    # traffic, or a bypass is left to the human reviewer.
+    undetected = answer == "benign"
     return {
         "_fingerprint": fingerprint(sample),
         "_source_digest": source_fingerprint(sample),

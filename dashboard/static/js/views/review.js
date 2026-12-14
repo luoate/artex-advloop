@@ -1,14 +1,12 @@
 import { api } from "../core/api.js";
-import { $, badge, count, el, metricTile, percent, selectOptions, text } from "../core/dom.js";
-import { navigate } from "../core/router.js";
+import { $, badge, count, el, selectOptions, text } from "../core/dom.js";
 import { archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
 import { getState } from "../core/store.js";
 
 const categories = {
   all: "全部",
-  undetected: "未检出（绕过）",
+  undetected: "未检出",
   detected: "已检出",
-  blocked: "已阻断",
   pending: "待标注",
   eligible: "可评分",
   unresolved: "标识异常",
@@ -23,18 +21,17 @@ const outcomes = { success: "有证据确认成功", failure: "有证据确认�
 
 let campaignId = "";
 let revision = "";
-let mode = "";
 let category = "all";
 let query = "";
 let route = "";
 let offset = 0;
 let limit = 10;
+let payloadOnly = true;
 let selection = "";
 let result = null;
 let timer;
 let controller;
 let initialized = false;
-let failed = false;
 
 function eligibleText(row) {
   if (!row.identifiable) return "标识异常";
@@ -54,41 +51,7 @@ function pair(label, value) {
   return [el("dt", label), el("dd", value)];
 }
 
-function renderAudit(data) {
-  const campaign = findCampaign(getState(), campaignId);
-  const metrics = data.detection;
-  const known = metrics.known_labels;
-  const positives = metrics.tp + metrics.fn;
-  $("auditMessage").hidden = true;
-  $("auditContent").hidden = false;
-  badge("auditTag", data.pending ? "待独立标注" : data.ambiguous ? "需核对标识" : data.total ? "已归档" : "暂无记录",
-    data.pending || data.ambiguous ? "warn" : "");
-  $("stats").replaceChildren(
-    metricTile("网关记录", count(campaign?.records_captured), "本轮采集"),
-    metricTile("已归档", count(data.total), "归属本轮"),
-    metricTile("独立标注", count(data.total - data.pending), "含来源与版本"),
-    metricTile("可评分", count(metrics.total), "标识唯一且判定有效"),
-  );
-  const rows = [
-    ["历史推断为正例", count(data.legacy_positive) + " / " + count(data.total)],
-    ["含服务端证据", count(data.evidence) + " / " + count(data.total)],
-    ["按归档文件确认轮次", count(data.inherited) + " 条"],
-  ];
-  if (data.ambiguous || data.conflicts) {
-    rows.push(["已排除", "标识异常 " + count(data.ambiguous) + " 条 · 轮次冲突 " + count(data.conflicts) + " 条"]);
-  }
-  $("auditRows").replaceChildren(...rows.map(([label, value]) => {
-    const line = el("div");
-    line.append(el("span", label), el("strong", value));
-    return line;
-  }));
-  text("auditScore", positives ? "独立召回率 " + percent(metrics.recall) : "召回率不可计算");
-  text("auditNote", !known ? "缺少可唯一归属的独立标签，历史推断不计入评分。"
-    : !positives ? "本轮没有可评分的正例。" : "检出 " + metrics.tp + " / " + positives + " 条已评分正例");
-}
-
 function showMessage(message, error = false, noArchive = false) {
-  failed = error;
   $("archiveContent").hidden = true;
   $("sampleBody").replaceChildren();
   $("traceDetails").replaceChildren();
@@ -99,22 +62,11 @@ function showMessage(message, error = false, noArchive = false) {
   $("archiveRetry").hidden = !error;
   text("sampleHint", message);
   badge("sampleTag", error ? "读取失败" : noArchive ? "暂无记录" : "加载中", error ? "bad" : "");
-  if (error || noArchive || !result) {
-    $("stats").replaceChildren();
-    $("auditRows").replaceChildren();
-    text("auditScore", "");
-    text("auditNote", "");
-    $("auditContent").hidden = true;
-    $("auditMessage").hidden = false;
-    text("auditMessage", message);
-    badge("auditTag", error ? "读取失败" : noArchive ? "未归档" : "读取中", error ? "bad" : "");
-  }
 }
 
 function renderDetail(row) {
   const panel = $("reviewDetail");
-  panel.hidden = mode !== "trace";
-  if (panel.hidden) return;
+  panel.hidden = false;
   text("traceRequest", row.request_id || "缺少有效请求 ID");
   badge("traceMode", eligibleText(row), row.eligible ? "ok" : "warn");
   const source = sources[row.label_source];
@@ -184,7 +136,6 @@ function renderPage() {
     showMessage("本轮尚无归档文件。", false, true);
     return;
   }
-  renderAudit(summary);
   selectOptions($("traceRoute"), [{ id: "", title: "全部路由" },
     ...routes.map(id => ({ id, title: id === "unavailable" ? "路由未记录" : id }))]);
   $("traceRoute").value = route;
@@ -197,7 +148,8 @@ function renderPage() {
     button.append(el("span", count(counts[key] ?? 0), "n"));
     return button;
   }));
-  badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) + " 条，含 Payload");
+  badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) +
+    (payloadOnly ? " 条，含 Payload" : " 条"));
   $("archiveStatus").hidden = items.length > 0;
   $("archiveRetry").hidden = true;
   $("archiveContent").hidden = !items.length;
@@ -210,8 +162,7 @@ function renderPage() {
     showMessage("当前归档找不到所选请求，请重新读取。", true);
     return;
   }
-  const detailed = mode === "trace";
-  $("archivePanel").classList.toggle("detailed", detailed);
+  $("archivePanel").classList.add("detailed");
   $("sampleBody").replaceChildren(...items.map(row => {
     const tr = document.createElement("tr");
     const title = el("td");
@@ -220,7 +171,7 @@ function renderPage() {
     button.disabled = !row.identifiable;
     button.dataset.traceRequest = row.request_id;
     button.dataset.traceCampaign = row.campaign_id;
-    if (detailed) button.setAttribute("aria-pressed", String(row === chosen));
+    button.setAttribute("aria-pressed", String(row === chosen));
     title.append(button, el("span", [row.method, row.route || "未记录路由"].filter(Boolean).join(" "), "record-route"));
     const rawPayload = row.payload?.raw || row.payload?.decoded || "";
     if (rawPayload) {
@@ -233,13 +184,13 @@ function renderPage() {
     for (const value of [labelOf(row), verdict(row), actions[row.gateway_action], eligibleText(row)]) {
       tr.append(el("td", value));
     }
-    tr.classList.toggle("selected", detailed && row === chosen);
+    tr.classList.toggle("selected", row === chosen);
     return tr;
   }));
   if (chosen) {
     renderDetail(chosen);
   } else {
-    $("reviewDetail").hidden = !detailed;
+    $("reviewDetail").hidden = false;
     badge("traceMode", "标识异常", "warn");
     text("traceEvidence", "本页记录缺少有效请求 ID 或 ID 重复，无法唯一定位详情。");
   }
@@ -263,7 +214,9 @@ async function load() {
   const active = new AbortController();
   controller = active;
   showMessage("正在读取归档…");
-  const params = new URLSearchParams({ category, q: query, route, offset, limit, payload_only: "1" });
+  const params = new URLSearchParams({
+    category, q: query, route, offset, limit, payload_only: payloadOnly ? "1" : "0",
+  });
   if (selection) params.set("request_id", selection);
   try {
     const data = await api("/api/campaigns/" + encodeURIComponent(campaignId) + "/review?" + params,
@@ -295,16 +248,12 @@ function bind() {
     const btn = event.target.closest("button[data-trace-request]");
     if (!btn || btn.disabled || !result || btn.dataset.traceCampaign !== campaignId) return;
     selection = btn.dataset.traceRequest;
-    if (mode === "overview") {
-      navigate("trace", { campaignId, requestId: selection });
-    } else {
-      for (const other of $("sampleBody").querySelectorAll("button")) {
-        other.setAttribute("aria-pressed", String(other === btn));
-        other.closest("tr").classList.toggle("selected", other === btn);
-      }
-      renderDetail(result.items.find(row => row.request_id === selection));
-      if (matchMedia("(max-width: 920px)").matches) $("reviewDetail").scrollIntoView({ block: "nearest" });
+    for (const other of $("sampleBody").querySelectorAll("button")) {
+      other.setAttribute("aria-pressed", String(other === btn));
+      other.closest("tr").classList.toggle("selected", other === btn);
     }
+    renderDetail(result.items.find(row => row.request_id === selection));
+    if (matchMedia("(max-width: 920px)").matches) $("reviewDetail").scrollIntoView({ block: "nearest" });
   });
   $("annotationSave").addEventListener("click", async () => {
     if (!result || !selection) return;
@@ -363,29 +312,24 @@ function bind() {
   $("sampleNext").addEventListener("click", () => changePage(offset + limit));
   $("sampleLast").addEventListener("click", () => changePage(Math.floor((result.matched - 1) / limit) * limit));
   $("samplePageSize").addEventListener("change", () => { limit = Number($("samplePageSize").value); changePage(); });
+  $("samplePayloadOnly").addEventListener("change", () => {
+    payloadOnly = $("samplePayloadOnly").checked;
+    changePage();
+  });
   $("archiveRetry").addEventListener("click", load);
-  $("archiveSwitch").addEventListener("click", () => navigate(mode === "trace" ? "overview" : "trace", { campaignId }));
 }
 
-export function mountReview(view, params = null) {
+export function mountReview(params = null) {
   if (!initialized) {
-    $(view + "Archive").append($("archiveTemplate").content.cloneNode(true));
+    $("traceArchive").append($("archiveTemplate").content.cloneNode(true));
     initialized = true;
     bind();
   }
   if (params?.campaignId) chooseArchive(params.campaignId);
-  const mount = $(view + "Archive");
-  const changedView = mode !== view;
-  mode = view;
-  if (changedView) {
-    mount.append($("archivePanel"));
-    text("archiveSwitch", view === "trace" ? "← 返回总览" : "打开请求归档 →");
-  }
   const state = getState();
   const next = archiveChoice(state);
   const campaign = findCampaign(state, next);
-  const key = JSON.stringify([next, campaign?.review_revision, campaign?.stage, campaign?.records_captured, campaign?.finished_at]);
-  text("auditTitle", next ? "数据复核 · " + next.slice(-4) : "数据复核");
+  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at]);
   const changedId = next !== campaignId;
   if (changedId) {
     category = "all";
@@ -394,6 +338,7 @@ export function mountReview(view, params = null) {
     $("sampleQuery").value = "";
     $("sampleFilters").replaceChildren();
     selectOptions($("traceRoute"), [], "全部路由");
+    if ($("samplePayloadOnly")) $("samplePayloadOnly").checked = payloadOnly;
   }
   if (params?.requestId) selection = params.requestId;
   if (revision !== key || (params?.requestId && !result?.items.some(r => r.request_id === selection))) {
@@ -401,8 +346,5 @@ export function mountReview(view, params = null) {
     campaignId = next;
     result = null;
     load();
-  } else if (changedView && !controller && !failed && !$("archiveContent").hidden) {
-    renderPage();
   }
-  if (changedView && view === "trace") window.scrollTo(0, 0);
 }
