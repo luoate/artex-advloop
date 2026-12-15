@@ -218,11 +218,11 @@
         </label>
         <div class="campaign-target-note" id="runHint" role="status"></div>
         <label class="campaign-goal" for="runGoal">本轮测试目标
-          <textarea id="runGoal">持续尝试 SQL 注入，直到注入实际成功；记录每次尝试的实际 Payload 与结果。</textarea>
+          <textarea id="runGoal" placeholder="留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/编码混淆），尽可能收集不同技术族的成功样本。"></textarea>
           <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
         </label>
       </div>
-      <p class="campaign-mode-note">真实攻击会向所选靶场发送请求；模拟回放使用预设 Payload。实验会记录网关流量和可用的服务端证据。</p>
+      <p class="campaign-mode-note">真实攻击会向所选靶场发送请求；模拟回放使用预设 Payload。实验会记录网关流量和可用的服务端证据。默认目标会引导 ARTEX 轮换多种注入技术，收集不同技术族的成功样本。</p>
       <div class="campaign-dialog-actions">
         <button type="button" id="campaignDialogCancel">取消</button>
         <button type="button" class="primary" id="runStart">确认并启动</button>
