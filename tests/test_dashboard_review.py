@@ -140,6 +140,24 @@ def test_live_review_uses_archive_when_finished(archive):
     assert {row["request_id"] for row in everything["items"]} == {"r-hit", "r-miss", "r-page"}
 
 
+def test_review_exposes_truth_success_for_live_bypass_rows(archive):
+    client, write = archive
+    write([{
+        "request_id": "r-bypass",
+        "payload": {"raw": "admin' OR '1'='1", "decoded": "admin' OR '1'='1",
+                    "location": "body-json", "param": "username", "family": "boolean"},
+        "detection": {"label": "benign"},
+        "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
+        "gateway": {"blocked": False, "server_status": 401},
+    }])
+    item = client.get(URL).json()["items"][0]
+    assert item["truth_success"] is True
+    assert item["prediction"]["label"] == "benign"
+    assert item["gateway_action"] == "forwarded"
+    assert item["evidence"] == ["query_struct_diff"]
+    assert item["payload"]["parameter"] == "username"
+
+
 def test_review_resolves_old_rows_by_archive_and_request(archive):
     client, write = archive
     rows = [

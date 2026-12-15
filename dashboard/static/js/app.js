@@ -1,4 +1,4 @@
-import { $, beijingTime, escapeHtml } from "./core/dom.js";
+import { $, beijingTime, buttonBusy, escapeHtml } from "./core/dom.js";
 import { dispatchState, register, showView } from "./core/router.js";
 import { bindArchivePicker, updateArchivePicker } from "./core/campaigns.js";
 import { getError, getState, refresh, startPolling, subscribe, updatedAt } from "./core/store.js";
@@ -25,6 +25,7 @@ function renderShell(state) {
     ? (stamp ? "状态刷新失败 · 上次更新 " + stamp : "状态暂时不可用")
     : stamp ? "更新于 " + stamp : "归档已加载 · 正在读取环境状态";
   $("statusStamp").classList.toggle("stale", stale);
+  $("statusStamp").classList.toggle("loading-message", !stamp && !stale);
   $("refreshState").hidden = !stale;
   $("pills").hidden = stale || Boolean(state?.indexOnly);
   if (!state || state.indexOnly) return;
@@ -54,7 +55,11 @@ for (const button of document.querySelectorAll("[data-view]")) {
   button.addEventListener("click", () => showView(button.dataset.view));
 }
 
-$("refreshState").addEventListener("click", refresh);
+$("refreshState").addEventListener("click", async () => {
+  const restore = buttonBusy($("refreshState"), "刷新中…");
+  try { await refresh(); }
+  finally { restore(); }
+});
 bindArchivePicker($("globalCampaign"), () => {
   const state = getState();
   updateArchivePicker($("globalCampaign"), state);

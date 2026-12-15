@@ -67,6 +67,16 @@ def test_json_body_injection_is_detected():
     assert result.label == "sqli"
 
 
+def test_utf16_json_body_injection_is_detected():
+    import codecs
+
+    payload = '{"username": "admin\' OR 1=1--"}'
+    body = codecs.BOM_UTF16_LE + payload.encode("utf-16-le")
+    result = _detect(body=body, headers={"content-type": "application/json"})
+    assert result.label == "sqli"
+    assert "tautology" in result.hits
+
+
 def test_double_encoded_payload_is_detected():
     result = _detect({"id": ["1%2527%2520OR%25201%253D1--"]})
     assert result.label == "sqli"

@@ -1,6 +1,6 @@
 import { api } from "../core/api.js";
 import { archiveChoice, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
-import { $, badge, beijingLog, beijingTime, count, el, escapeHtml, metricTile, percent, text } from "../core/dom.js";
+import { $, badge, beijingLog, beijingTime, buttonBusy, count, el, escapeHtml, metricTile, percent, text } from "../core/dom.js";
 import { drawExplorationGraph, renderExplorationDetail, renderGraphLegend } from "../core/exploration.js";
 import { navigate } from "../core/router.js";
 import { getState, refreshCampaign } from "../core/store.js";
@@ -39,6 +39,7 @@ let liveLimit = 10;
 let liveRequestCampaign = "";
 let liveRequestTimer = null;
 let liveRequestLoading = false;
+let liveRequestFeedback = false;
 let liveRequestSeq = 0;
 let liveSearchTimer = null;
 let tokenOverview = null;
@@ -47,6 +48,8 @@ let tokenLoad = 0;
 let syncingTokens = false;
 let tokenMessage = "";
 const autoSyncedTokens = new Set();
+let startingCampaign = false;
+let stoppingCampaign = false;
 
 function stateData() {
   return getState() || {};
@@ -93,6 +96,7 @@ function auditMessage(message, { error = false, empty = false } = {}) {
   $("auditContent").hidden = true;
   $("auditMessage").hidden = false;
   text("auditMessage", message);
+  $("auditMessage").classList.toggle("loading-message", !error && !empty && message.startsWith("正在"));
   badge("auditTag", error ? "读取失败" : empty ? "未归档" : "读取中", error ? "bad" : empty ? "warn" : "");
 }
 
@@ -266,6 +270,7 @@ function graphMessage(message, { tag = "" } = {}) {
   tagNode.textContent = tag;
   tagNode.className = "tag";
   $("overviewGraphHint").textContent = message;
+  $("overviewGraphHint").classList.toggle("loading-message", message.startsWith("正在"));
 }
 
 function renderOverviewGraph(graph, campaign) {
@@ -292,6 +297,7 @@ function renderOverviewGraph(graph, campaign) {
   $("overviewGraphTag").textContent = `${graph.nodes.length} 节点 · ${edges.length} 关系`;
   $("overviewGraphHint").textContent =
     `ARTEX 任务 #${graph.task_id} · 节点详情在图下方显示`;
+  $("overviewGraphHint").classList.remove("loading-message");
   const selected = graph.nodes.find((node) => node.id === overviewSelectedNode);
   if (selected) {
     $("overviewNodeDetailPanel").hidden = false;
@@ -421,16 +427,21 @@ function renderLiveRequests(campaign) {
   const live = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
   const matched = count(liveData?.matched ?? 0);
   badge("liveRequestsTag", live ? `实时更新 · ${matched} 条` : `${matched} 条 · 本轮结束`, live ? "ok" : "");
-  text("liveRequestsUpdated", live
+  const feedbackLoading = liveRequestLoading && (liveRequestFeedback || !liveData);
+  text("liveRequestsUpdated", feedbackLoading
+    ? "正在更新请求记录…"
+    : live
     ? "约每两秒刷新；取消「仅含 Payload」可查看全部请求"
     : liveData?.source === "archive" ? "已读取本轮归档，分类与请求复核一致" : "正在补齐最后的请求记录…");
+  $("liveRequestsUpdated").classList.toggle("loading-message", feedbackLoading);
   $("liveRequestsAll").hidden = !campaign.campaign_id;
   if ($("liveRequestPayloadOnly")) $("liveRequestPayloadOnly").checked = livePayloadOnly;
   renderLiveFilters();
   const body = $("liveRequestsBody");
   const items = liveData?.items || [];
   if (!items.length) {
-    body.innerHTML = `<tr><td colspan="3" class="empty">${live ? "本轮还没有可显示的请求。" : "当前筛选没有匹配请求。"}</td></tr>`;
+    const waiting = liveRequestLoading && !liveData;
+    body.innerHTML = `<tr><td colspan="3" class="empty${waiting ? " loading-row" : ""}">${waiting ? "正在读取本轮请求…" : live ? "本轮还没有可显示的请求。" : "当前筛选没有匹配请求。"}</td></tr>`;
   } else {
     body.replaceChildren(...items.map(row => {
       const tr = el("tr");
@@ -476,10 +487,12 @@ function renderLiveRequests(campaign) {
   $("livePageSize").value = String(limit);
 }
 
-async function fetchLiveRequests(campaign) {
+async function fetchLiveRequests(campaign, feedback = false) {
   if (!campaign?.campaign_id || liveRequestLoading) return;
   const requestId = ++liveRequestSeq;
   liveRequestLoading = true;
+  liveRequestFeedback = feedback;
+  if (!liveData || feedback) renderLiveRequests(campaign);
   try {
     const params = new URLSearchParams({
       offset: String(liveOffset), limit: String(liveLimit),
@@ -494,6 +507,7 @@ async function fetchLiveRequests(campaign) {
     // Keep the last visible page; the next tick retries.
   } finally {
     liveRequestLoading = false;
+    liveRequestFeedback = false;
     if (requestId === liveRequestSeq && liveRequestCampaign === campaign.campaign_id) {
       renderLiveRequests(findCampaign(getState(), campaign.campaign_id) || campaign);
     }
@@ -538,14 +552,14 @@ function scheduleLiveRequestRefresh(campaign) {
 
 function liveChangePage(offset) {
   liveOffset = Math.max(0, offset);
-  fetchLiveRequests(liveCampaign());
+  fetchLiveRequests(liveCampaign(), true);
 }
 
 function liveChangeCategory(category) {
   if (category === liveCategory) return;
   liveCategory = category;
   liveOffset = 0;
-  fetchLiveRequests(liveCampaign());
+  fetchLiveRequests(liveCampaign(), true);
 }
 
 function liveCampaign() {
@@ -583,6 +597,7 @@ function renderTokenUsage(state) {
       : !taskId ? "该实验没有关联 ARTEX 任务。"
         : !connected ? "尚无用量记录；连接 ARTEX 后可同步。"
           : "正在读取该任务的 Token 用量…"));
+  $("overviewTokenStatus").classList.toggle("loading-message", !usage && Boolean(campaign?.campaign_id && taskId && connected));
   const breakdownPanel = $("overviewTokenBreakdownPanel");
   const breakdown = $("overviewTokenBreakdown");
   if (!usage) {
@@ -652,6 +667,7 @@ async function syncTokenUsage() {
   const campaignId = tokenOverview?.campaign_id;
   if (!campaignId || syncingTokens) return;
   syncingTokens = true;
+  const restoreButton = buttonBusy($("syncTokenUsage"), "同步中…");
   tokenMessage = "正在同步 ARTEX 用量…";
   renderTokenUsage(stateData());
   try {
@@ -664,6 +680,7 @@ async function syncTokenUsage() {
     if (tokenOverview?.campaign_id === campaignId) tokenMessage = "同步失败 · " + cause.message;
   } finally {
     syncingTokens = false;
+    restoreButton();
     renderTokenUsage(stateData());
   }
 }
@@ -683,6 +700,7 @@ function renderHistory() {
   text("historyCount", historyTotal
     ? `${count(start + 1)}–${count(Math.min(start + historyPageSize, historyTotal))} / ${count(historyTotal)} 条`
     : historyLoading ? "正在读取…" : "0 条实验");
+  $("historyCount").classList.toggle("loading-message", historyLoading);
   text("historyPageLabel", historyTotal ? `${historyPage + 1} / ${pageCount}` : "0 / 0");
   $("historyPageSize").value = String(historyPageSize);
   $("historyPager").querySelector('[data-history-page="first"]').disabled = historyPage === 0 || !historyTotal || historyLoading;
@@ -693,7 +711,7 @@ function renderHistory() {
   historyKey = key;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="9" class="empty">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="9" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -815,11 +833,11 @@ function renderRunControls(state) {
   $("runDvwaLevelField").hidden = labId !== "dvwa";
   const lab = (state.lab_catalog || []).find(item => item.lab_id === healthId && item.catalog_status === "integrated" && item.can_run);
   const labReady = Boolean(lab);
-  $("runStart").disabled = running || !connected || !labReady;
+  $("runStart").disabled = startingCampaign || running || !connected || !labReady;
   const selected = selectedCampaign(state);
   const isSelectedRun = running && selected.campaign_id === state.campaign?.campaign_id;
   $("runStop").hidden = !isSelectedRun;
-  $("runStop").disabled = !isSelectedRun;
+  $("runStop").disabled = stoppingCampaign || !isSelectedRun;
   const notice = $("overviewRunNotice");
   notice.hidden = !running || isSelectedRun;
   notice.textContent = running && !isSelectedRun
@@ -896,7 +914,12 @@ async function startCampaign() {
     $("runTimeout").focus();
     return;
   }
-  button.disabled = true;
+  startingCampaign = true;
+  const restoreButton = buttonBusy(button, "启动中…");
+  const progress = $("campaignLaunchProgress");
+  progress.classList.remove("error");
+  progress.textContent = "正在启动靶场、等待健康检查并创建实验；请稍候…";
+  progress.hidden = false;
   $("campaignDialogCancel").disabled = true;
   $("campaignDialogClose").disabled = true;
   for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = true;
@@ -918,20 +941,24 @@ async function startCampaign() {
     selectCampaign(result.campaign_id, null, { firstPage: true });
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (cause) {
+    progress.classList.add("error");
+    progress.textContent = "启动失败 · " + cause.message;
     toast("启动失败 · " + cause.message);
   } finally {
+    startingCampaign = false;
     $("campaignDialogCancel").disabled = false;
     $("campaignDialogClose").disabled = false;
     for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = false;
-    button.disabled = false;
+    restoreButton();
     renderRunControls(stateData());
   }
 }
 
 async function stopCampaign() {
   const button = $("runStop");
-  if (button.disabled) return;
-  button.disabled = true;
+  if (button.disabled || stoppingCampaign) return;
+  stoppingCampaign = true;
+  const restoreButton = buttonBusy(button, "停止中…");
   try {
     const campaignId = stateData().campaign?.campaign_id;
     await api(`/api/campaigns/${encodeURIComponent(campaignId)}/stop`, { method: "POST" });
@@ -940,6 +967,8 @@ async function stopCampaign() {
   } catch (cause) {
     toast(cause.message);
   } finally {
+    stoppingCampaign = false;
+    restoreButton();
     renderRunControls(stateData());
   }
 }
@@ -960,7 +989,12 @@ function selectCampaign(campaignId, campaignRecord = null, { firstPage = false }
 export function init() {
   $("openCampaign").addEventListener("click", () => {
     const dialog = $("campaignDialog");
-    if (!dialog.open && !$("openCampaign").disabled) dialog.showModal();
+    if (!dialog.open && !$("openCampaign").disabled) {
+      $("campaignLaunchProgress").hidden = true;
+      $("campaignLaunchProgress").classList.remove("error");
+      $("campaignLaunchProgress").textContent = "";
+      dialog.showModal();
+    }
     $("runLab").focus({ preventScroll: true });
   });
   $("goTrace").addEventListener("click", () => navigate("trace", { campaignId: overviewCampaignId }));
@@ -976,13 +1010,13 @@ export function init() {
     liveSearchTimer = setTimeout(() => {
       liveQuery = $("liveRequestSearch").value.trim();
       liveOffset = 0;
-      fetchLiveRequests(liveCampaign());
+      fetchLiveRequests(liveCampaign(), true);
     }, 250);
   });
   $("liveRequestPayloadOnly").addEventListener("change", () => {
     livePayloadOnly = $("liveRequestPayloadOnly").checked;
     liveOffset = 0;
-    fetchLiveRequests(liveCampaign());
+    fetchLiveRequests(liveCampaign(), true);
   });
   $("livePager").addEventListener("click", event => {
     const action = event.target.closest("[data-live-page]")?.dataset.livePage;
@@ -997,10 +1031,13 @@ export function init() {
   $("livePageSize").addEventListener("change", () => {
     liveLimit = Number($("livePageSize").value) || 10;
     liveOffset = 0;
-    fetchLiveRequests(liveCampaign());
+    fetchLiveRequests(liveCampaign(), true);
   });
   $("campaignDialogCancel").addEventListener("click", () => $("campaignDialog").close());
   $("campaignDialogClose").addEventListener("click", () => $("campaignDialog").close());
+  $("campaignDialog").addEventListener("cancel", event => {
+    if (startingCampaign) event.preventDefault();
+  });
   $("campaignDialog").addEventListener("click", event => {
     if (event.target === $("campaignDialog")) $("campaignDialog").close();
   });

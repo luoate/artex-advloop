@@ -104,6 +104,32 @@ button {
 }
 button:hover:not(:disabled) { border-color: #a9bbe0; background-color: var(--accent-soft); }
 button:disabled { opacity: .45; cursor: not-allowed; }
+button.is-loading,
+button.is-loading:disabled { display: inline-flex; align-items: center; justify-content: center; gap: 8px; opacity: 1; cursor: progress; }
+button.is-loading::before,
+.loading-message::before,
+.loading-row::before,
+.operation-progress::before {
+  content: ""; display: inline-block; flex: 0 0 13px; width: 13px; height: 13px; vertical-align: -2px;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: ui-spin .75s linear infinite;
+}
+.loading-message { display: inline-flex; align-items: center; gap: 8px; }
+.loading-row { color: var(--muted); }
+.loading-row::before { margin-right: 8px; }
+.operation-progress {
+  display: flex; align-items: center; gap: 10px; margin: 12px 0 0; padding: 11px 12px;
+  border: 1px solid #cbd9f2; border-radius: 8px; background: #f3f7ff; color: #274778;
+  animation: status-in .18s ease-out;
+}
+.operation-progress[hidden] { display: none; }
+.operation-progress.error { border-color: #e7c9c9; background: #fff7f7; color: var(--bad); }
+@keyframes ui-spin { to { transform: rotate(360deg); } }
+@keyframes status-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  button.is-loading::before, .loading-message::before, .loading-row::before, .operation-progress::before { animation: none; }
+  .operation-progress { animation: none; }
+}
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 button.primary:hover:not(:disabled) { background: #1c4090; border-color: #1c4090; }
 button.danger { color: var(--bad); border-color: #e7c9c9; background: #fff; }

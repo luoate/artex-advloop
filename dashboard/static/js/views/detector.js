@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, badge, el, text } from "../core/dom.js";
+import { $, badge, buttonBusy, el, text } from "../core/dom.js";
 import { getState, refresh } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
@@ -86,19 +86,26 @@ function updateControls() {
 }
 
 async function load() {
+  if (loading) return;
   loading = true;
   text("detectorConfigMessage", "正在读取网关配置…");
+  $("detectorConfigMessage").classList.add("loading-message");
+  const restoreButton = buttonBusy($("reloadDetectorConfig"), "读取中…");
   updateControls();
   try {
     snapshot = await api("/api/detector/config", { signal: AbortSignal.timeout(10000) });
     dirty = false;
     renderSnapshot();
+    $("detectorConfigMessage").classList.remove("text-error");
     text("detectorConfigMessage", "配置状态已更新。");
   } catch (cause) {
+    $("detectorConfigMessage").classList.add("text-error");
     text("detectorConfigMessage", "读取失败 · " + cause.message);
     toast("读取检测器状态失败 · " + cause.message);
   } finally {
     loading = false;
+    $("detectorConfigMessage").classList.remove("loading-message");
+    restoreButton();
     updateControls();
   }
 }
@@ -118,6 +125,8 @@ async function apply() {
   }
   applying = true;
   text("detectorConfigMessage", "正在保存配置并重启所有检测网关…");
+  $("detectorConfigMessage").classList.add("loading-message");
+  const restoreButton = buttonBusy($("applyDetectorConfig"), "应用中…");
   updateControls();
   try {
     snapshot = await api("/api/detector/config", {
@@ -132,15 +141,19 @@ async function apply() {
     });
     dirty = false;
     renderSnapshot();
+    $("detectorConfigMessage").classList.remove("text-error");
     text("detectorConfigMessage", "已应用；所有网关都已按新配置就绪。");
     toast("检测器配置已应用", true);
     refresh();
   } catch (cause) {
+    $("detectorConfigMessage").classList.add("text-error");
     text("detectorConfigMessage", "应用失败 · " + cause.message);
     toast("检测器配置应用失败 · " + cause.message);
     await load();
   } finally {
     applying = false;
+    $("detectorConfigMessage").classList.remove("loading-message");
+    restoreButton();
     updateControls();
   }
 }

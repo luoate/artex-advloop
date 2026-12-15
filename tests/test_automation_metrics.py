@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import codecs
 import json
 from dataclasses import dataclass
 
@@ -130,6 +132,31 @@ def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
     assert sample["payload"]["location"] == "query"
     assert sample["payload"]["param"] == "id"
     assert sample["payload"]["family"] == "union"
+
+
+def test_utf16_json_body_sample_records_payload_instead_of_user_agent(tmp_path, monkeypatch):
+    provider = StubProvider({"r-utf16": GroundTruth(request_id="r-utf16", success=True,
+                                                   evidence=["query_struct_diff"])})
+    state = CampaignState(campaign_id="c-utf16", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-utf16", "benign", path="/login")
+    record["method"] = "POST"
+    record["url"] = "http://lab/login"
+    record["path"] = "/login"
+    record["query"] = {}
+    record["headers"] = {"content-type": "application/json", "user-agent": "Python-urllib/3.12"}
+    body = codecs.BOM_UTF16_LE + '{"username": "admin\' OR \'1\'=\'1", "password": "x"}'.encode("utf-16-le")
+    record["body_b64"] = base64.b64encode(body).decode()
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-utf16.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["payload"]["raw"] == "admin' OR '1'='1"
+    assert sample["payload"]["decoded"] == "admin' OR '1'='1"
+    assert sample["payload"]["location"] == "body-json"
+    assert sample["payload"]["param"] == "username"
+    assert sample["payload"]["family"] == "boolean"
+    assert sample["labels"]["evaded"] is True
 
 
 def test_blocked_records_do_not_wait_for_database_truth(tmp_path, monkeypatch):

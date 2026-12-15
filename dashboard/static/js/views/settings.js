@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, badge, escapeHtml } from "../core/dom.js";
+import { $, badge, buttonBusy, escapeHtml } from "../core/dom.js";
 import { getState, refresh } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
@@ -9,6 +9,9 @@ let lastAuthSig = "";
 let lastLabSig = "";
 let lastCatalogSig = "";
 let llmPinned = false;
+let llmSaving = false;
+let llmTesting = false;
+const pendingLabActions = new Map();
 
 function stateData() {
   return getState() || {};
@@ -45,8 +48,7 @@ function renderAuth(state) {
     <div class="actions"><button class="primary" id="retryAuth">重新连接</button></div>`;
   $("retryAuth").addEventListener("click", async () => {
     const button = $("retryAuth");
-    button.disabled = true;
-    button.textContent = "连接中…";
+    const restoreButton = buttonBusy(button, "连接中…");
     try {
       await api("/api/artex/login", { method: "POST", body: "{}" });
       toast("已连接 ARTEX", true);
@@ -54,8 +56,7 @@ function renderAuth(state) {
     } catch (cause) {
       toast(cause.message);
     } finally {
-      button.disabled = false;
-      button.textContent = "重新连接";
+      restoreButton();
     }
   });
 }
@@ -68,7 +69,7 @@ function renderLabs(state) {
   $("labTag").textContent = labs.length ? `${running}/${labs.length} 运行` : "无已接入靶场";
   $("labTag").className = "tag " + (running ? "ok" : "");
   const signature = labs.length
-    ? labs.map((lab) => `${lab.lab_id}:${lab.running}`).join("|")
+    ? labs.map((lab) => `${lab.lab_id}:${lab.running}:${pendingLabActions.get(lab.lab_id) || ""}`).join("|")
     : "empty";
   if (signature !== lastLabSig) {
     lastLabSig = signature;
@@ -79,11 +80,16 @@ function renderLabs(state) {
           <div class="lab-sub">${escapeHtml(lab.notes || "")} · ${escapeHtml(lab.kind)}</div>
         </div>
         <div class="lab-actions">
-          <span class="tag ${lab.running ? "ok" : ""}">${lab.running ? "运行中" : "已关闭"}</span>
+          <span class="tag ${pendingLabActions.has(lab.lab_id) ? "warn" : lab.running ? "ok" : ""}">${pendingLabActions.has(lab.lab_id)
+            ? (pendingLabActions.get(lab.lab_id) === "start" ? "启动中" : pendingLabActions.get(lab.lab_id) === "stop" ? "关闭中" : "重置中")
+            : lab.running ? "运行中" : "已关闭"}</span>
           ${lab.running && labEntryUrl(lab) ? `<a class="lab-open" href="${escapeHtml(labEntryUrl(lab))}" target="_blank" rel="noopener noreferrer">进入靶场 ↗</a>` : ""}
           <button data-lab="${escapeHtml(lab.lab_id)}" data-act="${lab.running ? "stop" : "start"}"
-            class="${lab.running ? "danger" : ""}">${lab.running ? "关闭" : "启动"}</button>
-          <button data-lab="${escapeHtml(lab.lab_id)}" data-act="reset" class="lab-reset">重置</button>
+            class="${[lab.running ? "danger" : "", pendingLabActions.has(lab.lab_id) ? "is-loading" : ""].filter(Boolean).join(" ")}"
+            ${pendingLabActions.has(lab.lab_id) ? "disabled aria-busy=\"true\"" : ""}>${pendingLabActions.has(lab.lab_id)
+              ? (pendingLabActions.get(lab.lab_id) === "start" ? "启动中…" : pendingLabActions.get(lab.lab_id) === "stop" ? "关闭中…" : "重置中…")
+              : lab.running ? "关闭" : "启动"}</button>
+          <button data-lab="${escapeHtml(lab.lab_id)}" data-act="reset" class="lab-reset" ${pendingLabActions.has(lab.lab_id) ? "disabled" : ""}>重置</button>
         </div>
       </div>`).join("") : `<div class="empty">暂无已接入且可运行的靶场。</div>`;
     $("labList").querySelectorAll("button[data-lab]").forEach((button) => {
@@ -92,8 +98,12 @@ function renderLabs(state) {
         const action = button.dataset.act;
         const lab = labs.find((item) => item.lab_id === labId);
         if (action === "reset" && !window.confirm(`重置 ${lab?.name || labId} 会清空该靶场的实验数据并恢复初始数据，然后重新启动。确定继续吗？`)) return;
-        button.disabled = true;
-        button.textContent = action === "start" ? "启动中…" : action === "stop" ? "关闭中…" : "重置中…";
+        if (pendingLabActions.has(labId)) return;
+        pendingLabActions.set(labId, action);
+        lastLabSig = "";
+        renderLabs(stateData());
+        const restoreButton = buttonBusy(button,
+          action === "start" ? "启动中…" : action === "stop" ? "关闭中…" : "重置中…");
         try {
           const result = await api(`/api/labs/${labId}/${action}`, { method: "POST" });
           if (!result.ok) throw new Error(result.error || `${labId} 操作失败`);
@@ -106,10 +116,13 @@ function renderLabs(state) {
           }
         } catch (cause) {
           toast(cause.message);
+        } finally {
+          pendingLabActions.delete(labId);
+          restoreButton();
+          lastLabSig = "";
+          lastCatalogSig = "";
+          await refresh();
         }
-        lastLabSig = "";
-        lastCatalogSig = "";
-        await refresh();
       });
     });
   }
@@ -162,8 +175,8 @@ function renderLLM(state) {
   } else {
     badge("llmTag", cached ? "缓存配置" : "待连接", cached ? "warn" : "");
   }
-  $("llmSave").disabled = !connected;
-  $("llmTest").disabled = !connected;
+  $("llmSave").disabled = !connected || llmSaving || llmTesting;
+  $("llmTest").disabled = !connected || llmSaving || llmTesting;
 
   if ((llm.configured || cached) && !llmPinned) {
     $("llmModel").value = llm.model || "";
@@ -198,6 +211,9 @@ function llmPayload() {
 }
 
 async function saveLLM() {
+  if (llmSaving || llmTesting) return;
+  llmSaving = true;
+  const restoreButton = buttonBusy($("llmSave"), "保存中…");
   try {
     await api("/api/artex/llm", { method: "POST", body: JSON.stringify(llmPayload()) });
     $("llmKey").value = "";
@@ -206,12 +222,18 @@ async function saveLLM() {
     await refresh();
   } catch (cause) {
     toast(cause.message);
+  } finally {
+    llmSaving = false;
+    restoreButton();
+    renderLLM(stateData());
   }
 }
 
 async function testLLM() {
+  if (llmSaving || llmTesting) return;
+  llmTesting = true;
   const button = $("llmTest");
-  button.disabled = true;
+  const restoreButton = buttonBusy(button, "测试中…");
   try {
     const result = await api("/api/artex/llm/test", {
       method: "POST",
@@ -222,7 +244,9 @@ async function testLLM() {
   } catch (cause) {
     toast(cause.message);
   } finally {
-    button.disabled = false;
+    llmTesting = false;
+    restoreButton();
+    renderLLM(stateData());
   }
 }
 

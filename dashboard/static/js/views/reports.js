@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, count, el, metricTile, percent, selectOptions, text } from "../core/dom.js";
+import { $, buttonBusy, count, el, metricTile, percent, selectOptions, text } from "../core/dom.js";
 import * as datasets from "./datasets.js";
 
 export const id = "reports";
@@ -21,6 +21,7 @@ function status(message, retry = false) {
   $("reportContent").hidden = true;
   $("reportStatus").hidden = false;
   text("reportMessage", message);
+  $("reportMessage").classList.toggle("loading-message", message.startsWith("正在"));
   $("reportRetry").hidden = !retry;
 }
 
@@ -87,9 +88,10 @@ function renderReport() {
   $("reportStatus").hidden = true;
 }
 
-async function loadReports() {
+async function loadReports(retryButton = null) {
   if (loading) return;
   loading = true;
+  const restoreButton = retryButton ? buttonBusy(retryButton, "读取中…") : () => {};
   const selected = $("reportSelect").value;
   $("reportSelect").disabled = true;
   status("正在读取报告…");
@@ -102,6 +104,8 @@ async function loadReports() {
     status("报告读取失败 · " + cause.message, true);
   } finally {
     loading = false;
+    $("reportSelect").disabled = reports.length === 0;
+    restoreButton();
   }
 }
 
@@ -120,7 +124,7 @@ function setTab(tab) {
 export function init() {
   datasets.init();
   $("reportSelect").addEventListener("change", renderReport);
-  $("reportRetry").addEventListener("click", loadReports);
+  $("reportRetry").addEventListener("click", event => loadReports(event.currentTarget));
   $("metricsTab").addEventListener("click", () => setTab("metrics"));
   $("datasetTab").addEventListener("click", () => setTab("datasets"));
 }

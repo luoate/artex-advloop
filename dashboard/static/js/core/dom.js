@@ -12,6 +12,25 @@ export function text(id, value) {
   $(id).textContent = value;
 }
 
+export function buttonBusy(button, label = "处理中…") {
+  if (!button) return () => {};
+  const previousHtml = button.innerHTML;
+  const previousDisabled = button.disabled;
+  let restored = false;
+  button.classList.add("is-loading");
+  button.setAttribute("aria-busy", "true");
+  button.disabled = true;
+  button.textContent = label;
+  return () => {
+    if (restored) return;
+    restored = true;
+    button.innerHTML = previousHtml;
+    button.disabled = previousDisabled;
+    button.classList.remove("is-loading");
+    button.removeAttribute("aria-busy");
+  };
+}
+
 export function badge(id, label, tone = "") {
   const node = $(id);
   node.textContent = label;

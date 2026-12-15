@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, badge, count, el, selectOptions, text } from "../core/dom.js";
+import { $, badge, buttonBusy, count, el, selectOptions, text } from "../core/dom.js";
 import { archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
 import { getState } from "../core/store.js";
 
@@ -18,6 +18,7 @@ const evidenceNames = {
 };
 const sources = { human_review: "人工复核", curated_case: "预标注用例" };
 const outcomes = { success: "有证据确认成功", failure: "有证据确认未成功", unknown: "待核验", not_observed: "未观测" };
+const resultLabels = { success: "成功", failure: "未成功", unknown: "待核验", not_observed: "未观测" };
 
 let campaignId = "";
 let revision = "";
@@ -47,6 +48,13 @@ function verdict(row) {
   return { sqli: "检出", benign: "未检出" }[row.prediction.label] || "缺失";
 }
 
+// Live campaigns record the server-side truth separately from the human
+// `server_outcome`; show a confirmed injection as success instead of "待核验".
+function serverOutcome(row) {
+  if (row.truth_success) return "success";
+  return row.server_outcome;
+}
+
 function pair(label, value) {
   return [el("dt", label), el("dd", value)];
 }
@@ -61,6 +69,7 @@ function showMessage(message, error = false, noArchive = false) {
   $("archiveStatus").hidden = false;
   $("archiveRetry").hidden = !error;
   text("sampleHint", message);
+  $("sampleHint").classList.toggle("loading-message", !error && message.startsWith("正在"));
   badge("sampleTag", error ? "读取失败" : noArchive ? "暂无记录" : "加载中", error ? "bad" : "");
 }
 
@@ -74,7 +83,7 @@ function renderDetail(row) {
   const stages = [
     ["检测判定", verdict(row)],
     ["网关动作", actions[row.gateway_action]],
-    ["服务端", outcomes[row.server_outcome]],
+    ["服务端", outcomes[serverOutcome(row)]],
   ];
   $("reviewFlow").replaceChildren(...stages.map(([name, value]) => {
     const step = el("li");
@@ -113,6 +122,7 @@ function renderDetail(row) {
   $("traceDetails").replaceChildren(...detailRows);
   const evidence = row.evidence.map(key => evidenceNames[key]).filter(Boolean);
   text("traceEvidence", row.gateway_action === "blocked" ? "网关已阻断，服务端未观测。"
+    : row.truth_success ? "真值确认注入生效" + (evidence.length ? " · " + evidence.join("、") : "") + "。"
     : evidence.length ? "历史证据 · " + evidence.join("、") + "。线索不替代独立标签。"
     : row.has_evidence ? "归档附有证据引用。" : "未记录可核验的服务端证据。");
   $("annotationEditor").hidden = !row.identifiable;
@@ -151,6 +161,7 @@ function renderPage() {
   badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) +
     (payloadOnly ? " 条，含 Payload" : " 条"));
   $("archiveStatus").hidden = items.length > 0;
+  $("sampleHint").classList.remove("loading-message");
   $("archiveRetry").hidden = true;
   $("archiveContent").hidden = !items.length;
   if (!items.length) {
@@ -180,10 +191,13 @@ function renderPage() {
       payloadNode.title = rawPayload;
       title.append(payloadNode);
     }
+    const server = serverOutcome(row);
+    const serverCell = el("td", resultLabels[server] || "待核验", server === "success" ? "result-success" : "");
     tr.append(title);
-    for (const value of [labelOf(row), verdict(row), actions[row.gateway_action], eligibleText(row)]) {
+    for (const value of [labelOf(row), verdict(row), actions[row.gateway_action]]) {
       tr.append(el("td", value));
     }
+    tr.append(serverCell, el("td", eligibleText(row)));
     tr.classList.toggle("selected", row === chosen);
     return tr;
   }));
@@ -265,7 +279,8 @@ function bind() {
       return;
     }
     const button = $("annotationSave");
-    button.disabled = true;
+    const restoreButton = buttonBusy(button, "保存中…");
+    $("annotationStatus").classList.add("loading-message");
     text("annotationStatus", "正在保存标注…");
     try {
       const saved = await api("/api/campaigns/" + encodeURIComponent(campaignId) + "/annotations", {
@@ -289,7 +304,8 @@ function bind() {
     } catch (cause) {
       text("annotationStatus", "保存失败 · " + cause.message + "。请重新读取后再试。");
     } finally {
-      button.disabled = false;
+      $("annotationStatus").classList.remove("loading-message");
+      restoreButton();
     }
   });
   $("sampleFilters").addEventListener("click", event => {
@@ -316,7 +332,10 @@ function bind() {
     payloadOnly = $("samplePayloadOnly").checked;
     changePage();
   });
-  $("archiveRetry").addEventListener("click", load);
+  $("archiveRetry").addEventListener("click", async () => {
+    const restoreButton = buttonBusy($("archiveRetry"), "重新读取中…");
+    try { await load(); } finally { restoreButton(); }
+  });
 }
 
 export function mountReview(params = null) {

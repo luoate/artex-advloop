@@ -223,6 +223,7 @@
         </label>
       </div>
       <p class="campaign-mode-note">真实攻击会向所选靶场发送请求；模拟回放使用预设 Payload。实验会记录网关流量和可用的服务端证据。默认目标会引导 ARTEX 轮换多种注入技术，收集不同技术族的成功样本。</p>
+      <div id="campaignLaunchProgress" class="operation-progress" role="status" aria-live="polite" hidden></div>
       <div class="campaign-dialog-actions">
         <button type="button" id="campaignDialogCancel">取消</button>
         <button type="button" class="primary" id="runStart">确认并启动</button>
@@ -255,7 +256,7 @@
             <div class="requests-list">
               <div class="table-scroll">
                 <table class="review-table">
-                  <thead><tr><th>请求标识与路由</th><th>独立标签</th><th>检测判定</th><th>网关动作</th><th>评估资格</th></tr></thead>
+                  <thead><tr><th>请求标识与路由</th><th>独立标签</th><th>检测判定</th><th>网关动作</th><th>服务端</th><th>评估资格</th></tr></thead>
                   <tbody id="sampleBody"></tbody>
                 </table>
               </div>

@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, count, el, percent, selectOptions, text } from "../core/dom.js";
+import { $, buttonBusy, count, el, percent, selectOptions, text } from "../core/dom.js";
 
 let ready = false;
 let datasets = [];
@@ -14,6 +14,7 @@ let comparisonBusy = false;
 function setMessage(message, error = false) {
   text("candidateStatus", message);
   $("candidateStatus").className = error ? "text-error" : "muted";
+  $("candidateStatus").classList.toggle("loading-message", !error && message.startsWith("正在"));
 }
 
 function datasetOptions() {
@@ -34,7 +35,7 @@ function datasetOptions() {
 }
 
 function renderDatasets() {
-  $("datasetRows").replaceChildren(...datasets.map(item => {
+  const rows = datasets.map(item => {
     const tr = document.createElement("tr");
     const version = el("button", item.dataset_version, "table-link");
     version.type = "button";
@@ -46,10 +47,19 @@ function renderDatasets() {
       el("td", count(item.counts?.evaluation)), el("td", count(item.positives)),
       el("td", item.dataset_digest?.slice(0, 12) || "—", "mono"));
     return tr;
-  }));
+  });
+  if (!rows.length) {
+    const row = el("tr");
+    const cell = el("td", "暂无数据集版本。可登记离线基准，或先完成请求标注。", "empty");
+    cell.colSpan = 7;
+    row.append(cell);
+    rows.push(row);
+  }
+  $("datasetRows").replaceChildren(...rows);
   text("registryStatus", datasets.length
     ? datasets.length + " 个不可变版本 · 比较时固定数据摘要、特征版本和阈值。"
     : "尚无数据集版本。可登记现有离线基准，或先完成请求独立标注。");
+  $("registryStatus").classList.remove("text-error", "loading-message");
   datasetOptions();
 }
 
@@ -122,6 +132,11 @@ async function loadRuns() {
 async function loadDatasets() {
   if (busy) return;
   busy = true;
+  text("registryStatus", "正在读取数据集和标注记录…");
+  $("registryStatus").classList.add("loading-message");
+  if (!datasets.length) {
+    $("datasetRows").innerHTML = '<tr><td colspan="7" class="empty loading-row">正在读取数据集版本…</td></tr>';
+  }
   try {
     [datasets, campaigns] = await Promise.all([
       api("/api/datasets", { signal: AbortSignal.timeout(15000) }),
@@ -132,8 +147,11 @@ async function loadDatasets() {
     if (datasets.length) await renderActiveDataset();
   } catch (cause) {
     text("registryStatus", "读取失败 · " + cause.message);
+    $("registryStatus").classList.remove("loading-message");
+    $("registryStatus").classList.add("text-error");
   } finally {
     busy = false;
+    $("registryStatus").classList.remove("loading-message");
   }
 }
 
@@ -151,6 +169,8 @@ async function renderActiveDataset() {
   }
   const item = datasets.find(row => row.dataset_version === active);
   if (!item) return;
+  text("registryStatus", "正在读取版本详情、评估编号和评分记录…");
+  $("registryStatus").classList.add("loading-message");
   const fields = [
     ["数据摘要", item.dataset_digest],
     ["特征版本", item.feature_version],
@@ -181,11 +201,19 @@ async function renderActiveDataset() {
     $("predictionTemplate").hidden = true;
     setMessage("无法读取评估编号 · " + cause.message, true);
   }
-  await loadRuns();
+  try {
+    await loadRuns();
+    text("registryStatus", "版本详情已加载。数据摘要、切分和评分记录已更新。");
+  } catch (cause) {
+    text("registryStatus", "评分记录读取失败 · " + cause.message);
+    $("registryStatus").classList.add("text-error");
+  } finally {
+    $("registryStatus").classList.remove("loading-message");
+  }
 }
 
 async function bootstrap() {
-  $("bootstrapBaselines").disabled = true;
+  const restoreButton = buttonBusy($("bootstrapBaselines"), "登记中…");
   try {
     datasets = await api("/api/datasets/bootstrap", { method: "POST", body: "{}" });
     active = "";
@@ -194,7 +222,7 @@ async function bootstrap() {
   } catch (cause) {
     text("registryStatus", "基准登记失败 · " + cause.message);
   } finally {
-    $("bootstrapBaselines").disabled = false;
+    restoreButton();
   }
 }
 
@@ -213,8 +241,9 @@ async function freeze() {
     return;
   }
   const button = $("freezeDataset");
-  button.disabled = true;
+  const restoreButton = buttonBusy(button, "冻结中…");
   text("registryStatus", "正在核对标签、来源组和重复请求…");
+  $("registryStatus").classList.add("loading-message");
   try {
     const result = await api("/api/datasets/freeze", {
       method: "POST",
@@ -233,12 +262,14 @@ async function freeze() {
   } catch (cause) {
     text("registryStatus", "冻结失败 · " + cause.message);
   } finally {
-    button.disabled = false;
+    $("registryStatus").classList.remove("loading-message");
+    restoreButton();
   }
 }
 
 async function exportTraining() {
   const version = $("registryDataset").value;
+  const restoreButton = buttonBusy($("exportTraining"), "生成清单…");
   try {
     const manifest = await api("/api/datasets/" + encodeURIComponent(version) +
       "/training-manifest?config_ref=" + encodeURIComponent($("configRef").value.trim()));
@@ -250,6 +281,8 @@ async function exportTraining() {
     setMessage("已导出编号、标签和版本清单。特征提取接口仍需接入。");
   } catch (cause) {
     setMessage("该版本没有可导出的训练与验证切分 · " + cause.message, true);
+  } finally {
+    restoreButton();
   }
 }
 
@@ -260,7 +293,7 @@ async function submitPredictions() {
     return;
   }
   const button = $("submitPredictions");
-  button.disabled = true;
+  const restoreButton = buttonBusy(button, "提交中…");
   try {
     const body = JSON.parse(await file.text());
     for (const item of body.predictions || []) {
@@ -288,7 +321,7 @@ async function submitPredictions() {
   } catch (cause) {
     setMessage("提交失败 · " + cause.message, true);
   } finally {
-    button.disabled = false;
+    restoreButton();
   }
 }
 
@@ -364,6 +397,10 @@ function renderComparison(detail) {
 async function loadComparisonPage(offset) {
   if (!comparisonState || comparisonBusy) return;
   comparisonBusy = true;
+  let failed = false;
+  const message = $("candidateStatus");
+  setMessage("正在读取版本差异…");
+  for (const button of $("comparison").querySelectorAll("button[data-comparison-offset]")) button.disabled = true;
   const { left, right } = comparisonState;
   try {
     const params = new URLSearchParams({ left, right, offset, limit: 50, changes_only: "true" });
@@ -371,9 +408,12 @@ async function loadComparisonPage(offset) {
     comparisonState.detail = detail;
     renderComparison(detail);
   } catch (cause) {
-    text("candidateStatus", "读取差异失败 · " + cause.message);
+    failed = true;
+    setMessage("读取差异失败 · " + cause.message, true);
   } finally {
     comparisonBusy = false;
+    message.classList.remove("loading-message");
+    if (!failed && comparisonState?.detail) setMessage("差异已更新。");
     if (comparisonState?.detail) renderComparison(comparisonState.detail);
   }
 }
@@ -382,17 +422,20 @@ async function compareRuns() {
   const left = Number($("compareLeft").value);
   const right = Number($("compareRight").value);
   if (!left || !right || left === right) {
-    text("candidateStatus", "请选择两个不同的运行版本。");
+    setMessage("请选择两个不同的运行版本。", true);
     return;
   }
   comparisonState = null;
   $("comparison").hidden = true;
+  const restoreButton = buttonBusy($("compareRuns"), "对比中…");
   try {
     const summary = await api("/api/datasets/" + encodeURIComponent(active) + "/compare?" + new URLSearchParams({ left, right }));
     comparisonState = { left: String(left), right: String(right), summary };
     await loadComparisonPage(0);
   } catch (cause) {
-    text("candidateStatus", "对比失败 · " + cause.message);
+    setMessage("对比失败 · " + cause.message, true);
+  } finally {
+    restoreButton();
   }
 }
 

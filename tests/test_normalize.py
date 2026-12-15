@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import codecs
+
 from gateway.normalize import build_candidates, normalize_request
 from gateway.textnorm import decode_layers, sql_skeleton
 
@@ -45,3 +47,27 @@ def test_normalize_request_lowercases_headers():
     )
     assert req.method == "GET"
     assert req.headers["user-agent"] == "x"
+
+
+def test_utf16_json_body_is_decoded_into_body_json_candidates():
+    payload = '{"username": "admin\' OR \'1\'=\'1", "password": "testpass"}'
+    bodies = (
+        codecs.BOM_UTF16_LE + payload.encode("utf-16-le"),
+        codecs.BOM_UTF16_BE + payload.encode("utf-16-be"),
+        payload.encode("utf-16-le"),  # no BOM: detected from NUL parity
+    )
+    for body in bodies:
+        candidates = build_candidates(
+            query={}, headers={"content-type": "application/json"}, body=body,
+        )
+        body_json = {(c.location, c.name, c.decoded) for c in candidates if c.location == "body-json"}
+        assert ("body-json", "username", "admin' OR '1'='1") in body_json
+
+
+def test_declared_utf16_charset_is_honored():
+    payload = '{"username": "x\' OR 1=1--"}'
+    body = payload.encode("utf-16-be")
+    candidates = build_candidates(
+        query={}, headers={"content-type": "application/json; charset=UTF-16BE"}, body=body,
+    )
+    assert any(c.location == "body-json" and c.decoded == "x' OR 1=1--" for c in candidates)
