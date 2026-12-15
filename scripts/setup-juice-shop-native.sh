@@ -65,7 +65,15 @@ if [ ! -e "$RUN_DIR/node_modules" ]; then
   fi
 fi
 cp -f "$PREPEND" "$RUN_DIR/gt-prepend.js"
-rm -rf "$RUN_DIR/data/juiceshop.sqlite" "$RUN_DIR/data/juiceshop.sqlite-journal" 2>/dev/null || true
+DB_FILE="$RUN_DIR/data/juiceshop.sqlite"
+if [ "${JUICE_SHOP_RESET:-0}" = "1" ]; then
+  rm -f "$DB_FILE" "$DB_FILE-journal" "$DB_FILE-wal" "$DB_FILE-shm"
+fi
+if [ ! -f "$DB_FILE" ]; then
+  JUICE_SHOP_RESET=1
+else
+  JUICE_SHOP_RESET=0
+fi
 
 mkdir -p "$LOG_DIR"
 touch "$LOG"
@@ -76,7 +84,7 @@ chmod 666 "$LOG" 2>/dev/null || true
 pkill -f '[g]t-prepend.js build/app.js' 2>/dev/null || true
 sleep 1
 cd "$RUN_DIR"
-export PORT="$PORT" GT_SQL_LOG="$LOG" NODE_ENV=production
+export PORT="$PORT" GT_SQL_LOG="$LOG" NODE_ENV=production JUICE_SHOP_RESET
 # setsid: detach from the wsl bash session, otherwise the process is reaped
 # when this script exits.
 setsid nohup "$NODE_BIN" -r ./gt-prepend.js build/app.js >/tmp/juice-shop.log 2>&1 < /dev/null &

@@ -61,41 +61,54 @@ function renderAuth(state) {
 }
 
 function renderLabs(state) {
-  const labs = state.labs || [];
+  const labs = (state.lab_catalog || []).filter((lab) =>
+    lab.catalog_status === "integrated" && lab.can_run
+  );
   const running = labs.filter((lab) => lab.running).length;
-  $("labTag").textContent = labs.length ? `${running}/${labs.length} 在线` : "";
-  $("labTag").className = "tag " + (running === labs.length && labs.length ? "ok" : (running ? "warn" : "bad"));
-  if (!labs.length) {
-    $("labList").innerHTML = `<div class="empty">未注册靶场</div>`;
-  }
-  const signature = labs.map((lab) => `${lab.lab_id}:${lab.running}`).join("|");
-  if (labs.length && signature !== lastLabSig) {
+  $("labTag").textContent = labs.length ? `${running}/${labs.length} 运行` : "无已接入靶场";
+  $("labTag").className = "tag " + (running ? "ok" : "");
+  const signature = labs.length
+    ? labs.map((lab) => `${lab.lab_id}:${lab.running}`).join("|")
+    : "empty";
+  if (signature !== lastLabSig) {
     lastLabSig = signature;
-    $("labList").innerHTML = labs.map((lab) => `
+    $("labList").innerHTML = labs.length ? labs.map((lab) => `
       <div class="lab-row">
         <div class="lab-main">
           <div class="lab-name"><span class="dot ${lab.running ? "ok" : "bad"}"></span>${escapeHtml(lab.name)}</div>
           <div class="lab-sub">${escapeHtml(lab.notes || "")} · ${escapeHtml(lab.kind)}</div>
         </div>
         <div class="lab-actions">
-          <span class="tag ${lab.running ? "ok" : "bad"}">${lab.running ? "运行中" : "已停止"}</span>
+          <span class="tag ${lab.running ? "ok" : ""}">${lab.running ? "运行中" : "已关闭"}</span>
+          ${lab.running && labEntryUrl(lab) ? `<a class="lab-open" href="${escapeHtml(labEntryUrl(lab))}" target="_blank" rel="noopener noreferrer">进入靶场 ↗</a>` : ""}
           <button data-lab="${escapeHtml(lab.lab_id)}" data-act="${lab.running ? "stop" : "start"}"
             class="${lab.running ? "danger" : ""}">${lab.running ? "关闭" : "启动"}</button>
+          <button data-lab="${escapeHtml(lab.lab_id)}" data-act="reset" class="lab-reset">重置</button>
         </div>
-      </div>`).join("");
+      </div>`).join("") : `<div class="empty">暂无已接入且可运行的靶场。</div>`;
     $("labList").querySelectorAll("button[data-lab]").forEach((button) => {
       button.addEventListener("click", async () => {
         const labId = button.dataset.lab;
         const action = button.dataset.act;
+        const lab = labs.find((item) => item.lab_id === labId);
+        if (action === "reset" && !window.confirm(`重置 ${lab?.name || labId} 会清空该靶场的实验数据并恢复初始数据，然后重新启动。确定继续吗？`)) return;
         button.disabled = true;
-        button.textContent = action === "start" ? "启动中…" : "停止中…";
+        button.textContent = action === "start" ? "启动中…" : action === "stop" ? "关闭中…" : "重置中…";
         try {
           const result = await api(`/api/labs/${labId}/${action}`, { method: "POST" });
-          toast(result.running ? `${labId} 已启动` : `${labId} 已停止`, Boolean(result.running));
+          if (!result.ok) throw new Error(result.error || `${labId} 操作失败`);
+          if (action === "start" && result.running) {
+            toast(`${labId} 已启动，可点击“进入靶场”`, true);
+          } else if (action === "reset" && result.running) {
+            toast(`${labId} 已重置并启动`, true);
+          } else {
+            toast(result.running ? `${labId} 仍在运行` : `${labId} 已停止`, !result.running);
+          }
         } catch (cause) {
           toast(cause.message);
         }
         lastLabSig = "";
+        lastCatalogSig = "";
         await refresh();
       });
     });
@@ -103,47 +116,39 @@ function renderLabs(state) {
   renderLabCandidates(state);
 }
 
+function labEntryUrl(lab) {
+  try {
+    const url = new URL(lab.entry_url || "", window.location.href);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
 function renderLabCandidates(state) {
   const container = $("labCandidates");
   if (!container) return;
-  const candidates = (state.lab_catalog || []).filter((item) => item.catalog_status === "candidate");
-  const signature = candidates.map((item) => `${item.lab_id}:${item.enabled}:${item.running}`).join("|");
+  const candidates = (state.lab_catalog || []).filter((item) => item.catalog_status !== "integrated");
+  const signature = candidates.map((item) => `${item.lab_id}:${item.catalog_status}`).join("|");
   if (signature === lastCatalogSig) return;
   lastCatalogSig = signature;
   if (!candidates.length) {
-    container.innerHTML = `<div class="empty">暂无候选靶场</div>`;
+    container.innerHTML = `<div class="empty">暂无候选靶场。</div>`;
     return;
   }
-  container.innerHTML = candidates.map((item) => `
+  container.innerHTML = candidates.map((item) => {
+    return `
     <div class="lab-row candidate-lab">
       <div class="lab-main">
-        <div class="lab-name"><span class="dot ${item.enabled ? "ok" : ""}"></span>${escapeHtml(item.name)}
+        <div class="lab-name"><span class="dot"></span>${escapeHtml(item.name)}
           <span class="muted">· ${escapeHtml([item.language, item.framework, item.database].filter(Boolean).join(" / "))}</span></div>
         <div class="lab-sub">${escapeHtml(item.notes || "")}</div>
       </div>
       <div class="lab-actions">
-        <span class="tag ${item.enabled ? "ok" : ""}">${item.enabled ? "已启用" : "默认关闭"}</span>
-        <button data-candidate="${escapeHtml(item.lab_id)}" data-act="${item.enabled ? "disable" : "enable"}"
-          class="${item.enabled ? "danger" : ""}">${item.enabled ? "关闭" : "启用"}</button>
+        <span class="tag">候选 · 待接入</span>
       </div>
-    </div>`).join("");
-  container.querySelectorAll("button[data-candidate]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const labId = button.dataset.candidate;
-      const action = button.dataset.act;
-      button.disabled = true;
-      button.textContent = action === "enable" ? "启用中…" : "关闭中…";
-      try {
-        await api(`/api/labs/${labId}/${action}`, { method: "POST" });
-        toast(action === "enable" ? `${labId} 已启用` : `${labId} 已关闭`, true);
-      } catch (cause) {
-        toast(cause.message);
-      }
-      lastCatalogSig = "";
-      lastLabSig = "";
-      await refresh();
-    });
-  });
+    </div>`;
+  }).join("");
 }
 
 function renderLLM(state) {

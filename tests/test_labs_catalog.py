@@ -82,3 +82,9 @@ def test_env_override_enables_candidate_for_session(isolated, monkeypatch):
     monkeypatch.setenv("LABS_DISABLED", "beta")
     labs.reload()
     assert "beta" not in labs.LABS
+
+
+def test_shipped_catalog_defaults_all_labs_to_disabled():
+    data = json.loads((labs.LABS_ROOT / "catalog.json").read_text(encoding="utf-8"))
+    assert data["labs"]
+    assert all(entry.get("enabled") is False for entry in data["labs"].values())

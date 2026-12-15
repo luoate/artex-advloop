@@ -34,7 +34,7 @@ const sequelize = new Sequelize('database', 'username', 'password', {
     max: 5
   },
   transactionType: Transaction.TYPES.IMMEDIATE,
-  storage: 'data/juiceshop.sqlite',
+  storage: process.env.JUICE_SHOP_DB ?? 'data/juiceshop.sqlite',
   logging: false
 })
 AddressModelInit(sequelize)

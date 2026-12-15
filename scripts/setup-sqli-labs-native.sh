@@ -48,9 +48,17 @@ GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
 FLUSH PRIVILEGES;
 SQL
 
-# --- Seed the lab databases (idempotent) ---
-if ! mysql -uroot -N -e "SELECT 1 FROM security.users LIMIT 1" >/dev/null 2>&1; then
-    php "$APP/sql-connections/setup-db.php" >/dev/null 2>&1 || true
+# --- Seed the lab databases (idempotent unless an explicit reset was requested) ---
+if [ "${SQLI_LABS_RESET:-0}" = "1" ]; then
+    php "$APP/sql-connections/setup-db.php" >/dev/null
+    php "$APP/sql-connections/setup-db-challenge.php" >/dev/null
+else
+    if ! mysql -uroot -N -e "SELECT 1 FROM security.users LIMIT 1" >/dev/null 2>&1; then
+        php "$APP/sql-connections/setup-db.php" >/dev/null 2>&1 || true
+    fi
+    if ! mysql -uroot -N -e "SELECT 1 FROM challenges.users LIMIT 1" >/dev/null 2>&1; then
+        php "$APP/sql-connections/setup-db-challenge.php" >/dev/null 2>&1 || true
+    fi
 fi
 if ! mysql -uroot -N -e "SELECT 1 FROM challenges.users LIMIT 1" >/dev/null 2>&1; then
     php "$APP/sql-connections/setup-db-challenge.php" >/dev/null 2>&1 || true

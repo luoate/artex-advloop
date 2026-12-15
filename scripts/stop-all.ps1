@@ -74,5 +74,21 @@ if ($windowsPath.Length -lt 3 -or $windowsPath[1] -ne ':' -or $windowsPath[2] -n
 
 if ($script:Errors -eq 0) { Write-Log "停止流程完成。" }
 else { Write-Log "停止流程部分失败；请检查 logs\shutdown.log。" }
+
+$keepAlivePidPath = Join-Path $root ".local\wsl-keepalive.pid"
+if (Test-Path -LiteralPath $keepAlivePidPath) {
+  $keepAlivePid = 0
+  if ([int]::TryParse((Get-Content -LiteralPath $keepAlivePidPath -Raw).Trim(), [ref]$keepAlivePid)) {
+    $keepAlive = Get-CimInstance Win32_Process -Filter "ProcessId = $keepAlivePid" -ErrorAction SilentlyContinue
+    if ($keepAlive -and $keepAlive.Name -eq "wsl.exe" -and
+        $keepAlive.CommandLine -match [regex]::Escape($WslDistro) -and
+        $keepAlive.CommandLine -match "sleep\s+infinity") {
+      Stop-Process -Id $keepAlivePid -Force -ErrorAction SilentlyContinue
+      Write-Log "已停止 DockerEngine WSL 保持会话（PID $keepAlivePid）。"
+    }
+  }
+  Remove-Item -LiteralPath $keepAlivePidPath -Force -ErrorAction SilentlyContinue
+}
+
 if (-not $Quiet) { Write-Host "按任意键关闭窗口。"; if (-not [Console]::IsInputRedirected) { [void][Console]::ReadKey($true) } }
 exit $script:Errors

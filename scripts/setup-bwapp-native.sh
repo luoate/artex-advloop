@@ -26,6 +26,10 @@ GRANT ALL PRIVILEGES ON *.* TO '$DB_USER'@'localhost';
 FLUSH PRIVILEGES;
 SQL
 
+if [ "${BWAPP_RESET:-0}" = "1" ]; then
+    mysql -uroot -e "DROP DATABASE IF EXISTS \`$DB_NAME\`;"
+fi
+
 # --- serve; reuse a healthy instance so session refreshes don't duplicate it ---
 BASE="http://127.0.0.1:$PORT"
 if ! curl -fsS --max-time 2 "$BASE/login.php" >/dev/null 2>&1; then

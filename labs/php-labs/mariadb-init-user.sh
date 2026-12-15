@@ -1,0 +1,7 @@
+#!/bin/bash
+set -e
+
+mariadb -uroot -p"${MARIADB_ROOT_PASSWORD}" <<SQL
+GRANT ALL PRIVILEGES ON *.* TO '${MARIADB_USER}'@'%' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+SQL

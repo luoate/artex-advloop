@@ -9,6 +9,10 @@ echo "Stopping detection gateways..."
 bash scripts/gateways.sh stop || status=1
 
 echo "Stopping SQLi-Labs, DVWA, DVNA, Juice Shop, bWAPP, and Vulnado..."
+for lab in sqli-labs dvna dvwa juice-shop bwapp vulnado; do
+  bash "scripts/labs-docker.sh" "$lab" stop || status=1
+done
+# Stop any leftover processes from the retired native launchers.
 pkill -f '[p]hp -S 0.0.0.0:18080' 2>/dev/null || true
 pkill -f '[p]hp -S 0.0.0.0:18081' 2>/dev/null || true
 pkill -f '[n]ode -r ./gt-prepend.js server.js' 2>/dev/null || true

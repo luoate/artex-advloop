@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,11 +11,10 @@ import httpx
 
 WSL_DISTRO = os.getenv("WSL_DISTRO", "DockerEngine")
 LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
-# Source of truth for every lab (integrated + candidate). Candidates ship with
-# `enabled: false`; flip the flag or pass LABS_ENABLED=id1,id2 for one session.
+# Source of truth for every lab (integrated + candidate). Runtime availability
+# is determined by health checks; campaigns start the selected lab on demand.
 CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
-# Runtime enable/disable toggles live outside the tracked catalog so the repo
-# defaults stay "all candidates off".
+# Legacy enable/disable overrides are retained for older API clients only.
 OVERRIDE_PATH = Path(os.getenv("LABS_OVERRIDE", str(LABS_ROOT.parent / ".local" / "labs.json")))
 # Running the setup script on demand needs WSL sudo. This account is passwordless
 # for root; override with LAB_SUDO="" if you run as root already.
@@ -30,6 +30,8 @@ class LabSpec:
     start_cmd: str                # executed inside WSL bash
     stop_cmd: str
     notes: str = ""
+    entry_url: str = ""
+    reset_cmd: str = ""
     enabled: bool = True
     status: str = "integrated"    # "integrated" | "candidate"
     language: str = ""
@@ -117,6 +119,8 @@ def _spec_from_entry(lab_id: str, raw: dict, enabled: bool) -> LabSpec:
         start_cmd=_substitute(str(raw.get("start_cmd") or "")),
         stop_cmd=_substitute(str(raw.get("stop_cmd") or "")),
         notes=str(raw.get("notes") or ""),
+        entry_url=str(raw.get("entry_url") or raw.get("health_url") or raw.get("upstream") or ""),
+        reset_cmd=_substitute(str(raw.get("reset_cmd") or "")),
         enabled=enabled,
         status=str(raw.get("status") or ("integrated" if raw.get("start_cmd") else "candidate")),
         language=str(raw.get("language") or ""),
@@ -157,14 +161,34 @@ def get(lab_id: str) -> LabSpec | None:
     return LABS.get(lab_id)
 
 
-def list_catalog() -> list[dict]:
-    """Every catalog entry with its enabled flag, for the console/config view."""
+def list_catalog(active_lab_id: str | None = None) -> list[dict]:
+    """Every catalog entry with its current health and available operations."""
+    probe_specs = {
+        lab_id: spec for lab_id, spec in CATALOG.items()
+        if spec.status == "integrated" and spec.health_url
+    }
+    health_by_id = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(probe_specs))) as executor:
+        futures = {
+            lab_id: executor.submit(health, spec, 1.0)
+            for lab_id, spec in probe_specs.items()
+        }
+        for lab_id, future in futures.items():
+            try:
+                health_by_id[lab_id] = future.result()
+            except Exception:
+                health_by_id[lab_id] = {"ok": False, "status": 0}
+
     output = []
     for lab_id, spec in CATALOG.items():
-        state = state_of(spec, probe=spec.enabled and bool(spec.health_url))
+        state = state_of(spec, probe=False)
+        if lab_id in health_by_id:
+            state.update({"running": health_by_id[lab_id]["ok"], "status": health_by_id[lab_id]["status"]})
         state.update({
             "enabled": spec.enabled,
             "catalog_status": spec.status,
+            "can_run": bool(spec.start_cmd and spec.stop_cmd),
+            "can_reset": bool(spec.reset_cmd),
             "language": spec.language,
             "framework": spec.framework,
             "database": spec.database,
@@ -181,11 +205,19 @@ def list_catalog() -> list[dict]:
 
 
 def set_enabled(lab_id: str, enabled: bool) -> dict:
-    if lab_id not in _read_catalog():
+    catalog = _read_catalog()
+    if lab_id not in catalog:
         return {"ok": False, "error": "未知靶场"}
     overrides = _read_overrides()
-    overrides[lab_id] = bool(enabled)
-    _write_overrides(overrides)
+    default_enabled = bool(catalog[lab_id].get("enabled", False))
+    if bool(enabled) == default_enabled:
+        overrides.pop(lab_id, None)
+    else:
+        overrides[lab_id] = bool(enabled)
+    if overrides:
+        _write_overrides(overrides)
+    else:
+        OVERRIDE_PATH.unlink(missing_ok=True)
     reload()
     return {"ok": True, "lab_id": lab_id, "enabled": bool(enabled),
             "running": lab_id in LABS and health(LABS[lab_id])["ok"] if lab_id in LABS else False}
@@ -238,6 +270,7 @@ def state_of(spec: LabSpec, *, probe: bool = True) -> dict:
         "kind": spec.kind,
         "notes": spec.notes,
         "health_url": spec.health_url,
+        "entry_url": spec.entry_url,
         "running": health_result["ok"],
         "status": health_result["status"],
     }
@@ -249,11 +282,11 @@ def list_states() -> list[dict]:
 
 
 def start(lab_id: str) -> dict:
-    spec = LABS.get(lab_id)
+    spec = CATALOG.get(lab_id)
     if spec is None:
-        if lab_id in CATALOG:
-            return {"ok": False, "error": "靶场未启用（默认关闭，请在配置或控制台开启后再实验）"}
         return {"ok": False, "error": "未知靶场"}
+    if not spec.enabled:
+        return {"ok": False, "error": "该靶场未启用；请先在「环境与设置」启用"}
     if not spec.start_cmd:
         return {"ok": False, "error": "该靶场尚未接入部署脚本"}
     if health(spec)["ok"]:
@@ -265,14 +298,64 @@ def start(lab_id: str) -> dict:
 
 
 def stop(lab_id: str) -> dict:
-    spec = LABS.get(lab_id)
+    spec = CATALOG.get(lab_id)
     if spec is None:
-        if lab_id in CATALOG:
-            return {"ok": False, "error": "靶场未启用"}
         return {"ok": False, "error": "未知靶场"}
     if not spec.stop_cmd:
         return {"ok": False, "error": "该靶场尚未接入停用脚本"}
     result = _run(spec.stop_cmd, timeout=120)
     result["lab_id"] = lab_id
     result["running"] = health(spec)["ok"]
+    return result
+
+
+def start_for_experiment(lab_id: str) -> dict:
+    """Start a catalog lab for a campaign without persisting it as enabled."""
+    spec = CATALOG.get(lab_id)
+    if spec is None:
+        return {"ok": False, "error": "未知靶场", "lab_id": lab_id, "running": False}
+    if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
+        return {"ok": False, "error": "该靶场尚未接入完整的启动与停止流程", "lab_id": lab_id, "running": False}
+    if spec.health_url and health(spec)["ok"]:
+        return {"ok": True, "already_running": True, "lab_id": lab_id, "running": True}
+    result = _run(spec.start_cmd, timeout=300)
+    result.update({"lab_id": lab_id, "running": health(spec)["ok"] if spec.health_url else result.get("ok", False)})
+    if result.get("ok") and not result["running"]:
+        result["ok"] = False
+        result["error"] = "启动命令已结束，但靶场健康检查未通过"
+    return result
+
+
+def stop_for_experiment(lab_id: str) -> dict:
+    """Stop a campaign lab even when it is disabled in the persistent catalog."""
+    spec = CATALOG.get(lab_id)
+    if spec is None:
+        return {"ok": False, "error": "未知靶场", "lab_id": lab_id, "running": False}
+    if not spec.stop_cmd:
+        return {"ok": False, "error": "该靶场尚未接入停用脚本", "lab_id": lab_id, "running": False}
+    result = _run(spec.stop_cmd, timeout=120)
+    result["lab_id"] = lab_id
+    result["running"] = health(spec)["ok"] if spec.health_url else False
+    return result
+
+
+def reset(lab_id: str) -> dict:
+    """Restore a lab's seeded state and leave its service running."""
+    spec = CATALOG.get(lab_id)
+    if spec is None:
+        return {"ok": False, "error": "未知靶场", "lab_id": lab_id, "running": False}
+    if spec.status != "integrated" or not spec.reset_cmd or not spec.start_cmd or not spec.stop_cmd:
+        return {"ok": False, "error": "该靶场尚未接入重置流程", "lab_id": lab_id, "running": False}
+
+    if spec.health_url and health(spec)["ok"]:
+        stopped = _run(spec.stop_cmd, timeout=120)
+        if health(spec)["ok"]:
+            return {"ok": False, "error": stopped.get("error") or "停止靶场失败，未执行重置", "lab_id": lab_id, "running": True}
+
+    result = _run(spec.reset_cmd, timeout=600)
+    result["lab_id"] = lab_id
+    result["running"] = health(spec)["ok"] if spec.health_url else False
+    if result.get("ok") and not result["running"]:
+        result["ok"] = False
+        result["error"] = "重置命令已结束，但靶场健康检查未通过"
     return result

@@ -184,6 +184,11 @@ tbody tr:hover td { background: #faf8f4; }
 .lab-sub { margin-top: 2px; color: var(--muted); font-size: 11px; }
 .lab-actions { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
 .lab-actions button { padding: 5px 11px; font-size: 12px; }
+.lab-actions .lab-reset { color: var(--bad); border-color: #e7c9c9; background: #fff; }
+.lab-actions .lab-reset:hover:not(:disabled) { background: #fdf2f2; border-color: #dcaeae; }
+.lab-management-hint { margin: 0 0 10px; }
+.lab-open { color: var(--accent); font-size: 12px; font-weight: 500; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.lab-open:hover { color: var(--accent-strong, var(--accent)); }
 
 .sample-toggle {
   display: inline-flex; align-items: center; gap: 5px; margin-left: auto;

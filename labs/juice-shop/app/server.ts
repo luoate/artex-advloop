@@ -699,8 +699,11 @@ errorhandler.title = `${config.get<string>('application.name')} (Express ${utils
 
 export async function start (readyCallback?: () => void) {
   const datacreatorEnd = startupGauge.startTimer({ task: 'datacreator' })
-  await sequelize.sync({ force: true })
-  await datacreator()
+  const resetDatabase = process.env.JUICE_SHOP_RESET === '1'
+  const databasePath = process.env.JUICE_SHOP_DB ?? 'data/juiceshop.sqlite'
+  const initializeDatabase = resetDatabase || !fs.existsSync(path.resolve(databasePath))
+  await sequelize.sync({ force: resetDatabase })
+  if (initializeDatabase) await datacreator()
   datacreatorEnd()
   const port = process.env.PORT ?? config.get('server.port')
   process.env.BASE_PATH = process.env.BASE_PATH ?? config.get('server.basePath')

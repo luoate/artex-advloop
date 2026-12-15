@@ -73,11 +73,12 @@ if [ ! -f "$JAR" ] || [ -n "$(find "$APP/src" "$APP/pom.xml" -newer "$JAR" -prin
 fi
 [ -f "$JAR" ] || { echo "missing $JAR" >&2; exit 1; }
 
-# --- start app; Postgres.setup() re-seeds users/comments on each boot ---
+# --- start app; existing data persists, while a reset boot restores seed data ---
 pkill -f '[v]ulnado-0.0.1-SNAPSHOT.jar' 2>/dev/null || true
 sleep 1
 cd "$BUILD_DIR"
 export PGHOST=127.0.0.1:5432 PGDATABASE="$DB_NAME" PGUSER="$DB_USER" PGPASSWORD="$DB_PASS" SERVER_PORT="$PORT"
+export VULNADO_RESET="${VULNADO_RESET:-0}"
 setsid nohup java -jar "$JAR" >/tmp/vulnado.log 2>&1 < /dev/null &
 BASE="http://127.0.0.1:$PORT"
 code=000

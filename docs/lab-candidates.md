@@ -1,10 +1,10 @@
-# 候选靶场清单与启用方式
+# 候选靶场清单与接入方式
 
 当前已接入的 SQLi-Labs、DVNA、DVWA、bWAPP 运行在 **MariaDB/MySQL** 上，Juice Shop 补上 **SQLite + Sequelize ORM + 电商场景**，
 Vulnado 补上 **Java + Spring Boot + PostgreSQL**。
 为了继续丰富「使用场景 × 后端数据库 × 语言/ORM」三个维度，下面按落地成本排序列出候选靶场。
 
-> 所有候选靶场在配置中**默认关闭**（`enabled: false`），只在做对应实验时启用，避免平时占用端口和资源。
+> 所有靶场服务默认关闭。创建实验时选择已接入靶场，系统按需启动；实验结束或停止后自动关闭，避免一次性启动过多进程。环境与设置页提供启动/关闭和显式重置；重置会恢复初始数据。
 
 ## 推荐清单
 
@@ -47,38 +47,30 @@ Mutillidae II 场景很多但体量大，bWAPP 的覆盖已足够。
 3. **真值适配器**：MariaDB 走 `general_log + @gt_req`；PostgreSQL 用 `log_statement=all`；SQLite / Django / Sequelize 优先在驱动层挂钩子。
    优先选择能拿到逐请求 SQL 的靶场，否则真值判定需要重做。
 
-## 配置化与启用方式
+## 配置化与运行方式
 
-所有靶场统一登记在 `labs/catalog.json`，控制台与启动逻辑都从这里读取；候选靶场默认 `"enabled": false`。
+所有靶场统一登记在 `labs/catalog.json`，控制台与启动逻辑都从这里读取。启动与停止由靶场服务的健康状态决定；`enabled` 是旧版兼容字段，不再用于控制台的启动入口。
 
 字段说明：
 
 | 字段 | 说明 |
 | --- | --- |
-| `enabled` | 是否在控制台显示并允许启动；**候选默认 `false`** |
+| `enabled` | 旧版兼容字段；控制台不再通过此字段启停靶场 |
 | `status` | `integrated`（已接入）或 `candidate`（候选，仅有配置与说明） |
 | `language` / `framework` / `database` | 技术栈与后端数据库 |
 | `scenarios` | 覆盖的注入场景 |
 | `gateway_port` / `upstream` | 规划或已用的网关端口与上游地址 |
 | `health_url` | 健康检查地址 |
 | `start_cmd` / `stop_cmd` | WSL 内执行的启动/停止命令（`{wsl_root}` 会替换为仓库的 WSL 路径） |
+| `reset_cmd` | 恢复初始数据并启动靶场的命令 |
 | `truth` | 真值日志接入方式 |
 | `setup` / `docs` | 部署提示与项目地址 |
 
-启用方式（任选其一）：
-
-1. **控制台**：进入「环境与设置 → 候选靶场」，点击「启用」；关闭同理。启停状态保存在 `.local/labs.json`（已忽略提交），不污染仓库默认配置。
-2. **临时环境变量**（只影响本次进程，优先级最高）：
-   ```powershell
-   $env:LABS_ENABLED = "juice-shop,bwapp"
-   ```
-   也可以反向指定 `$env:LABS_DISABLED = "dvwa"`。
-3. **修改配置**：把 `labs/catalog.json` 中对应靶场的 `"enabled"` 改为 `true`，重启控制台生效。
-
-启用后，靶场会出现在控制台「环境与设置 → 靶场」列表中，可以点击「启动/关闭」。尚未实现部署脚本的候选靶场启用后启动会提示「该靶场尚未接入部署脚本」。
+已接入靶场直接显示在「环境与设置」页，每个靶场只有一个启动/关闭开关。普通启停保留靶场数据；点击「重置」会清空数据、恢复种子并启动靶场，执行前需要确认。实验运行期间不允许重置。候选靶场仅展示，待接入完整部署流程后才可运行。
 
 相关接口：
 
-- `GET /api/labs/catalog`：返回全部靶场及其启用状态与元数据
-- `POST /api/labs/{lab_id}/enable` / `POST /api/labs/{lab_id}/disable`：运行时启用/关闭
-- `GET /api/state` 中的 `labs`（已启用）与 `lab_catalog`（全部）
+- `GET /api/labs/catalog`：返回全部靶场的运行状态、可用操作与元数据
+- `POST /api/labs/{lab_id}/start` / `POST /api/labs/{lab_id}/stop`：启动/关闭靶场服务
+- `POST /api/labs/{lab_id}/reset`：恢复初始数据并启动靶场
+- `GET /api/state` 中的 `lab_catalog`：全部靶场的接入状态与运行状态

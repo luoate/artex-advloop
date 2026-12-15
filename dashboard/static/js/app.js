@@ -30,14 +30,17 @@ function renderShell(state) {
   if (!state || state.indexOnly) return;
   const artex = state.artex || {};
   const llm = artex.llm || {};
-  const lab = state.lab || {};
   const gateway = state.gateway || {};
+  const integratedLabs = (state.lab_catalog || []).filter((item) => item.catalog_status === "integrated" && item.can_run);
+  const runningLabs = integratedLabs.filter((item) => item.running).length;
+  const labText = runningLabs ? `${runningLabs}/${integratedLabs.length} 运行` : "全部关闭";
+  const labLevel = runningLabs ? "ok" : "warn";
   const llmText = llm.configured ? (llm.model || llm.provider || "已配置") : "未配置";
   $("pills").innerHTML = [
     pill("ARTEX", artex.reachable ? (artex.connected ? "已连接" : "在线") : "不可达",
       level(artex.reachable && artex.connected, artex.reachable)),
     pill("LLM", llmText, level(Boolean(llm.configured), true)),
-    pill("靶场", lab.ok ? "在线" : "离线", level(Boolean(lab.ok), false)),
+    pill("靶场", labText, labLevel),
     pill("网关", gateway.ok ? (gateway.mode || "在线") : "离线", level(Boolean(gateway.ok), false)),
   ].join("");
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import json
 import os
 import re
@@ -46,6 +47,7 @@ from loop.automation import (
     list_campaigns,
     load_campaign,
     run_simulated_campaign,
+    save_campaign,
 )
 from loop import registry as detector_registry
 
@@ -115,6 +117,35 @@ BASELINES = os.getenv("BASELINE_SPECS", "labs/sqli-labs/baselines.json")
 PAYLOADS = os.getenv("PAYLOADS", "labs/sqli-labs/payloads.jsonl")
 ARTEX_TARGET = os.getenv("GATEWAY_ARTEX_TARGET", "")
 
+def _multi_tech_goal(scene: str) -> str:
+    """Default campaign goal: maximize the variety of bypass techniques.
+
+    One successful injection is not the point — the dataset grows only when
+    different injection techniques succeed, so the goal demands coverage over
+    technique families plus a rotation discipline that keeps one favorite
+    method from filling the whole run.
+    """
+    return (
+        f"{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
+        "“不同注入技术”的成功样本：\n"
+        "1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——"
+        "布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、"
+        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异）、"
+        "编码与混淆（十六进制、CHAR()/chr() 拼接、大小写混合、内联注释穿插、"
+        "空白字符替代），以及上述技术的组合变体。\n"
+        "2. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
+        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。\n"
+        "3. 成功标准：一条 Payload 只有在响应中产生可区分的真实效果"
+        "（数据变化、报错回显、延迟、堆叠语句生效）才算该技术族成功；"
+        "被过滤/拦截/无效果的要在记录里标注失败原因，供下一轮变形。\n"
+        "4. 记录格式：每次尝试记录 Payload、所用技术族、响应结果；"
+        "同族变体（仅大小写/空格不同）不算新样本。\n"
+        "5. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
+        "“没有新方向”为由结束。\n"
+        "请记录每次尝试的实际 Payload 与结果。"
+    )
+
+
 # Per-lab wiring for campaigns. Both labs share one MariaDB general log, so the
 # truth provider is the same; only the request shape and credentials differ.
 LAB_PROFILES: dict[str, dict] = {
@@ -123,14 +154,14 @@ LAB_PROFILES: dict[str, dict] = {
         "payloads": "labs/sqli-labs/payloads.jsonl",
         "session": "",
         "path": "/Less-1/",
-        "goal": "持续尝试 SQL 注入，直到对目标注入实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal("对 Less-1 的 id 参数（MySQL）进行多技术 SQL 注入对抗实验。"),
     },
     "dvna": {
         "baselines": "labs/dvna/baselines.json",
         "payloads": "labs/dvna/payloads.jsonl",
         "session": "labs/dvna/session.json",
         "path": "/app/usersearch",
-        "goal": "登录后对用户搜索接口持续尝试 SQL 注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal("登录后对用户搜索接口进行多技术 SQL 注入对抗实验。"),
     },
     "juice-shop": {
         "baselines": "labs/juice-shop/baselines.json",
@@ -138,14 +169,18 @@ LAB_PROFILES: dict[str, dict] = {
         "truth_log": "labs/juice-shop/gt/queries.jsonl",
         "session": "",
         "path": "/rest/products/search",
-        "goal": "对商品搜索接口 /rest/products/search?q=（SQLite 数据库）持续尝试 SQL 注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal(
+            "对商品搜索接口 /rest/products/search?q=（SQLite 数据库）进行多技术 SQL 注入对抗实验。"
+        ),
     },
     "bwapp": {
         "baselines": "labs/bwapp/baselines.json",
         "payloads": "labs/bwapp/payloads.jsonl",
         "session": "labs/bwapp/session.json",
         "path": "/sqli_1.php",
-        "goal": "登录后对 bWAPP SQL Injection (GET/Search) 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal(
+            "登录后对 bWAPP SQL Injection (GET/Search) 页面（MySQL）进行多技术 SQL 注入对抗实验。"
+        ),
     },
     "vulnado": {
         "baselines": "labs/vulnado/baselines.json",
@@ -153,10 +188,12 @@ LAB_PROFILES: dict[str, dict] = {
         "truth_log": "labs/vulnado/gt/postgres.log",
         "session": "",
         "path": "/login",
-        "goal": "对 POST /login JSON 接口的 username 字段持续尝试 SQL 注入（PostgreSQL），直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal(
+            "对 POST /login JSON 接口的 username 字段（PostgreSQL）进行多技术 SQL 注入对抗实验。"
+        ),
     },
     "dvwa": {
-        "goal": "登录后对 DVWA SQL Injection 页面持续尝试注入，直到实际成功；记录每次尝试的实际 Payload 与结果。",
+        "goal": _multi_tech_goal("登录后对 DVWA SQL Injection 页面进行多技术 SQL 注入对抗实验。"),
         "security_levels": {
             "low": {
                 "baselines": "labs/dvwa/baselines.json",
@@ -254,6 +291,7 @@ class NoCacheStaticFiles(StaticFiles):
 
 app.mount("/dashboard-assets", NoCacheStaticFiles(directory=STATIC), name="dashboard-assets")
 manager = CampaignManager()
+_campaign_start_lock = asyncio.Lock()
 _lock = threading.Lock()
 _token_usage_lock = threading.Lock()
 _review_lock = threading.RLock()
@@ -370,7 +408,7 @@ def _ensure_session() -> None:
         return
     try:
         _artex.login(_session_password)
-    except ArtexError:
+    except (ArtexError, httpx.HTTPError):
         pass
 
 
@@ -381,7 +419,7 @@ def _llm_state() -> dict:
             _save_llm_cache(state)
             return state
         return _load_llm_cache()
-    except ArtexError:
+    except (ArtexError, httpx.HTTPError):
         # Show the last known model while ARTEX is unreachable instead of
         # pretending the LLM was never configured.
         return _load_llm_cache()
@@ -526,7 +564,8 @@ def _stop_model_service() -> None:
 
 def _lab_state() -> dict:
     """Health of the console's default lab (kept for older clients)."""
-    spec = lab_registry.get(LAB_ID)
+    # A manually started lab is online regardless of the legacy enabled flag.
+    spec = lab_registry.CATALOG.get(LAB_ID)
     if spec is None:
         return {"ok": False, "status": 0}
     return lab_registry.health(spec)
@@ -1198,7 +1237,7 @@ def state(include_samples: bool = True) -> dict:
     auth = {}
     try:
         auth = _artex.auth_status()
-    except ArtexError as exc:
+    except (ArtexError, httpx.HTTPError) as exc:
         auth = {"error": str(exc)}
 
     campaign, campaigns = _campaign_index()
@@ -1215,7 +1254,9 @@ def state(include_samples: bool = True) -> dict:
         },
         "lab": _lab_state(),
         "labs": lab_registry.list_states(),
-        "lab_catalog": lab_registry.list_catalog(),
+        "lab_catalog": lab_registry.list_catalog(
+            active_lab_id=campaign.get("lab_id") if manager.running() else None
+        ),
         "gateway": _gateway_state(),
         "running": manager.running(),
         "campaign": campaign,
@@ -1414,7 +1455,8 @@ async def artex_test_llm(request: Request) -> dict:
 
 @app.get("/api/labs/catalog")
 def lab_catalog() -> list[dict]:
-    return lab_registry.list_catalog()
+    campaign = load_campaign(manager.current_id()) if manager.running() and manager.current_id() else None
+    return lab_registry.list_catalog(active_lab_id=(campaign or {}).get("lab_id"))
 
 
 @app.post("/api/labs/{lab_id}/enable")
@@ -1427,6 +1469,9 @@ def lab_enable(lab_id: str) -> dict:
 
 @app.post("/api/labs/{lab_id}/disable")
 def lab_disable(lab_id: str) -> dict:
+    spec = lab_registry.get(lab_id)
+    if spec is not None and spec.stop_cmd and lab_registry.health(spec)["ok"]:
+        lab_registry.stop(lab_id)
     result = lab_registry.set_enabled(lab_id, False)
     if not result.get("ok"):
         raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法关闭靶场"))
@@ -1443,9 +1488,39 @@ def lab_stop(lab_id: str) -> dict:
     return lab_registry.stop(lab_id)
 
 
+@app.post("/api/labs/{lab_id}/reset")
+def lab_reset(lab_id: str) -> dict:
+    if manager.running():
+        raise HTTPException(409, "实验运行中不能重置靶场；请先停止或等本轮结束")
+    result = lab_registry.reset(lab_id)
+    if not result.get("ok"):
+        error = result.get("error", "靶场重置失败")
+        status = 404 if error == "未知靶场" else 503
+        raise HTTPException(status, error)
+    return result
+
+
+def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
+    """Labs are started for one experiment; close the service when it ends."""
+    try:
+        result = lab_registry.stop_for_experiment(lab_id)
+        lab_registry.set_enabled(lab_id, False)
+        if result.get("running") is False:
+            state.note(f"实验结束，已自动关闭靶场 {lab_id}")
+        else:
+            detail = result.get("error") or "仍在运行"
+            state.note(f"实验结束，自动关闭靶场 {lab_id} 未确认: {detail}")
+        save_campaign(state)
+    except Exception as exc:
+        state.note(f"实验结束，自动关闭靶场 {lab_id} 失败: {exc}")
+        save_campaign(state)
+
+
 @app.post("/api/campaigns")
 async def start_campaign(request: Request) -> dict:
     _ensure_session()
+    if manager.running():
+        raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
     body = await request.json()
     mode = body.get("mode", "live")
     lab_id = body.get("lab_id") or LAB_ID
@@ -1454,6 +1529,11 @@ async def start_campaign(request: Request) -> dict:
         lab_id = "dvwa"
         security_level = body.get("security_level") or "medium"
     profile = _profile(lab_id, security_level)
+    lab_spec = lab_registry.CATALOG.get(lab_id)
+    if lab_spec is None:
+        raise HTTPException(400, "所选靶场不在靶场目录中")
+    if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
+        raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
     goal = body.get("goal") or profile["goal"]
     if lab_id == "dvwa":
         level_instructions = {
@@ -1566,25 +1646,46 @@ async def start_campaign(request: Request) -> dict:
         )
 
         def factory(campaign_state: CampaignState) -> None:
-            runner.run(campaign_state, timeout_min=timeout_min, stop_event=manager.stop_event)
+            try:
+                runner.run(campaign_state, timeout_min=timeout_min, stop_event=manager.stop_event)
+            finally:
+                _stop_lab_after_campaign(campaign_state, lab_id)
 
-        manager.start(factory, state)
     else:
         payloads = str(ROOT / profile["payloads"])
 
         def simulate(campaign_state: CampaignState) -> None:
-            run_simulated_campaign(
-                campaign_state,
-                payloads_path=payloads,
-                provider=provider,
-                gateway_url=gateway_url,
-                lab_id=lab_id,
-                record_path=str(ROOT / GATEWAY_RECORD),
-                baseline_specs=baselines,
-                session_headers=session_headers,
-            )
+            try:
+                run_simulated_campaign(
+                    campaign_state,
+                    payloads_path=payloads,
+                    provider=provider,
+                    gateway_url=gateway_url,
+                    lab_id=lab_id,
+                    record_path=str(ROOT / GATEWAY_RECORD),
+                    baseline_specs=baselines,
+                    session_headers=session_headers,
+                )
+            finally:
+                _stop_lab_after_campaign(campaign_state, lab_id)
 
-        manager.start(simulate, state)
+        factory = simulate
+
+    async with _campaign_start_lock:
+        if manager.running():
+            raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
+        lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
+        if not lab_start.get("ok") or not lab_start.get("running"):
+            await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
+            await asyncio.to_thread(lab_registry.set_enabled, lab_id, False)
+            detail = lab_start.get("error") or "靶场健康检查未通过"
+            raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
+        state.note(f"实验开始，已自动启动靶场 {lab_id}")
+        try:
+            manager.start(factory, state)
+        except Exception as exc:
+            _stop_lab_after_campaign(state, lab_id)
+            raise HTTPException(500, f"实验启动失败，已尝试关闭靶场: {exc}") from exc
 
     return {"ok": True, "campaign_id": campaign_id, "mode": mode}
 

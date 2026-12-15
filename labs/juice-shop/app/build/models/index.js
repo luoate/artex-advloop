@@ -35,7 +35,7 @@ const sequelize = new sequelize_1.Sequelize('database', 'username', 'password', 
         max: 5
     },
     transactionType: sequelize_1.Transaction.TYPES.IMMEDIATE,
-    storage: 'data/juiceshop.sqlite',
+    storage: process.env.JUICE_SHOP_DB ?? 'data/juiceshop.sqlite',
     logging: false
 });
 exports.sequelize = sequelize;

@@ -468,10 +468,13 @@
           </section>
 
           <section class="panel">
-            <div class="panel-h"><h2>靶场</h2><span class="tag" id="labTag"></span></div>
-            <div class="panel-b"><div id="labList"></div></div>
+            <div class="panel-h"><h2>靶场运行与重置</h2><span class="tag" id="labTag"></span></div>
+            <div class="panel-b">
+              <div class="hint lab-management-hint">所有已接入靶场默认关闭。启动/关闭只控制服务；“重置”会清空靶场数据并恢复初始数据。</div>
+              <div id="labList"></div>
+            </div>
             <div class="panel-b candidate-labs">
-              <h3 class="candidate-labs-title">候选靶场 <span class="muted">默认关闭，实验时再启用</span></h3>
+              <h3 class="candidate-labs-title">待接入靶场 <span class="muted">当前不可启动或重置</span></h3>
               <div id="labCandidates"></div>
             </div>
           </section>

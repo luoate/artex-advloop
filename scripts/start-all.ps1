@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $script:LogPath = $logPath
 $script:WslDistro = $WslDistro
 $exitCode = 0
+$wslKeepAlivePidPath = Join-Path $root ".local\wsl-keepalive.pid"
 
 function Write-Log([string]$Message) {
   $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
@@ -55,6 +56,36 @@ function Test-Endpoint([string]$Url) {
     $ErrorActionPreference = $previousErrorAction
   }
   return $code -eq 0
+}
+
+function Start-WslKeepAlive {
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $wslKeepAlivePidPath) | Out-Null
+  if (Test-Path -LiteralPath $wslKeepAlivePidPath) {
+    $savedPid = 0
+    if ([int]::TryParse((Get-Content -LiteralPath $wslKeepAlivePidPath -Raw).Trim(), [ref]$savedPid)) {
+      $existing = Get-CimInstance Win32_Process -Filter "ProcessId = $savedPid" -ErrorAction SilentlyContinue
+      if ($existing -and $existing.Name -eq "wsl.exe" -and
+          $existing.CommandLine -match [regex]::Escape($WslDistro) -and
+          $existing.CommandLine -match "sleep\s+infinity") {
+        Write-Log "复用 DockerEngine WSL 保持会话（PID $savedPid）。"
+        return
+      }
+    }
+    Remove-Item -LiteralPath $wslKeepAlivePidPath -Force -ErrorAction SilentlyContinue
+  }
+
+  $wslExe = (Get-Command wsl.exe -ErrorAction Stop).Source
+  $keepAlive = Start-Process -FilePath $wslExe `
+    -ArgumentList @("-d", $WslDistro, "-e", "sleep", "infinity") `
+    -WindowStyle Hidden -PassThru
+  Start-Sleep -Milliseconds 500
+  $keepAlive.Refresh()
+  if ($keepAlive.HasExited) {
+    Remove-Item -LiteralPath $wslKeepAlivePidPath -Force -ErrorAction SilentlyContinue
+    throw "无法保持 WSL 发行版 $WslDistro 运行。"
+  }
+  Set-Content -LiteralPath $wslKeepAlivePidPath -Value $keepAlive.Id -Encoding ASCII
+  Write-Log "已启动 DockerEngine WSL 保持会话（PID $($keepAlive.Id)）。"
 }
 
 function Stop-ExistingConsole {
@@ -137,6 +168,9 @@ try {
   $wslRoot = Get-WslRoot
   $qWslRoot = Quote-Bash $wslRoot
 
+  Write-Log "保持 DockerEngine WSL 会话运行，防止后台容器因命令结束而停止。"
+  Start-WslKeepAlive
+
   Write-Log "[1/6] 启动 ARTEX。"
   if (Test-Path -LiteralPath (Join-Path $root "artex\.env")) {
     $qArtexRoot = Quote-Bash "$wslRoot/artex"
@@ -145,26 +179,7 @@ try {
     Write-Log "没有 artex\.env，跳过 ARTEX。"
   }
 
-  Write-Log "[2/6] 启动 SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP 与 Vulnado。"
-  $labs = @(
-    @{ Name = "SQLi-Labs"; Url = "http://127.0.0.1:18080/Less-1/"; Script = "scripts/setup-sqli-labs-native.sh"; Args = "" },
-    @{ Name = "DVNA"; Url = "http://127.0.0.1:18082/login"; Script = "scripts/setup-dvna-native.sh"; Args = "" },
-    @{ Name = "DVWA"; Url = "http://127.0.0.1:18081/login.php"; Script = "scripts/setup-dvwa-native.sh"; Args = " all" },
-    @{ Name = "Juice Shop"; Url = "http://127.0.0.1:18083/rest/products/search?q=apple"; Script = "scripts/setup-juice-shop-native.sh"; Args = "" },
-    @{ Name = "bWAPP"; Url = "http://127.0.0.1:18084/login.php"; Script = "scripts/setup-bwapp-native.sh"; Args = "" },
-    @{ Name = "Vulnado"; Url = "http://127.0.0.1:18085/login"; Script = "scripts/setup-vulnado-native.sh"; Args = "" }
-  )
-  foreach ($lab in $labs) {
-    if (Test-Endpoint $lab.Url) {
-      Write-Log "$($lab.Name) 已在线，复用现有实例。"
-      if ($lab.Name -eq "DVWA" -or $lab.Name -eq "bWAPP") {
-        Invoke-WslBash "cd $qWslRoot && bash $($lab.Script)$($lab.Args)"
-      }
-    } else {
-      Write-Log "启动 $($lab.Name)。"
-      Invoke-WslBash "cd $qWslRoot && bash $($lab.Script)$($lab.Args)"
-    }
-  }
+  Write-Log "[2/6] 跳过靶场启动。所有靶场默认关闭，创建实验时按需启动所选靶场。"
 
   $settingsPath = Join-Path $root ".local\detector.json"
   $configured = Test-Path -LiteralPath $settingsPath

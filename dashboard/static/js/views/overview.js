@@ -782,8 +782,16 @@ let runLabSignature = "";
 function syncRunLabOptions(state) {
   const select = $("runLab");
   const profiles = new Set(Object.keys(state.targets?.profiles || {}));
-  const labs = (state.labs || []).filter((lab) => !profiles.size || profiles.has(lab.lab_id));
-  if (!labs.length) return;
+  const labs = (state.lab_catalog || []).filter((lab) =>
+    lab.catalog_status === "integrated" && lab.can_run && (!profiles.size || profiles.has(lab.lab_id))
+  );
+  if (!labs.length) {
+    if (runLabSignature !== "") {
+      runLabSignature = "";
+      select.replaceChildren();
+    }
+    return;
+  }
   const signature = labs.map((lab) => `${lab.lab_id}:${lab.name}`).join("|");
   if (signature === runLabSignature) return;
   runLabSignature = signature;
@@ -805,8 +813,8 @@ function renderRunControls(state) {
   const labId = $("runLab").value || "sqli-labs";
   const healthId = labId;
   $("runDvwaLevelField").hidden = labId !== "dvwa";
-  const lab = (state.labs || []).find(item => item.lab_id === healthId);
-  const labReady = lab?.running !== false;
+  const lab = (state.lab_catalog || []).find(item => item.lab_id === healthId && item.catalog_status === "integrated" && item.can_run);
+  const labReady = Boolean(lab);
   $("runStart").disabled = running || !connected || !labReady;
   const selected = selectedCampaign(state);
   const isSelectedRun = running && selected.campaign_id === state.campaign?.campaign_id;
@@ -831,9 +839,9 @@ function renderRunControls(state) {
     : "";
   $("runHint").innerHTML = running
     ? "当前已有实验运行中，完成或停止后才能新建实验。"
-    : !labReady ? "所选靶场当前已停止，请先在环境与设置中启动后再创建。"
+    : !lab ? "所选靶场尚未接入自动启动流程。"
     : !connected ? "ARTEX 尚未连接。请先到环境与设置完成连接。"
-      : `${levelNote}此靶场的目标地址由环境配置提供：<code>${escapeHtml(target)}</code>`;
+      : `${levelNote}开始实验时会自动启动所选靶场，实验结束后自动关闭。目标地址：<code>${escapeHtml(target)}</code>`;
 }
 
 function render(state) {

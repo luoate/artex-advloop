@@ -659,8 +659,12 @@ app.get('/metrics', metrics.serveMetrics()); // vuln-code-snippet vuln-line expo
 errorhandler.title = `${config_1.default.get('application.name')} (Express ${utils.version('express')})`;
 async function start(readyCallback) {
     const datacreatorEnd = startupGauge.startTimer({ task: 'datacreator' });
-    await models_1.sequelize.sync({ force: true });
-    await (0, datacreator_1.default)();
+    const resetDatabase = process.env.JUICE_SHOP_RESET === '1';
+    const databasePath = process.env.JUICE_SHOP_DB ?? 'data/juiceshop.sqlite';
+    const initializeDatabase = resetDatabase || !node_fs_1.default.existsSync(node_path_1.default.resolve(databasePath));
+    await models_1.sequelize.sync({ force: resetDatabase });
+    if (initializeDatabase)
+        await (0, datacreator_1.default)();
     datacreatorEnd();
     const port = process.env.PORT ?? config_1.default.get('server.port');
     process.env.BASE_PATH = process.env.BASE_PATH ?? config_1.default.get('server.basePath');

@@ -1,0 +1,71 @@
+services:
+  app:
+    image: artex/juice-shop:17.3.0-pilot
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
+        HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
+        NO_PROXY: localhost,127.0.0.1
+        JUICE_SHOP_VERSION: 17.3.0
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      JUICE_SHOP_DB: /juice-shop/persistent/juiceshop.sqlite
+      GT_SQL_LOG: /juice-shop/gt/queries.jsonl
+    volumes:
+      - juice-data:/juice-shop/persistent
+      - ./gt:/juice-shop/gt
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/rest/products/search?q=apple').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 36
+      start_period: 30s
+    restart: "no"
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - lab
+
+  ingress:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18083:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:8080/rest/products/search?q=apple'"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - KILL
+      - SETGID
+      - SETUID
+    networks:
+      - lab
+      - host-ingress
+
+volumes:
+  juice-data:
+    name: artex-juice-shop-data
+    external: true
+
+networks:
+  lab:
+    internal: true
+  host-ingress:
+    driver: bridge

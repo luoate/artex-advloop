@@ -28,6 +28,7 @@ labs/bwapp/session.json
 labs/**/gt/*.log
 labs/**/gt/*.jsonl
 labs/juice-shop/app/node_modules/
+labs/juice-shop/docker/juice-shop-17.3.0_node18_linux_x64.tgz
 labs/vulnado/app/target/
 
 # 运行期归档

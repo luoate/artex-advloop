@@ -16,6 +16,10 @@ DB_PASS=dvna
 service mariadb start >/dev/null 2>&1 || true
 for _ in $(seq 1 20); do mysqladmin ping >/dev/null 2>&1 && break; sleep 1; done
 
+if [ "${DVNA_RESET:-0}" = "1" ]; then
+    mysql -uroot -e "DROP DATABASE IF EXISTS \`$DB_NAME\`;"
+fi
+
 mysql -uroot <<SQL
 CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4;
 CREATE USER IF NOT EXISTS '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';

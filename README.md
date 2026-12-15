@@ -21,7 +21,7 @@ artex-advloop/
 
 ## 一键启动（Windows）
 
-双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、检测网关和控制台，最后打开控制台页面。脚本会保留已在线的靶场，重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
+双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、检测网关和控制台，最后打开控制台页面。所有靶场默认关闭；新建实验时选择靶场，系统会自动启动对应服务，并在实验结束或停止后关闭。项目启动脚本不会启动靶场，也不受 `.local/labs.json` 中的旧启用配置影响。脚本会重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
 
 启动窗口会保持打开；输入 `STOP` 并回车会停止本项目的控制台、模型服务、网关、靶场、MariaDB 与 ARTEX 容器。直接点击窗口关闭按钮时，Windows 不会可靠地运行批处理清理步骤；这种情况下请再双击 `stop-artex-advloop.bat`。启动记录写入 `logs/startup.log`。
 
@@ -62,26 +62,32 @@ wsl -d DockerEngine -e bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/set
 **WSL 重启后网关 IP 可能变化，拉取失败时重跑一次即可。**
 如代理端口不是 7897，改参数。备选：`scripts/pull-mirror.sh` 走 Docker Hub 镜像源。
 
-## 2. 靶场（WSL 原生）
+## 2. 靶场（Docker Compose）
 
-Docker Hub 镜像层下载在本机长期 ~30KB/s，无法拉取靶场镜像，因此靶场以源码方式
-运行在 WSL 里（PHP 8.3 / Node 18 + MariaDB 10.11）。
+六个已接入靶场都通过独立 Docker Compose 项目运行。每个靶场有自己的应用、数据库/数据卷、内部网络和本机 Nginx 入口；入口只绑定 `127.0.0.1`，数据库端口不发布到宿主机。SQLi-Labs、DVNA、DVWA、bWAPP 使用各自的 MariaDB 容器，Juice Shop 使用 SQLite 数据卷，Vulnado 使用 PostgreSQL 容器。
 
-| 靶场 | 地址 | 启动 | 网关端口 |
+基础镜像固定到 digest。构建下载使用 Docker Engine 的宿主代理（当前端口 7897）。Juice Shop 采用官方 v17.3.0 Node 18 Linux 发布包，下载包 SHA-256 固定；首次构建时缓存于忽略提交的 `.local/migrations/`。
+
+| 靶场 | 地址 | 启动命令 | 网关端口 |
 | --- | --- | --- | --- |
-| SQLi-Labs | http://localhost:18080 | `scripts/setup-sqli-labs-native.sh` | 8080 |
-| DVNA | http://localhost:18082 | `scripts/setup-dvna-native.sh` | 8081 |
-| DVWA | http://localhost:18081 | `scripts/setup-dvwa-native.sh all` | 8082 |
-| Juice Shop | http://localhost:18083 | `scripts/setup-juice-shop-native.sh` | 8083 |
-| bWAPP | http://localhost:18084 | `scripts/setup-bwapp-native.sh` | 8084 |
-| Vulnado | http://localhost:18085 | `scripts/setup-vulnado-native.sh` | 8085 |
+| SQLi-Labs | http://127.0.0.1:18080 | `bash scripts/labs-docker.sh sqli-labs start` | 8080 |
+| DVNA | http://127.0.0.1:18082 | `bash scripts/labs-docker.sh dvna start` | 8081 |
+| DVWA | http://127.0.0.1:18081 | `bash scripts/labs-docker.sh dvwa start` | 8082 |
+| Juice Shop | http://127.0.0.1:18083 | `bash scripts/labs-docker.sh juice-shop start` | 8083 |
+| bWAPP | http://127.0.0.1:18084 | `bash scripts/labs-docker.sh bwapp start` | 8084 |
+| Vulnado | http://127.0.0.1:18085 | `bash scripts/labs-docker.sh vulnado start` | 8085 |
 
-各靶场的应用本体都放在仓库 `labs/<lab>/app/` 中；setup 脚本负责把它们同步/复制到 WSL 的
-`/opt/artex-labs/` 运行（`/mnt/c` 的 9p 不适合运行带 `node_modules` 的应用）。
+应用代码保留在仓库 `labs/<lab>/app/`；Compose wrapper 提供构建、启动、关闭、重置、状态与日志操作。首次启动会把已有 MariaDB/SQLite 快照导入专属卷，备份和迁移标记位于忽略提交的 `.local/migrations/`。普通关闭保留数据；重置删除该靶场的数据卷后重新初始化种子。原生 setup 脚本保留作回退参考，不再用于靶场生命周期。
 
-```powershell
-wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-sqli-labs-native.sh"
-wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/scripts/setup-dvna-native.sh"
+所有靶场默认关闭。实验创建时自动启动所选靶场，实验结束或手动停止后自动关闭。项目总启动脚本不会拉起靶场；总停止脚本会关闭所有 Compose 靶场并保留数据卷。
+
+```bash
+bash scripts/labs-docker.sh sqli-labs build
+bash scripts/labs-docker.sh sqli-labs start
+bash scripts/labs-docker.sh sqli-labs status
+bash scripts/labs-docker.sh sqli-labs logs
+bash scripts/labs-docker.sh sqli-labs stop
+bash scripts/labs-docker.sh sqli-labs reset
 ```
 
 - 真值日志共用 `labs/sqli-labs/gt/general.log`，按 `@gt_req` 标记归属到请求；
@@ -92,7 +98,7 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
   DVWA：改 `dvwaDatabaseConnect()` 一处加标记；
   Juice Shop：包住 Sequelize 构造函数注入 `logging` 回调（同时过滤挑战检查产生的噪声 SQL）；
   bWAPP：复用 SQLi-Labs 的 `gt-prepend.php`（PHP 8 `mysql_*` 兼容层 + 请求标记），与 SQLi-Labs/DVNA/DVWA 共用 general log；
-  Vulnado：过滤器把 `X-GT-Request-ID` 写入 PostgreSQL 连接 `application_name`，由 `log_statement='all'` + 日志前缀 `%a` 归属到请求。
+  Vulnado：过滤器把 `X-GT-Request-ID` 写入 PostgreSQL 连接 `application_name`，由 `log_statement='all'` + 日志前缀 `%a` 归属到请求；Compose 将日志挂载到仓库 `labs/vulnado/gt/`。
 - 每个靶场一个网关端口，因为 ARTEX 用 IP 访问、Host 头无法选上游。
 - 细节见 [labs/README.md](labs/README.md)。
 
@@ -191,10 +197,10 @@ dashboard/static/
    点击「开始实验」后总览会自动切到新轮次，并锁定运行中的表单，避免误改当前配置。
    基线请求也由后端自动选择：优先用目标描述里写的 `/Less-N/`，否则用靶场默认接口；
    前端不再暴露基线路由，脚本调用 `POST /api/campaigns` 时仍可用 `path` 显式覆盖。
-4. **靶场面板**：列出已注册靶场及其在线状态，可一键启动/关闭。
-   六个靶场都走 WSL 原生脚本，不依赖 Docker 镜像：
-   SQLi-Labs 用 `scripts/setup-sqli-labs-native.sh`，DVNA 用 `scripts/setup-dvna-native.sh`，
-   DVWA 用 `scripts/setup-dvwa-native.sh all`，Juice Shop 用 `scripts/setup-juice-shop-native.sh`，bWAPP 用 `scripts/setup-bwapp-native.sh`，Vulnado 用 `scripts/setup-vulnado-native.sh`；
+4. **靶场面板**：列出六个已接入靶场及运行状态，每个靶场只有一个启动/关闭切换，并提供重置操作。
+   所有靶场默认关闭；实验总览选择靶场后会按需启动，并在实验结束或停止后自动关闭。
+   环境与设置页的“重置”会清空该靶场数据、恢复初始数据并重新启动；启动/关闭本身不会重置数据。
+   六个靶场都通过 `scripts/labs-docker.sh <lab> start|stop|reset|status|logs` 管理 Compose 服务。普通关闭保留数据卷，重置只清理所选靶场的数据；
    DVWA 由一个靶场配置提供 Low、Medium、High 三档实验。
 5. **看结果**：总览顶部可在最近 50 轮 campaign 之间切换（选项里带北京时间开始时间），下方统计、攻击家族、日志和历史都跟随所选轮次。
    「实验配置与状态」会显示开始时间、结束时间、耗时、状态、模式、靶场、目标、LLM 模型与思考等级、
@@ -263,7 +269,7 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 
 ## 当前状态
 
-已完成：ARTEX 部署；SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado 六个靶场原生运行；请求级真值
+已完成：ARTEX 部署；六个靶场均迁移至 Docker Compose；请求级真值
 （查询结构 diff + 响应耗时；SQLite 靶场走 JSONL 查询日志；PostgreSQL 靶场走 `log_statement=all` 日志）；网关录制与判定；回放、评估、变异；闭环 pipeline；
 ARTEX 任务自动化；浅色可视化控制台。
 

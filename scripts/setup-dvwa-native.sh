@@ -133,6 +133,9 @@ token() {
 }
 
 # --- create the database only on first run; repeated starts preserve lab data ---
+if [ "${DVWA_RESET:-0}" = "1" ]; then
+    mysql -uroot -e "DROP DATABASE IF EXISTS \`$DB_NAME\`;"
+fi
 DB_READY=$(mysql -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME' AND table_name='users'" 2>/dev/null || echo 0)
 if [ "$DB_READY" != "1" ]; then
     T=$(curl -s -c "$JAR" -b "$JAR" "$BASE/setup.php" | token)

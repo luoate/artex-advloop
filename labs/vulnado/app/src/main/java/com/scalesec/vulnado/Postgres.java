@@ -6,6 +6,7 @@ import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.UUID;
 
@@ -40,19 +41,28 @@ public class Postgres {
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS users(user_id VARCHAR (36) PRIMARY KEY, username VARCHAR (50) UNIQUE NOT NULL, password VARCHAR (50) NOT NULL, created_on TIMESTAMP NOT NULL, last_login TIMESTAMP)");
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS comments(id VARCHAR (36) PRIMARY KEY, username VARCHAR (36), body VARCHAR (500), created_on TIMESTAMP NOT NULL)");
 
-            // Clean up any existing data
-            stmt.executeUpdate("DELETE FROM users");
-            stmt.executeUpdate("DELETE FROM comments");
+            boolean reset = "1".equals(System.getenv("VULNADO_RESET"));
+            if (reset) {
+                stmt.executeUpdate("DELETE FROM users");
+                stmt.executeUpdate("DELETE FROM comments");
+            }
 
-            // Insert seed data
-            insertUser("admin", "!!SuperSecretAdmin!!");
-            insertUser("alice", "AlicePassword!");
-            insertUser("bob", "BobPassword!");
-            insertUser("eve", "$EVELknev^l");
-            insertUser("rick", "!GetSchwifty!");
+            boolean seed = reset;
+            if (!seed) {
+                try (ResultSet rows = stmt.executeQuery("SELECT COUNT(*) FROM users")) {
+                    seed = rows.next() && rows.getLong(1) == 0;
+                }
+            }
+            if (seed) {
+                insertUser("admin", "!!SuperSecretAdmin!!");
+                insertUser("alice", "AlicePassword!");
+                insertUser("bob", "BobPassword!");
+                insertUser("eve", "$EVELknev^l");
+                insertUser("rick", "!GetSchwifty!");
 
-            insertComment("rick", "cool dog m8");
-            insertComment("alice", "OMG so cute!");
+                insertComment("rick", "cool dog m8");
+                insertComment("alice", "OMG so cute!");
+            }
             c.close();
         } catch (Exception e) {
             System.out.println(e);

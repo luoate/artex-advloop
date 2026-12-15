@@ -17,10 +17,10 @@ bWAPP is licensed under a Creative Commons Attribution-NonCommercial-NoDerivativ
 */
 
 // Database connection settings
-$db_server = "127.0.0.1";
-$db_username = "bwapp";
-$db_password = "bwapp";
-$db_name = "bWAPP";
+$db_server = getenv("DB_SERVER") ?: "127.0.0.1";
+$db_username = getenv("DB_USER") ?: "bwapp";
+$db_password = getenv("DB_PASSWORD") ?: "bwapp";
+$db_name = getenv("DB_DATABASE") ?: "bWAPP";
 
 // SQLite database name
 $db_sqlite = "db/bwapp.sqlite";
