@@ -280,3 +280,5 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
     runner.run(CampaignState(campaign_id="c-goal", mode="live", goal="测试"), timeout_min=10)
     assert "注入实际成功" in captured["goal"]
     assert "goal_met" in captured["goal"]
+    assert "禁止使用编码" in captured["goal"]
+    assert "UTF-8" in captured["goal"]

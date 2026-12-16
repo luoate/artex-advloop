@@ -24,21 +24,17 @@ if [[ ! -f "$COMPOSE_FILE" ]]; then
   exit 1
 fi
 
-if [[ -z "$PROXY_URL" ]]; then
-  PROXY_URL="http://host.docker.internal:7897"
-fi
-
 compose() {
   docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" "$@"
 }
 
 build_app() {
+  local proxy_args=()
+  if [[ -n "$PROXY_URL" ]]; then
+    proxy_args=(--build-arg "HTTP_PROXY=$PROXY_URL" --build-arg "HTTPS_PROXY=$PROXY_URL" --build-arg "NO_PROXY=localhost,127.0.0.1,db,internal-site")
+  fi
   if [[ "$LAB_ID" == vulnado ]]; then
-    DOCKER_BUILDKIT=1 compose build \
-      --build-arg "HTTP_PROXY=$PROXY_URL" \
-      --build-arg "HTTPS_PROXY=$PROXY_URL" \
-      --build-arg "NO_PROXY=localhost,127.0.0.1,db,internal-site" \
-      vulnado
+    DOCKER_BUILDKIT=1 compose build "${proxy_args[@]}" vulnado
     return
   fi
 
@@ -55,7 +51,9 @@ build_app() {
       if [[ -s "$native_archive" ]]; then
         cp "$native_archive" "$cache_archive"
       else
-        curl -fL --retry 3 --max-time 600 --proxy "$PROXY_URL" \
+        local curl_proxy=()
+        if [[ -n "$PROXY_URL" ]]; then curl_proxy=(--proxy "$PROXY_URL"); fi
+        curl -fL --retry 3 --max-time 600 "${curl_proxy[@]}" \
           "https://github.com/juice-shop/juice-shop/releases/download/v17.3.0/$archive_name" \
           -o "$cache_archive"
       fi
@@ -74,10 +72,12 @@ build_app() {
     base_args+=(--build-arg "NODE_BASE=$local_base")
   fi
 
+  local app_proxy_args=()
+  if [[ -n "$PROXY_URL" ]]; then
+    app_proxy_args=(--build-arg "HTTP_PROXY=$PROXY_URL" --build-arg "HTTPS_PROXY=$PROXY_URL" --build-arg "NO_PROXY=localhost,127.0.0.1,db")
+  fi
   DOCKER_BUILDKIT=1 compose build \
-    --build-arg "HTTP_PROXY=$PROXY_URL" \
-    --build-arg "HTTPS_PROXY=$PROXY_URL" \
-    --build-arg "NO_PROXY=localhost,127.0.0.1,db" \
+    "${app_proxy_args[@]}" \
     "${base_args[@]}" \
     app || build_status=$?
 

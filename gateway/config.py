@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from gateway.detector.settings import gateway_settings
 
 
 def _parse_upstreams(raw: str) -> dict[str, str]:
@@ -25,20 +28,24 @@ class GatewayConfig:
     upstreams: dict[str, str] = field(default_factory=dict)
     default_upstream: str = ""
     record_path: str = "dataset/raw/requests.jsonl"
-    model_url: str = ""
-    model_timeout_s: float = 3.0
+    model_profile: str = ""
+    model_timeout_s: float | None = None
 
     @classmethod
-    def from_env(cls) -> "GatewayConfig":
+    def from_env(cls, root: Path | None = None) -> "GatewayConfig":
+        # The settings file is the source of truth; a few env vars stay as
+        # explicit process-level overrides (used by start scripts and tests).
+        saved = gateway_settings(root)
+        detector = os.getenv("GATEWAY_DETECTOR", "").lower() or saved["detector"]
         return cls(
-            mode=os.getenv("GATEWAY_MODE", "block").lower(),
-            threshold=float(os.getenv("GATEWAY_THRESHOLD", "0.5")),
-            detector=os.getenv("GATEWAY_DETECTOR", "rules").lower(),
+            mode=os.getenv("GATEWAY_MODE", "").lower() or saved["mode"],
+            threshold=float(os.getenv("GATEWAY_THRESHOLD", "") or saved["threshold"]),
+            detector=detector,
             upstreams=_parse_upstreams(os.getenv("GATEWAY_UPSTREAMS", "")),
             default_upstream=os.getenv("GATEWAY_DEFAULT_UPSTREAM", ""),
             record_path=os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
-            model_url=os.getenv("GATEWAY_MODEL_URL", ""),
-            model_timeout_s=float(os.getenv("GATEWAY_MODEL_TIMEOUT_S", "3.0")),
+            model_profile=os.getenv("GATEWAY_MODEL_PROFILE", "") or saved["model_id"],
+            model_timeout_s=saved["model_timeout_s"],
         )
 
     def upstream_for(self, host: str) -> str:

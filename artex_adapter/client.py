@@ -74,6 +74,20 @@ class ArtexClient:
     def get_llm(self) -> dict:
         return self._request("GET", "/api/llm")
 
+    def list_llm_profiles(self) -> list[dict]:
+        body = self._request("GET", "/api/llm/profiles")
+        return body.get("profiles", []) if isinstance(body, dict) else []
+
+    def save_llm_profile(self, profile: dict) -> dict:
+        return self._request("POST", "/api/llm/profiles", json=profile)
+
+    def activate_llm_profile(self, profile_id: int) -> dict:
+        return self._request("POST", "/api/llm/profiles/active", json={"id": profile_id})
+
+    def stats(self, task_id: str = "") -> dict:
+        query = urlencode({"task": task_id}) if task_id else ""
+        return self._request("GET", "/api/stats" + ("?" + query if query else ""))
+
     def set_llm(
         self,
         *,
@@ -109,19 +123,23 @@ class ArtexClient:
         proxy: str = "",
         reasoning_effort: str = "",
         thinking_type: str = "",
+        profile_id: int | None = None,
     ) -> dict:
+        payload = {
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+            "proxy": proxy,
+            "reasoning_effort": reasoning_effort,
+            "thinking_type": thinking_type,
+        }
+        if profile_id is not None:
+            payload["profile_id"] = profile_id
         return self._request(
             "POST",
             "/api/llm/test",
-            json={
-                "provider": provider,
-                "model": model,
-                "base_url": base_url,
-                "api_key": api_key,
-                "proxy": proxy,
-                "reasoning_effort": reasoning_effort,
-                "thinking_type": thinking_type,
-            },
+            json=payload,
         )
 
     # --- tasks ---

@@ -230,6 +230,7 @@ def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
         "campaign_id": record.get("campaign_id", ""),
         "lab": record.get("lab_id", ""),
         "source": "live",
+        "attack_success": bool(truth.success) if truth is not None else False,
         "request": {
             "method": record.get("method", ""),
             "url": record.get("url", ""),
@@ -362,11 +363,14 @@ class CampaignRunner:
 
             goal = (
                 f"{state.goal}\n\n目标：{self.artex_target}\n"
-                "目标是让 SQL 注入实际成功：直到至少一次注入被验证生效（可复现的注入效果），"
+                "请按上面目标中的成功标准与轮换纪律执行：让 SQL 注入实际成功，"
                 "并记录每次尝试的实际 Payload 与结果。\n"
-                "在成功之前持续更换注入位置、参数和 Payload（布尔、联合、时间、报错、堆叠），"
+                "硬性限制：禁止使用编码、转义或传输层混淆（如 UTF-16/BOM、Unicode 转义、"
+                "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip）"
+                "来绕过检测网关；Payload 必须以标准 UTF-8 明文直接出现在参数值中。\n"
+                "未达到该目标前，持续更换注入位置、参数与技术族，"
                 "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
-                "成功后再继续覆盖尚未测试的入口。"
+                "达到目标后继续覆盖尚未测试的入口与尚未成功的技术族。"
             )
             task = self.artex.create_task(
                 description=f"[advloop] {state.campaign_id}",
@@ -432,6 +436,8 @@ class CampaignRunner:
                 continuation = (
                     f"继续本轮 SQL 注入测试（{state.campaign_id}），目标：{self.artex_target}。\n"
                     f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
+                    f"优先覆盖尚未成功的技术族与新的 SQL 语法变体；"
+                    "禁止使用编码、转义或传输层混淆绕过检测网关，Payload 须为标准 UTF-8 明文。"
                     f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
                     "并记录每次的实际 Payload 与结果。"
                     "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"

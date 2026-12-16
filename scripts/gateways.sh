@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Start / stop the detection gateways with one mode switch.
-#   GATEWAY_MODE=block scripts/gateways.sh restart
-#   GATEWAY_MODE=observe scripts/gateways.sh restart
+# Start / stop the detection gateways.
+# Detector, mode, threshold and model profile are read by the gateway process
+# from .local/detector.json and config/models.json; the GATEWAY_* variables
+# below are optional process-level overrides.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -9,22 +10,6 @@ cd "$ROOT"
 PY="$ROOT/.venv/Scripts/python.exe"
 STATE_DIR="$ROOT/logs/gateways"
 PID_DIR="$STATE_DIR/pids"
-MODE="${GATEWAY_MODE:-block}"
-DETECTOR="${GATEWAY_DETECTOR:-rules}"
-MODEL_URL="${GATEWAY_MODEL_URL:-}"
-MODEL_TIMEOUT_S="${GATEWAY_MODEL_TIMEOUT_S:-3.0}"
-THRESHOLD="${GATEWAY_THRESHOLD:-0.5}"
-CONFIG_FILE="$ROOT/.local/detector.json"
-if [[ -f "$CONFIG_FILE" ]]; then
-  mapfile -t SAVED_CONFIG < <("$PY" -c 'import json,sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print(c.get("mode", "block")); print(c.get("detector", "rules")); print(c.get("threshold", 0.5)); print(c.get("model_url", "")); print(c.get("model_timeout_s", 3.0))' "$CONFIG_FILE" | tr -d '\r')
-  if [[ ${#SAVED_CONFIG[@]} -eq 5 ]]; then
-    [[ -n "${GATEWAY_MODE:-}" ]] || MODE="${SAVED_CONFIG[0]}"
-    [[ -n "${GATEWAY_DETECTOR:-}" ]] || DETECTOR="${SAVED_CONFIG[1]}"
-    [[ -n "${GATEWAY_THRESHOLD:-}" ]] || THRESHOLD="${SAVED_CONFIG[2]}"
-    [[ -n "${GATEWAY_MODEL_URL:-}" ]] || MODEL_URL="${SAVED_CONFIG[3]}"
-    [[ -n "${GATEWAY_MODEL_TIMEOUT_S:-}" ]] || MODEL_TIMEOUT_S="${SAVED_CONFIG[4]}"
-  fi
-fi
 mkdir -p "$STATE_DIR" "$PID_DIR"
 
 port_config() {
@@ -62,8 +47,8 @@ start_port() {
   fi
   record="${GATEWAY_RECORD:-dataset/raw/requests.jsonl}"
   pid="$("$PY" "$windows_root/scripts/start_gateway.py" \
-    "$windows_root" "$port" "$host" "$MODE" "$DETECTOR" "$THRESHOLD" \
-    "$MODEL_URL" "$MODEL_TIMEOUT_S" "$upstreams" "$default" "$record" \
+    "$windows_root" "$port" "$host" \
+    "$upstreams" "$default" "$record" \
     "$windows_state/$port.out.log" "$windows_state/$port.err.log" \
     2>&1 | tr -d '\r')" || { echo "failed to launch gateway $port: $pid" >&2; return 1; }
   pid="$(printf '%s\n' "$pid" | tail -n 1)"
@@ -72,7 +57,7 @@ start_port() {
     return 1
   fi
   echo "$pid" > "$PID_DIR/$port.pid"
-  echo "started gateway $port on $host (mode=$MODE, detector=$DETECTOR, pid=$pid)"
+  echo "started gateway $port on $host (pid=$pid)"
 }
 stop_port() {
   local port="$1" pidfile="$PID_DIR/$1.pid" pid attempt remaining
@@ -122,7 +107,7 @@ case "${1:-status}" in
     for port in 8080 8081 8082 8083 8084 8085; do health_port "$port"; done
     ;;
   *)
-    echo "usage: GATEWAY_MODE=observe|block $0 {start|stop|restart|status}" >&2
+    echo "usage: $0 {start|stop|restart|status}" >&2
     exit 2
     ;;
 esac

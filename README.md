@@ -7,7 +7,7 @@ artex-advloop/
 ├─ artex/            # ARTEX 攻击框架部署（Docker Compose）
 ├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado 已接入）
 ├─ gateway/          # 检测网关（反向代理 + 归一化 + 规则/模型打分 + 录制）
-├─ model_service/    # 本地模型推理服务（DistilBERT 特征 + SVM 分类器）
+├─ model_service/    # 本地模型推理服务（通用 HTTP 接口 + DistilBERT-SVM 后端，接入说明见其 README.md）
 ├─ groundtruth/      # 真值：MySQL general log 解析、SQL 结构对比、canary
 ├─ artex_adapter/    # ARTEX 适配：API 客户端、流量提取、回放
 ├─ loop/             # 闭环编排、自动化 campaign、评估、变异
@@ -26,6 +26,24 @@ artex-advloop/
 启动窗口会保持打开；输入 `STOP` 并回车会停止本项目的控制台、模型服务、网关、靶场、MariaDB 与 ARTEX 容器。直接点击窗口关闭按钮时，Windows 不会可靠地运行批处理清理步骤；这种情况下请再双击 `stop-artex-advloop.bat`。启动记录写入 `logs/startup.log`。
 
 首次使用前需按下方步骤完成依赖安装、ARTEX 的 `artex/.env` 配置，以及 WSL 发行版 `DockerEngine` 初始化。DVWA 的安全等级在控制台“新建实验”中选择；启动脚本会准备 Low、Medium、High 三种会话。
+
+## 新环境一键部署
+
+把项目复制/克隆到另一台 Windows 机器，先确认已安装 Python 3.11+，且 WSL 中存在带 Docker Engine 的发行版（默认名 `DockerEngine`，可用环境变量 `ARTEX_WSL_DISTRO` 指定其他名称），然后双击根目录的 `deploy-artex-advloop.bat`。脚本会自动：
+
+1. 创建 `.venv` 并安装 `.[dev]` 依赖；
+2. 从模板生成/补全 `.env` 与 `artex/.env`（随机数据库密码与鉴权令牌，并把 `ARTEX_HOST_DATA_DIR` 写成当前路径对应的 WSL 数据目录）；
+3. 检查 WSL 发行版与 Docker Engine（未运行时尝试启动）；
+4. 构建六个靶场镜像（`-SkipLabImages` 可跳过，首次启动某个靶场时再按需构建）；
+5. 调用 `scripts/start-all.ps1` 启动 ARTEX、检测网关与控制台。
+
+若 Docker Hub 拉取缓慢，配置代理后重跑：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -DockerProxyPort 7897
+```
+
+部署日志写入 `logs/deploy.log`。日常启动/停止仍使用 `start-artex-advloop.bat` / `stop-artex-advloop.bat`；当 WSL 发行版不是 `DockerEngine` 时设置环境变量 `ARTEX_WSL_DISTRO` 即可。
 
 ## 1. 启动 ARTEX
 
@@ -128,7 +146,7 @@ GATEWAY_MODE=observe bash scripts/gateways.sh restart
 
 ### DistilBERT-SVM 检测器
 
-一键脚本会尝试加载 `../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl`，并用该项目的 `.eval_venv` 启动 `model_service/` 中的服务，监听本机 `127.0.0.1:8091`。服务提供 `GET /health` 和 `POST /v1/detect`；检测网关通过统一的 `RemoteModelDetector` 接口调用它。模型文件只包含 SVC 分类器，推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（未缓存时 Transformers 会尝试下载）。脚本会校验 SVM 文件 SHA-256；校验失败或服务依赖不满足时会退回规则检测器。
+默认模型 `distilbert-svm-seed42` 定义在 `config/models.json`：`runtime.kind=command` 用 `../webdetect/Final-project-SQL-injection-pipeline/.eval_venv` 启动 `model_service.server`，通过 `SQLI_SVM_MODEL_PATH`、`SQLI_SVM_MODEL_VERSION`、`SQLI_SVM_PORT` 等环境变量指定权重、版本与端口，监听本机 `127.0.0.1:8091`。服务提供 `GET /health` 和 `POST /v1/detect`，检测网关通过 `http-v1` 适配器调用它；其他框架的模型在 `model_service/` 下新增推理脚本（实现 `health()` 与 `detect(body)` 并复用 `model_service.http_api.run_service`），再在 `config/models.json` 添加 profile 即可，详见 [model_service/README.md](model_service/README.md) 与[模型配置清单](docs/model-profiles.md)。模型文件只包含 SVC 分类器，推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（未缓存时 Transformers 会尝试下载）。启动时和页面接口测试都会核对配置中的 `expected_model_version`；校验失败或服务依赖不满足时会退回规则检测器。其它 JSON 服务可用 `http-json` 适配器在配置文件中接入，字段与接入步骤见[模型配置清单](docs/model-profiles.md)。
 
 推理预处理与训练脚本对齐：候选文本先 `lower().strip()`，再由 `DistilBertTokenizerFast` 截断到 128 token，取 DistilBERT 最后一层 `[CLS]` 的 768 维向量，最后调用 SVC 的 `predict_proba`。训练数据源是 `samples_black_white.csv` 转换出的 `Query`/`Label`；SVM 按 `random_state=42` 的 70/30 划分，只在训练分区拟合。
 
@@ -211,7 +229,8 @@ dashboard/static/
    用「全部 / 未检出 / 已检出 / 待标注 / 可评分 / 标识异常」一键筛选：
    「未检出」只表示检测器判为正常（不代表它是正常请求，也不代表它是绕过），是否为攻击留给人工标注；
    「已检出」是规则判为 SQLi 的请求，包含被网关阻断的请求（阻断动作在表格「网关动作」列单独显示）。
-   需要只看攻击载荷时勾选「仅含 Payload」。搜索框可按实际 Payload、路径、request_id、SQLi 家族过滤。
+   需要只看攻击载荷时勾选「仅含 Payload」。搜索框可按实际 Payload、路径、request_id、SQLi 家族过滤；
+   下拉框可按归档路由和响应状态码筛选（如 HTTP 401 / 500，或「无响应（已阻断/未到达）」），状态码同时显示在表格「网关动作」列。
    表格底部是页码分页：首页 / 上一页 / 下一页 / 末页、当前页码和总页数，默认每页 10 条，可选 10 / 20 / 50 / 100 条；
    翻页时保持筛选条件和搜索词，轮询更新时停留在当前页。
    样本表和「请求链路」页会显示实际攻击 Payload（如 `1' or 1=1`），点击请求可看完整链路。
@@ -219,14 +238,23 @@ dashboard/static/
    `observe` 只记录并放行，`block` 检出后返回 403 且请求不到靶场。被阻断的请求列为「不适用」，
    且真值显示「已阻断（未观测）」——它没有到达数据库，不能算作注入成功，也不能算作逃逸。
    当前模式看顶栏「网关」标签，具体动作看「请求链路」的网关模式 / 网关动作 / Server 是否收到。
-6. **实时观察**：总览的「实时请求」默认只列带有效 Payload 的请求（取消「仅含 Payload」看全部），样式和筛选与请求复核一致：
-   「全部 / 未检出 / 已检出」分类 + 搜索框 + 「仅含 Payload」+ 分页（默认每页 10 条）。
-   实验运行中直接读网关日志，带 Payload 的请求会显示载荷，未检出不代表绕过；
+   点击请求可在「请求 / 响应报文」区查看该请求的完整请求报文、响应报文、成功标志与依据；
+   「真值证据」区列出数据库日志中的基线 SQL 与实际执行 SQL（高亮载荷部分）和证据类型，
+   因为 401/500 等 HTTP 响应本身无法证明注入是否生效。
+   「请求复核」页的「导出当前筛选样本」按钮直接导出当前筛选结果（分类、路由、搜索词、是否仅含 Payload 与列表所见一致），
+   下载 JSONL（含 `attack_success` 攻击成功标志、请求报文与原始响应报文、Payload、检测判定与真值证据等），
+   用于平台外的标注与模型训练。接口为 `GET /api/campaigns/<id>/export?category=...&route=...&status=...&q=...&payload_only=...`，
+   单条报文明细为 `GET /api/campaigns/<id>/samples/<request_id>`。
+6. **实时观察**：总览的「实时请求」默认显示网关收到的全部请求，包括未检出请求；可按分类、关键词、Payload 筛选并分页：
+   「全部 / 未检出 / 已检出」分类 + 搜索框 + 「仅显示有参数值」+ 分页（默认每页 10 条）。
+   实验运行中直接读网关日志，未检出请求也会显示观察到的参数值；未检出不代表绕过；
    运行中约每 2 秒刷新。ARTEX 探索图在任务运行时约每 4.5 秒刷新。
    点请求 ID 或「查看全部请求 →」进入请求复核页，可查看完整链路并做独立标注。
-7. **检测器配置**：可选择 Rules v0 或 DistilBERT-SVM，设置阈值、观察/阻断模式和模型超时。
-   点击「应用并重启网关」会重启所有网关，配置保存在 `.local/detector.json`；实验运行时禁止应用，
-   避免切换检测器中断正在执行的任务。SVM 选项需要本机模型服务健康。
+7. **检测器配置**：可选择 Rules v0 或配置文件中的模型配置，设置阈值、观察/阻断模式和模型超时。
+   模型配置统一写在 `config/models.json`（含适配器、服务地址、期望版本、失败策略与本地启动命令，支持多个模型 profile；不再使用 `.local/models.json` 覆盖），在页面点击「重读配置」。
+   详见[模型配置清单](docs/model-profiles.md)。
+   页面按所选适配器做健康检查和一次无害推理探测，通过后才允许应用。点击「应用并重启网关」会重启所有网关，当前选择保存在 `.local/detector.json`；实验运行时禁止应用，
+   避免切换检测器中断正在执行的任务。模型检测器需要对应模型服务健康；配置为 `command` 运行时的本地模型可在页面直接「启动模型服务」「停止模型服务」，无需重启整个项目（页面按钮调用 `POST /api/detector/models/<id>/runtime/start|stop`，等价于 `python -m gateway.detector.runtime start|stop`）。
 8. **Token 用量**：总览中显示任务输入 / 输出 / 缓存读写，并按 worker 和会话拆分。
    首次打开已归档任务时会自动从 ARTEX 同步一次，快照保存在 `reports/token-usage/<campaign>.json`。
 
@@ -234,6 +262,10 @@ dashboard/static/
 
 LLM 卡片里的「思考等级」映射到 ARTEX 的 `reasoning_effort`：低 / 中（默认）/ 高 / 极高 / 最高，
 另有独立的「思考开关」对应 `thinking_type`。两项都为空时不发送该字段。
+LLM 配置还支持上下文窗口（K tokens）、最大输出 tokens、输出上限字段（仅 openai，可选 `max_completion_tokens`）、
+流式/非流式响应、每秒/每分钟速率限制、故障转移优先级、会话头名称、出站代理，以及“不参与自动故障转移”开关。
+默认攻击目标明确禁止用编码/转义/传输层混淆（如 UTF-16、Unicode 转义、URL 多重编码等）绕过检测网关，
+Payload 需以标准 UTF-8 明文发送，以便实验样本反映 SQL 注入技术本身的检测效果。
 
 ### Base URL 约定
 
@@ -242,7 +274,7 @@ ARTEX 只在 BaseURL 后追加 `/chat/completions`，不会补 `/v1`。控制台
 
 快速状态来自 `GET /api/campaign-live`，实验运行时约每 1.2 秒轮询；环境健康与 ARTEX 配置约每 20 秒刷新。
 实时请求面板走 `GET /api/campaigns/<id>/live-review?category=all|undetected|detected|blocked&q=&offset=0&limit=10&payload_only=0`，
-默认只返回带 Payload 的请求并给出分类计数（`payload_only=0` 时返回全部）；归档存在时按复核投影，否则回退到网关原始记录。
+默认返回全部请求并给出分类计数；归档存在时按复核投影，否则回退到网关原始记录。
 底层增量接口 `GET /api/campaigns/<id>/live-requests?cursor=<byte-offset>` 仍保留。campaign 记录在
 `reports/campaigns/<id>.json`，样本在 `dataset/samples/<id>.jsonl`。
 单轮请求列表走 `GET /api/campaigns/<id>/requests?filter=all|evaded|attack|blocked|benign&q=<关键词>&offset=0&limit=200`，

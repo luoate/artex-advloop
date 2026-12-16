@@ -1,6 +1,6 @@
 import { api } from "../core/api.js";
 import { archiveChoice, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
-import { $, badge, beijingLog, beijingTime, buttonBusy, count, el, escapeHtml, metricTile, percent, text } from "../core/dom.js";
+import { $, badge, beijingLog, beijingTime, buttonBusy, count, el, escapeHtml, metricTile, text } from "../core/dom.js";
 import { drawExplorationGraph, renderExplorationDetail, renderGraphLegend } from "../core/exploration.js";
 import { navigate } from "../core/router.js";
 import { getState, refreshCampaign } from "../core/store.js";
@@ -19,8 +19,12 @@ let historyRequest = 0;
 let historyLoading = false;
 let historyError = "";
 let historicalSelection = null;
-let auditKey = "";
-let auditLoad = 0;
+let artexStatsKey = "";
+let artexStatsData = null;
+let artexStatsError = "";
+let artexStatsLoading = false;
+let artexStatsRequest = 0;
+let artexStatsAt = 0;
 let overviewGraph = null;
 const overviewGraphCache = new Map();
 let overviewGraphKey = "";
@@ -33,7 +37,7 @@ let overviewSelectedNode = "";
 let liveData = null;
 let liveCategory = "all";
 let liveQuery = "";
-let livePayloadOnly = true;
+let livePayloadOnly = false;
 let liveOffset = 0;
 let liveLimit = 10;
 let liveRequestCampaign = "";
@@ -92,75 +96,105 @@ function updateCampaignChoice(state) {
   }
 }
 
-function auditMessage(message, { error = false, empty = false } = {}) {
-  $("auditContent").hidden = true;
-  $("auditMessage").hidden = false;
-  text("auditMessage", message);
-  $("auditMessage").classList.toggle("loading-message", !error && !empty && message.startsWith("正在"));
-  badge("auditTag", error ? "读取失败" : empty ? "未归档" : "读取中", error ? "bad" : empty ? "warn" : "");
-}
-
-function renderAuditSummary(summary, campaign) {
-  if (!summary?.present) {
-    auditMessage("本轮尚无请求归档。", { empty: true });
+function renderArtexPanel(data, campaign, state, { loading = false, error = "" } = {}) {
+  const connected = Boolean(state?.artex?.connected);
+  if (!connected) {
+    badge("overviewArtexTag", "未连接", "bad");
+    $("overviewArtexStats").replaceChildren();
+    text("overviewArtexMessage", "ARTEX 未连接。连接后会显示引擎状态、探索任务和资产统计。");
+    $("overviewArtexMessage").classList.remove("loading-message", "text-error");
     return;
   }
-  const metrics = summary.detection || {};
-  const positives = (metrics.tp || 0) + (metrics.fn || 0);
-  const known = Number.isInteger(metrics.known_labels);
-  $("auditMessage").hidden = true;
-  $("auditContent").hidden = false;
-  badge("auditTag", summary.pending ? "待独立标注" : summary.ambiguous ? "需核对标识" : summary.total ? "已归档" : "暂无记录",
-    summary.pending || summary.ambiguous ? "warn" : "");
-  $("stats").replaceChildren(
-    metricTile("网关记录", count(campaign?.records_captured), "本轮采集"),
-    metricTile("已归档", count(summary.total), "归属本轮"),
-    metricTile("独立标注", count(summary.total - summary.pending), "含来源与版本"),
-    metricTile("可评分", count(metrics.total), "标识唯一且判定有效"),
+  if (!data) {
+    badge("overviewArtexTag", error ? "读取失败" : "加载中", error ? "bad" : "warn");
+    $("overviewArtexStats").replaceChildren(
+      metricTile("ARTEX 引擎", "读取中", "运行状态"),
+      metricTile("资产", "—", "资产库"),
+      metricTile("探索节点", "—", "当前任务"),
+      metricTile("执行中意图", "—", "当前任务"),
+      metricTile("LLM 请求中", "—", "并发调用"),
+      metricTile("目标进展", "—", "已满足 / 总数"),
+    );
+    text("overviewArtexMessage", error || "正在读取 ARTEX 运行面板…");
+    $("overviewArtexMessage").classList.toggle("loading-message", loading && !error);
+    $("overviewArtexMessage").classList.toggle("text-error", Boolean(error));
+    return;
+  }
+
+  const task = data.active_task || {};
+  const exploration = data.exploration || {};
+  const nodeTotal = Object.values(exploration).reduce((sum, value) => sum + (Number(value) || 0), 0);
+  const mode = data.engine_mode || task.engine_mode || "idle";
+  const modeNames = { exploring: "探索中", paused: "已暂停", stalled: "可能停滞", idle: "空闲" };
+  const modeTone = mode === "exploring" ? "ok" : mode === "stalled" ? "bad" : mode === "paused" ? "warn" : "";
+  badge("overviewArtexTag", modeNames[mode] || mode, modeTone);
+  const goalProgress = Number(task.goals_total) > 0
+    ? `${count(task.goals_met || 0)} / ${count(task.goals_total)}` : "暂无目标";
+  const breakdown = Object.entries(exploration).map(([kind, amount]) => `${kind} ${count(amount)}`).join(" · ") || "暂无节点";
+  $("overviewArtexStats").replaceChildren(
+    metricTile("ARTEX 引擎", modeNames[mode] || mode, task.id ? `任务 #${task.id}` : "当前没有活动任务"),
+    metricTile("资产", count(data.assets), "ARTEX 资产库"),
+    metricTile("探索节点", count(nodeTotal), breakdown),
+    metricTile("执行中意图", count(task.in_flight), "当前任务"),
+    metricTile("LLM 请求中", count(task.llm_in_flight), "并发调用"),
+    metricTile("目标进展", goalProgress, "已满足 / 总数"),
   );
-  const rows = [
-    ["历史推断为正例", count(summary.legacy_positive) + " / " + count(summary.total)],
-    ["含服务端证据", count(summary.evidence) + " / " + count(summary.total)],
-    ["按归档文件确认轮次", count(summary.inherited) + " 条"],
-  ];
-  if (summary.ambiguous || summary.conflicts) {
-    rows.push(["已排除", "标识异常 " + count(summary.ambiguous) + " 条 · 轮次冲突 " + count(summary.conflicts) + " 条"]);
-  }
-  $("auditRows").replaceChildren(...rows.map(([label, value]) => {
-    const line = el("div");
-    line.append(el("span", label), el("strong", value));
-    return line;
-  }));
-  text("auditScore", positives ? "独立召回率 " + percent(metrics.recall) : "召回率不可计算");
-  text("auditNote", !known ? "缺少可唯一归属的独立标签，历史推断不计入评分。"
-    : !positives ? "本轮没有可评分的正例。" : "检出 " + metrics.tp + " / " + positives + " 条已评分正例");
+  const linkedTask = campaign.task_id ? `实验关联任务 #${campaign.task_id}`
+    : task.id ? `ARTEX 当前活动任务 #${task.id}` : "当前没有运行中的 ARTEX 任务";
+  text("overviewArtexMessage", loading
+    ? `${linkedTask} · 正在更新面板数据…`
+    : `${linkedTask}${error ? " · 更新失败，当前显示最近一次成功读取的数据：" + error : " · 面板状态自动更新"}`);
+  $("overviewArtexMessage").classList.toggle("loading-message", loading);
+  $("overviewArtexMessage").classList.toggle("text-error", Boolean(error));
 }
 
-async function loadAuditSummary(campaign) {
-  if (!campaign.campaign_id) {
-    auditKey = "";
-    auditLoad++;
-    auditMessage("选择一轮实验后查看请求复核进度。", { empty: true });
+async function loadArtexPanel(campaign, state) {
+  const connected = Boolean(state?.artex?.connected);
+  const key = JSON.stringify([campaign.campaign_id || "", campaign.task_id || "global"]);
+  if (!connected) {
+    artexStatsKey = "";
+    artexStatsData = null;
+    artexStatsLoading = false;
+    artexStatsRequest++;
+    renderArtexPanel(null, campaign, state);
     return;
   }
-  const key = JSON.stringify([campaign.campaign_id, campaign.review_revision, campaign.stage, campaign.finished_at]);
-  if (key === auditKey) return;
-  auditKey = key;
-  if (["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage)
-      && campaign.review_revision === "missing") {
-    auditMessage("实验正在运行；请求会实时显示，完整复核记录将在本轮归档后生成。", { empty: true });
+  if (key !== artexStatsKey) {
+    artexStatsKey = key;
+    artexStatsData = null;
+    artexStatsError = "";
+    artexStatsLoading = false;
+    artexStatsAt = 0;
+    artexStatsRequest++;
+  }
+  if (artexStatsLoading) {
+    renderArtexPanel(artexStatsData, campaign, state, { loading: true, error: artexStatsError });
     return;
   }
-  const request = ++auditLoad;
-  auditMessage("正在读取请求复核进度…");
+  const activeTask = Boolean(campaign.task_id && ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage));
+  const refreshInterval = activeTask ? 4500 : 15000;
+  if (Date.now() - artexStatsAt < refreshInterval) {
+    renderArtexPanel(artexStatsData, campaign, state, { error: artexStatsError });
+    return;
+  }
+  artexStatsLoading = true;
+  artexStatsAt = Date.now();
+  const request = ++artexStatsRequest;
+  renderArtexPanel(artexStatsData, campaign, state, { loading: true, error: artexStatsError });
   try {
-    const page = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/review?limit=1`);
-    if (request !== auditLoad || archiveChoice(stateData()) !== campaign.campaign_id) return;
-    renderAuditSummary(page.summary, campaign);
+    const query = campaign.task_id ? "?" + new URLSearchParams({ task: campaign.task_id }) : "";
+    const result = await api("/api/artex/stats" + query);
+    if (request !== artexStatsRequest || key !== artexStatsKey) return;
+    artexStatsData = result;
+    artexStatsError = "";
   } catch (cause) {
-    if (request !== auditLoad) return;
-    auditKey = "";
-    auditMessage("读取请求复核进度失败：" + cause.message, { error: true });
+    if (request !== artexStatsRequest || key !== artexStatsKey) return;
+    artexStatsError = cause.message;
+  } finally {
+    if (request === artexStatsRequest && key === artexStatsKey) {
+      artexStatsLoading = false;
+      renderArtexPanel(artexStatsData, campaign, state, { error: artexStatsError });
+    }
   }
 }
 
@@ -431,7 +465,7 @@ function renderLiveRequests(campaign) {
   text("liveRequestsUpdated", feedbackLoading
     ? "正在更新请求记录…"
     : live
-    ? "约每两秒刷新；取消「仅含 Payload」可查看全部请求"
+    ? "约每两秒刷新；未检出请求也会保留并显示观察到的参数值"
     : liveData?.source === "archive" ? "已读取本轮归档，分类与请求复核一致" : "正在补齐最后的请求记录…");
   $("liveRequestsUpdated").classList.toggle("loading-message", feedbackLoading);
   $("liveRequestsAll").hidden = !campaign.campaign_id;
@@ -446,6 +480,7 @@ function renderLiveRequests(campaign) {
     body.replaceChildren(...items.map(row => {
       const tr = el("tr");
       const title = el("td");
+      const label = row.prediction?.label;
       const rawPayload = row.payload?.raw || row.payload?.decoded || "";
       const linkable = row.identifiable && liveData?.source === "archive";
       if (linkable) {
@@ -460,13 +495,16 @@ function renderLiveRequests(campaign) {
       const when = beijingTime(row.timestamp || "");
       title.append(el("span", [[row.method, row.route || "未记录路由"].filter(Boolean).join(" "), when].filter(Boolean).join(" · "), "record-route"));
       if (rawPayload) {
+        const inputKind = label === "sqli" ? "检测器命中值" : label === "benign" ? "未检出 · 请求参数值" : "请求参数值";
+        title.append(el("small", inputKind));
         const snippet = rawPayload.length > 96 ? rawPayload.slice(0, 96) + "…" : rawPayload;
         const payloadNode = el("code", snippet, "record-payload");
-        payloadNode.title = rawPayload;
+        payloadNode.title = label === "benign"
+          ? "观察到的请求参数值；未检出只表示当前检测器判为正常，是否攻击成功待靶场证据确认。\n\n" + rawPayload
+          : rawPayload;
         title.append(payloadNode);
       }
       tr.append(title);
-      const label = row.prediction?.label;
       const detection = label === "sqli" ? "检出 SQLi" : label === "benign" ? "判为正常" : "待判定";
       const score = Number.isFinite(row.prediction?.score) ? ` · ${Number(row.prediction.score).toFixed(2)}` : "";
       tr.append(el("td", detection + score));
@@ -529,10 +567,10 @@ function scheduleLiveRequestRefresh(campaign) {
     liveData = null;
     liveCategory = "all";
     liveQuery = "";
-    livePayloadOnly = true;
+    livePayloadOnly = false;
     liveOffset = 0;
     $("liveRequestSearch").value = "";
-    if ($("liveRequestPayloadOnly")) $("liveRequestPayloadOnly").checked = true;
+    if ($("liveRequestPayloadOnly")) $("liveRequestPayloadOnly").checked = false;
     fetchLiveRequests(campaign);
     return;
   }
@@ -888,7 +926,7 @@ function render(state) {
       ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
       : "");
     text("runHint", "实验归档已加载；正在读取环境状态。");
-    loadAuditSummary(selected);
+    loadArtexPanel(selected, state);
     loadOverviewGraph(selected);
     scheduleGraphRefresh(selected);
     scheduleLiveRequestRefresh(selected);
@@ -897,7 +935,7 @@ function render(state) {
   loadTokenUsage(campaign, state);
   renderCampaign(campaign);
   renderRunControls(state);
-  loadAuditSummary(campaign);
+  loadArtexPanel(campaign, state);
   loadOverviewGraph(campaign);
   scheduleGraphRefresh(campaign);
   scheduleLiveRequestRefresh(campaign);
@@ -997,7 +1035,6 @@ export function init() {
     }
     $("runLab").focus({ preventScroll: true });
   });
-  $("goTrace").addEventListener("click", () => navigate("trace", { campaignId: overviewCampaignId }));
   $("liveRequestsAll").addEventListener("click", () => {
     if (overviewCampaignId) navigate("trace", { campaignId: overviewCampaignId });
   });

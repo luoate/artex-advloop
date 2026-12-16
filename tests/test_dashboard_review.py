@@ -42,7 +42,7 @@ def test_review_index_uses_only_local_metadata(archive, monkeypatch):
     assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
 
 
-def test_live_requests_only_show_detected_payload(archive, monkeypatch, tmp_path):
+def test_live_requests_show_observed_payload_for_every_request(archive, monkeypatch, tmp_path):
     client, write = archive
     write([])
     record_path = tmp_path / "dataset/raw/requests.jsonl"
@@ -65,7 +65,9 @@ def test_live_requests_only_show_detected_payload(archive, monkeypatch, tmp_path
     data = client.get("/api/campaigns/c-a/live-requests", params={"limit": 10}).json()
     items = {row["request_id"]: row for row in data["items"]}
     assert items["r-sqli"]["payload"]["raw"]
-    assert items["r-page"]["payload"]["raw"] == ""
+    # Benign requests also show the observed input value (here the user-agent
+    # header candidate) so missed requests stay visible on the live panel.
+    assert items["r-page"]["payload"]["raw"] == "curl/7.88.1"
     assert items["r-page"]["gateway_action"] == "forwarded"
 
 
@@ -94,20 +96,15 @@ def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypa
                                      "record_byte_offset": 0})
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 2}).json()
     assert data["source"] == "live"
-    # Default scope is payload-bearing requests only.
-    assert data["scope_total"] == 3
-    assert data["counts"]["all"] == 3
+    # The default scope includes every request, benign ones too.
+    assert data["scope_total"] == 4
+    assert data["counts"]["all"] == 4
     assert data["counts"]["detected"] == 3
     assert data["counts"]["blocked"] == 1
-    assert data["counts"]["undetected"] == 0
-    assert data["matched"] == 3 and len(data["items"]) == 2
+    assert data["counts"]["undetected"] == 1
+    assert data["matched"] == 4 and len(data["items"]) == 2
     second = client.get("/api/campaigns/c-a/live-review", params={"limit": 2, "offset": 2}).json()
-    assert len(second["items"]) == 1
-    # Normal samples are still recorded and visible when explicitly requested.
-    everything = client.get("/api/campaigns/c-a/live-review",
-                            params={"limit": 10, "payload_only": 0}).json()
-    assert everything["scope_total"] == 4
-    assert everything["counts"]["undetected"] == 1
+    assert len(second["items"]) == 2
     blocked = client.get("/api/campaigns/c-a/live-review",
                          params={"limit": 10, "category": "blocked"}).json()
     assert blocked["matched"] == 1 and blocked["items"][0]["request_id"] == "r-sqli-2"
@@ -129,15 +126,16 @@ def test_live_review_uses_archive_when_finished(archive):
     write(rows)
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
     assert data["source"] == "archive"
-    assert data["scope_total"] == 2
+    assert data["scope_total"] == 3
     assert data["counts"]["detected"] == 1
-    assert {row["request_id"] for row in data["items"]} == {"r-hit", "r-miss"}
-    # The normal page load is archived too; it is simply "undetected".
-    everything = client.get("/api/campaigns/c-a/live-review",
-                            params={"limit": 10, "payload_only": 0}).json()
-    assert everything["scope_total"] == 3
-    assert everything["counts"]["undetected"] == 2
-    assert {row["request_id"] for row in everything["items"]} == {"r-hit", "r-miss", "r-page"}
+    assert data["counts"]["undetected"] == 2
+    assert {row["request_id"] for row in data["items"]} == {"r-hit", "r-miss", "r-page"}
+    # The normal page load has no payload; it is only hidden when the list is
+    # explicitly limited to payload-bearing requests.
+    payload_only = client.get("/api/campaigns/c-a/live-review",
+                              params={"limit": 10, "payload_only": 1}).json()
+    assert payload_only["scope_total"] == 2
+    assert {row["request_id"] for row in payload_only["items"]} == {"r-hit", "r-miss"}
 
 
 def test_review_exposes_truth_success_for_live_bypass_rows(archive):

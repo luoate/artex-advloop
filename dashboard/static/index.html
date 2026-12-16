@@ -44,7 +44,7 @@
       <div class="page-heading overview-heading">
         <div>
           <h2 id="overviewHeading">实验总览</h2>
-          <p class="page-sub">查看所选实验、ARTEX 探索链路、请求复核进度和 Token 用量。</p>
+          <p class="page-sub">查看实验状态、ARTEX 运行面板、攻击链路和 Token 用量。</p>
           <p class="page-sub run-notice" id="overviewRunNotice" role="status" hidden></p>
         </div>
         <button type="button" class="primary" id="openCampaign" disabled>新建实验</button>
@@ -75,20 +75,13 @@
             </details>
           </div>
         </section>
-        <section class="panel audit-panel" aria-label="轮次复核">
+        <section class="panel artex-panel" aria-label="ARTEX 运行面板">
           <div class="panel-h">
-            <div class="panel-title"><h3>请求复核进度</h3><span id="auditTag" class="tag"></span></div>
+            <div class="panel-title"><h3>ARTEX 运行面板</h3><span id="overviewArtexTag" class="tag">读取中</span></div>
           </div>
-          <div id="auditMessage" class="empty" role="status">等待读取归档…</div>
-          <div id="auditContent" hidden>
-            <div class="stats" id="stats"></div>
-            <div class="quality" id="auditRows"></div>
-            <div class="audit-footer">
-              <div><strong id="auditScore"></strong><div class="muted" id="auditNote"></div></div>
-              <div class="overview-actions">
-                <button type="button" id="goTrace">查看请求 →</button>
-              </div>
-            </div>
+          <div class="panel-b">
+            <div class="artex-stats" id="overviewArtexStats"></div>
+            <p class="hint" id="overviewArtexMessage" role="status">正在读取 ARTEX 运行面板…</p>
           </div>
         </section>
       </div>
@@ -124,17 +117,17 @@
             <button type="button" class="table-link" id="liveRequestsAll">查看全部请求 →</button>
           </div>
         </div>
-        <div class="live-requests-note">只显示带有效 Payload 的请求；正常样本仍写入归档，取消「仅含 Payload」可查看全部。</div>
+        <div class="live-requests-note">实时显示网关收到的全部请求，包括未检出项。参数值是观察到的请求输入；未检出只代表当前检测器判为正常，攻击是否成功要结合靶场证据确认。</div>
         <div class="sample-toolbar">
           <div class="sample-filters" id="liveRequestFilters" role="group" aria-label="按检测状态筛选"></div>
           <div class="search-tools">
-            <label class="payload-toggle"><input id="liveRequestPayloadOnly" type="checkbox" checked> 仅含 Payload</label>
-            <input id="liveRequestSearch" type="search" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload">
+            <label class="payload-toggle"><input id="liveRequestPayloadOnly" type="checkbox"> 仅显示有参数值</label>
+            <input id="liveRequestSearch" type="search" aria-label="搜索请求 ID、路由或参数值" placeholder="搜索请求 ID、路由或参数值">
           </div>
         </div>
         <div class="table-scroll">
           <table class="live-requests-table review-table">
-            <thead><tr><th>请求标识与路由</th><th>检测判定</th><th>网关动作</th></tr></thead>
+            <thead><tr><th>请求、路由与参数值</th><th>检测判定</th><th>网关动作</th></tr></thead>
             <tbody id="liveRequestsBody"><tr><td colspan="3" class="empty">等待本轮首个请求…</td></tr></tbody>
           </table>
         </div>
@@ -218,7 +211,7 @@
         </label>
         <div class="campaign-target-note" id="runHint" role="status"></div>
         <label class="campaign-goal" for="runGoal">本轮测试目标
-          <textarea id="runGoal" placeholder="留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/编码混淆），尽可能收集不同技术族的成功样本。"></textarea>
+          <textarea id="runGoal" placeholder="留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本。"></textarea>
           <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
         </label>
       </div>
@@ -232,7 +225,10 @@
 
       <section data-page="trace" aria-labelledby="traceHeading" hidden>
       <div class="page-heading">
-        <div><h2 id="traceHeading">请求复核</h2><p class="page-sub">搜索实际 Payload，核对网关和服务端证据，并记录独立标签。</p></div>
+        <div><h2 id="traceHeading">请求复核</h2><p class="page-sub">搜索实际 Payload，核对网关和服务端证据，并记录独立标签。样本可导出为 JSONL（含请求/响应报文与攻击成功标志），用于平台外的标注与训练。</p></div>
+        <div class="actions export-actions">
+          <button type="button" id="exportSamples" title="导出当前筛选结果的样本（JSONL：请求报文、响应报文、攻击成功标志等）">导出当前筛选样本</button>
+        </div>
       </div>
       <div id="traceArchive"></div>
     </section>
@@ -246,6 +242,7 @@
           <div class="sample-filters" id="sampleFilters" role="group" aria-label="按复核状态筛选"></div>
           <div class="search-tools">
             <select id="traceRoute" aria-label="按归档路由筛选"><option value="">全部路由</option></select>
+            <select id="traceStatus" aria-label="按响应状态码筛选"><option value="">全部状态码</option></select>
             <label class="payload-toggle"><input id="samplePayloadOnly" type="checkbox" checked> 仅含 Payload</label>
             <input id="sampleQuery" type="search" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload">
           </div>
@@ -285,6 +282,34 @@
               <ol id="reviewFlow" aria-label="已归档的请求链路"></ol>
               <dl class="kv" id="traceDetails"></dl>
               <div class="evidence-note" id="traceEvidence"></div>
+              <section class="traffic-detail" id="traceTraffic" hidden aria-label="请求与响应报文">
+                <div class="detail-heading">
+                  <h3>请求 / 响应报文</h3>
+                  <span id="traceSuccessTag" class="tag"></span>
+                </div>
+                <p class="traffic-status" id="traceTrafficStatus" role="status"></p>
+                <dl class="kv traffic-meta" id="traceTrafficMeta"></dl>
+                <div class="truth-evidence" id="traceTruth" hidden>
+                  <h4>真值证据（数据库日志）</h4>
+                  <p class="truth-note" id="traceTruthNote"></p>
+                  <div class="sql-compare">
+                    <div class="sql-line"><span class="sql-label">基线 SQL</span><code id="traceSqlBefore"></code></div>
+                    <div class="sql-line"><span class="sql-label">实际执行 SQL</span><code id="traceSqlAfter"></code></div>
+                  </div>
+                  <details class="message-block" id="traceQueriesBlock" hidden>
+                    <summary>本次请求执行的全部语句</summary>
+                    <pre id="traceQueriesText"></pre>
+                  </details>
+                </div>
+                <details class="message-block" open>
+                  <summary>请求报文</summary>
+                  <pre id="traceRequestText"></pre>
+                </details>
+                <details class="message-block" open>
+                  <summary>响应报文</summary>
+                  <pre id="traceResponseText"></pre>
+                </details>
+              </section>
               <details class="annotation-editor" id="annotationEditor" hidden>
                 <summary>独立标注</summary>
                 <div class="annotation-fields">
@@ -387,7 +412,7 @@
                 <button type="button" id="exportTraining" disabled>导出训练与验证清单</button>
                 <a id="predictionTemplate" hidden download></a>
               </div>
-              <p class="hint">清单目前只含编号、标签和版本元数据；请求特征提取器与真实模型尚未接入。</p>
+              <p class="hint">训练交接清单目前只含编号、标签和版本元数据，尚不包含模型可直接消费的特征；在线模型的配置与切换见“检测器配置”。</p>
               <details class="candidate-form">
                 <summary>导入候选检测器评分</summary>
                 <div class="candidate-fields">
@@ -418,7 +443,7 @@
 
     <section data-page="detector" aria-labelledby="detectorHeading" hidden>
       <div class="page-heading">
-        <div><h2 id="detectorHeading">检测器配置</h2><p class="page-sub">配置网关当前使用的检测器、阈值与流量动作。</p></div>
+        <div><h2 id="detectorHeading">检测器配置</h2></div>
         <button type="button" id="reloadDetectorConfig">刷新状态</button>
       </div>
       <div class="detector-layout">
@@ -427,29 +452,47 @@
           <div class="panel-b">
             <dl class="detector-status-kv" id="detectorActiveStatus"></dl>
             <div class="detector-gateways" id="detectorGatewayStatuses"></div>
-            <div class="detector-model-health" id="detectorModelHealth"></div>
           </div>
         </section>
-        <section class="panel">
-          <div class="panel-h"><h2>配置</h2><span class="tag" id="detectorSavedTag">本机配置</span></div>
+        <section class="panel detector-config-panel">
+          <div class="panel-h"><h2>模型接入与网关策略</h2><span class="tag" id="detectorSavedTag">本机配置</span></div>
           <div class="panel-b">
-            <label for="detectorType">检测器</label>
-            <select id="detectorType">
-              <option value="rules">规则检测器 · Rules v0</option>
-              <option value="model">模型检测器 · DistilBERT-SVM</option>
-            </select>
-            <p class="hint">规则检测无需模型服务。SVM 需要本机 8091 推理服务已就绪。</p>
-            <label for="detectorMode">网关动作</label>
-            <select id="detectorMode">
-              <option value="observe">观察 · 记录判定并放行</option>
-              <option value="block">阻断 · 检出后返回 403</option>
-            </select>
-            <div class="row detector-fields">
-              <div><label for="detectorThresholdInput">判定阈值</label><input id="detectorThresholdInput" type="number" min="0" max="1" step="0.01"></div>
-              <div><label for="detectorTimeoutInput">模型超时（秒）</label><input id="detectorTimeoutInput" type="number" min="0.1" max="60" step="0.1"></div>
-            </div>
-            <div class="detector-warning"><strong>应用配置会重启 3 个检测网关</strong>，当前请求会短暂中断；实验运行期间不能应用。首次接入模型建议先用观察模式。</div>
-            <div class="actions">
+            <section class="detector-config-step" aria-labelledby="detectorModelStepHeading">
+              <div class="detector-step-heading"><span>01</span><div><h3 id="detectorModelStepHeading">模型服务</h3></div></div>
+              <label for="detectorModelProfile">模型配置</label>
+              <div class="detector-url-row">
+                <select id="detectorModelProfile"></select>
+                <button type="button" id="reloadDetectorProfiles">重读配置</button>
+              </div>
+              <div class="detector-model-health" id="detectorModelHealth" role="status"></div>
+              <div class="actions detector-model-actions">
+                <button type="button" id="testDetectorModel">测试选中模型</button>
+                <button type="button" id="startDetectorModel">启动模型服务</button>
+                <button type="button" id="stopDetectorModel">停止模型服务</button>
+                <span class="hint" id="detectorProfilesSource"></span>
+              </div>
+              <p class="hint" id="detectorRuntimeStatus" role="status"></p>
+              <div class="detector-model-check" id="detectorModelCheck" role="status" aria-live="polite"></div>
+            </section>
+            <section class="detector-config-step" aria-labelledby="detectorPolicyStepHeading">
+              <div class="detector-step-heading"><span>02</span><div><h3 id="detectorPolicyStepHeading">网关策略</h3></div></div>
+              <div class="detector-policy-grid">
+                <div><label for="detectorType">当前检测器</label><select id="detectorType">
+                  <option value="rules">规则检测器 · Rules v0</option>
+                  <option value="model">模型检测器 · 配置文件注册服务</option>
+                </select></div>
+                <div><label for="detectorMode">检出后的动作</label><select id="detectorMode">
+                  <option value="observe">观察 · 记录判定并放行</option>
+                  <option value="block">阻断 · 检出后返回 403</option>
+                </select></div>
+              </div>
+              <div class="row detector-fields">
+                <div><label for="detectorThresholdInput">模型判定阈值</label><input id="detectorThresholdInput" type="number" min="0" max="1" step="0.01"></div>
+                <div><label for="detectorTimeoutInput">模型调用超时（秒）</label><input id="detectorTimeoutInput" type="number" min="0.1" max="60" step="0.1"></div>
+              </div>
+            </section>
+            <div class="detector-warning"><strong>应用会重启全部检测网关</strong>；实验运行期间不能应用。</div>
+            <div class="actions detector-config-actions">
               <button type="button" class="primary" id="applyDetectorConfig">应用并重启网关</button>
               <button type="button" id="resetDetectorConfig">恢复当前值</button>
             </div>
@@ -484,6 +527,19 @@
         <section class="panel">
           <div class="panel-h"><h2>LLM 配置</h2><span class="tag" id="llmTag">未配置</span></div>
           <div class="panel-b">
+            <div class="llm-profile-toolbar">
+              <div class="field">
+                <label for="llmProfileSelect">已保存的配置</label>
+                <select id="llmProfileSelect" aria-label="选择已保存的 LLM 配置"></select>
+              </div>
+              <button type="button" id="llmNew">新建配置</button>
+              <button type="button" id="llmProfileReload">刷新列表</button>
+            </div>
+            <p class="hint" id="llmProfileStatus" role="status">正在读取已保存配置…</p>
+            <div class="field">
+              <label for="llmName">配置名称</label>
+              <input id="llmName" placeholder="例如：DeepSeek 日常 / GPT-4o 备用">
+            </div>
             <div class="row">
               <div class="field">
                 <label for="llmProvider">Provider</label>
@@ -528,11 +584,63 @@
                 </select>
               </div>
             </div>
-            <div class="actions">
-              <button class="primary" id="llmSave">保存配置</button>
-              <button id="llmTest">测试</button>
+            <div class="row">
+              <div class="field">
+                <label for="llmContextWindow">上下文窗口（K tokens）</label>
+                <input id="llmContextWindow" type="number" min="0" max="1000" step="1" placeholder="0 = 默认 200K">
+              </div>
+              <div class="field">
+                <label for="llmMaxTokens">最大输出（tokens）</label>
+                <input id="llmMaxTokens" type="number" min="0" step="1" placeholder="0 = 不限制">
+              </div>
             </div>
-            <div class="hint" id="llmHint">密钥只发给本机 ARTEX，不落盘到控制台。</div>
+            <div class="row">
+              <div class="field">
+                <label for="llmMaxTokensField">输出上限字段（仅 openai）</label>
+                <select id="llmMaxTokensField">
+                  <option value="">max_tokens（默认）</option>
+                  <option value="max_completion_tokens">max_completion_tokens</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="llmStreaming">响应模式</label>
+                <select id="llmStreaming">
+                  <option value="true">流式（SSE）</option>
+                  <option value="false">非流式</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="llmRatePerSecond">速率限制（次/秒）</label>
+                <input id="llmRatePerSecond" type="number" min="0" step="0.1" placeholder="0 = 不限制">
+              </div>
+              <div class="field">
+                <label for="llmRatePerMinute">速率限制（次/分）</label>
+                <input id="llmRatePerMinute" type="number" min="0" step="1" placeholder="0 = 不限制">
+              </div>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="llmPriority">故障转移优先级</label>
+                <input id="llmPriority" type="number" step="1" placeholder="0">
+              </div>
+              <div class="field">
+                <label for="llmSessionHeaderKey">会话头名称（可选）</label>
+                <input id="llmSessionHeaderKey" placeholder="例如 X-Session-Id">
+              </div>
+            </div>
+            <div class="field">
+              <label for="llmProxy">出站代理（可选，留空保留已保存代理）</label>
+              <input id="llmProxy" placeholder="http://127.0.0.1:7890 或 socks5://...">
+            </div>
+            <label class="payload-toggle"><input type="checkbox" id="llmPoolExclude"> 不参与自动故障转移（仅显式绑定使用）</label>
+            <div class="actions">
+              <button type="button" class="primary" id="llmSave">保存配置</button>
+              <button type="button" id="llmTest">测试连接</button>
+              <button type="button" id="llmActivate" hidden>切换为当前配置</button>
+            </div>
+            <div class="hint" id="llmHint">配置保存在 ARTEX 的配置库中；API Key 不会回传到控制台。</div>
           </div>
         </section>
       </div>

@@ -13,7 +13,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from gateway.config import GatewayConfig
-from gateway.detector import Detector, RemoteModelDetector, RulesDetector
+from gateway.detector import Detector, RulesDetector
+from gateway.detector.adapters import create_detector
+from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
 from gateway.normalize import normalize_request
 
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway (SQLi)."
@@ -23,27 +25,29 @@ state: dict = {}
 _record_lock = threading.Lock()
 
 
-def _build_detector(config: GatewayConfig) -> Detector:
-    if config.detector == "model" and config.model_url:
-        return RemoteModelDetector(
-            config.model_url,
-            timeout_s=config.model_timeout_s,
-            threshold=config.threshold,
-        )
-    return RulesDetector(threshold=config.threshold)
+def _build_detector(config: GatewayConfig) -> tuple[Detector, dict | None, str]:
+    if config.detector == "model":
+        try:
+            profiles, default_id, _source = load_catalog(profiles_path())
+            profile = select_profile(profiles, config.model_profile, default_id)
+            return create_detector(profile, threshold=config.threshold, timeout_s=config.model_timeout_s), profile, ""
+        except (ModelProfileError, ValueError) as exc:
+            return RulesDetector(threshold=config.threshold), None, str(exc)
+    return RulesDetector(threshold=config.threshold), None, ""
 
 
 @app.on_event("startup")
 def _startup() -> None:
     config = GatewayConfig.from_env()
-    detector = _build_detector(config)
+    detector, profile, model_error = _build_detector(config)
     detector.warmup()
     record_file = Path(config.record_path)
     record_file.parent.mkdir(parents=True, exist_ok=True)
     # trust_env=False: lab upstreams are local; a system HTTP_PROXY would otherwise
     # intercept 127.0.0.1 and break forwarding.
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
-    state.update(config=config, detector=detector, record_path=record_file, client=client)
+    state.update(config=config, detector=detector, model_profile=profile, model_error=model_error,
+                 record_path=record_file, client=client)
 
 
 @app.on_event("shutdown")
@@ -95,13 +99,22 @@ def _detection_headers(request_id: str, detection) -> dict[str, str]:
 @app.get("/__gt/health")
 async def health() -> dict:
     config: GatewayConfig = state["config"]
+    profile = state.get("model_profile")
+    timeout = config.model_timeout_s
+    if timeout is None:
+        timeout = profile["timeout_s"] if profile else 3.0
     return {
         "ok": True,
         "mode": config.mode,
         "detector": config.detector,
         "threshold": config.threshold,
-        "model_configured": bool(config.model_url),
-        "model_timeout_s": config.model_timeout_s,
+        "model_configured": profile is not None,
+        "model_url": profile["base_url"] if profile else "",
+        "model_id": profile["id"] if profile else "",
+        "model_adapter": profile["adapter"] if profile else "",
+        "model_version": (profile.get("expected_model_version") or "unknown") if profile else "unknown",
+        "model_timeout_s": timeout,
+        "model_error": state.get("model_error", ""),
         "upstreams": config.upstreams,
     }
 

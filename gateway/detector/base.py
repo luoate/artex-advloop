@@ -36,6 +36,7 @@ class DetectionResult:
     hits: list[str] = field(default_factory=list)
     evidence: dict = field(default_factory=dict)
     detector_name: str = ""
+    detector_id: str = ""
     detector_version: str = ""
     latency_ms: float = 0.0
 

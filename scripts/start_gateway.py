@@ -12,11 +12,6 @@ def main() -> int:
     parser.add_argument("project_root")
     parser.add_argument("port", type=int)
     parser.add_argument("listen_host")
-    parser.add_argument("mode")
-    parser.add_argument("detector")
-    parser.add_argument("threshold")
-    parser.add_argument("model_url")
-    parser.add_argument("model_timeout_s")
     parser.add_argument("upstreams")
     parser.add_argument("default_upstream")
     parser.add_argument("record_path")
@@ -29,14 +24,11 @@ def main() -> int:
     if not python.is_file():
         raise FileNotFoundError(f"Gateway Python not found: {python}")
 
+    # Mode, detector and model profile come from .local/detector.json (or the
+    # GATEWAY_* overrides inherited from the launcher).
     env = os.environ.copy()
     env.update(
         {
-            "GATEWAY_MODE": args.mode,
-            "GATEWAY_DETECTOR": args.detector,
-            "GATEWAY_THRESHOLD": args.threshold,
-            "GATEWAY_MODEL_URL": args.model_url,
-            "GATEWAY_MODEL_TIMEOUT_S": args.model_timeout_s,
             "GATEWAY_UPSTREAMS": args.upstreams,
             "GATEWAY_DEFAULT_UPSTREAM": args.default_upstream,
             "GATEWAY_RECORD": args.record_path,

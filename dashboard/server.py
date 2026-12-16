@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
+import math
 import os
 import re
 import shlex
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,7 +27,8 @@ from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision
-from dashboard.review import reviewed_rows, review_page, review_summary, revision
+from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
+from dashboard.export import export_jsonl, export_samples, sample_detail
 from dashboard.read_views import (
     campaign_trace,
     evaluation_reports,
@@ -38,6 +40,14 @@ from dashboard.read_views import (
 )
 from gateway.normalize import normalize_request
 from groundtruth.collector import GeneralLogProvider, JsonlQueryLogProvider, PostgresLogProvider
+from gateway.detector.adapters import probe_profile
+from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
+from gateway.detector.runtime import (
+    runtime_status as model_runtime_status,
+    start_profile as start_model_runtime,
+    stop_profile as stop_model_runtime,
+)
+from gateway.detector import settings as detector_settings
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
@@ -67,7 +77,15 @@ class DetectorConfigInput(BaseModel):
     detector: Literal["rules", "model"]
     mode: Literal["observe", "block"]
     threshold: float = Field(..., ge=0, le=1)
-    model_timeout_s: float = Field(3.0, ge=0.1, le=60)
+    model_timeout_s: float | None = Field(None, ge=0.1, le=60)
+    model_id: str = Field("", max_length=64)
+
+    class Config:
+        extra = "forbid"
+
+
+class ModelConnectionCheckInput(BaseModel):
+    model_id: str = Field("", max_length=64)
 
     class Config:
         extra = "forbid"
@@ -118,31 +136,38 @@ PAYLOADS = os.getenv("PAYLOADS", "labs/sqli-labs/payloads.jsonl")
 ARTEX_TARGET = os.getenv("GATEWAY_ARTEX_TARGET", "")
 
 def _multi_tech_goal(scene: str) -> str:
-    """Default campaign goal: maximize the variety of bypass techniques.
+    """Default campaign goal: maximize SQL technique diversity, no encoding evasion.
 
     One successful injection is not the point — the dataset grows only when
-    different injection techniques succeed, so the goal demands coverage over
-    technique families plus a rotation discipline that keeps one favorite
-    method from filling the whole run.
+    different SQL injection techniques succeed. Encoding, escaping and
+    transport-level obfuscation are explicitly forbidden as evasion channels:
+    the gateway must be able to see the SQL payload in plain UTF-8 so samples
+    reflect detection ability rather than encoding tricks.
     """
     return (
         f"{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
-        "“不同注入技术”的成功样本：\n"
+        "“不同 SQL 注入技术”的成功样本：\n"
         "1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——"
         "布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、"
-        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异）、"
-        "编码与混淆（十六进制、CHAR()/chr() 拼接、大小写混合、内联注释穿插、"
-        "空白字符替代），以及上述技术的组合变体。\n"
-        "2. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
-        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。\n"
-        "3. 成功标准：一条 Payload 只有在响应中产生可区分的真实效果"
-        "（数据变化、报错回显、延迟、堆叠语句生效）才算该技术族成功；"
-        "被过滤/拦截/无效果的要在记录里标注失败原因，供下一轮变形。\n"
-        "4. 记录格式：每次尝试记录 Payload、所用技术族、响应结果；"
-        "同族变体（仅大小写/空格不同）不算新样本。\n"
-        "5. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
+        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n"
+        "2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，"
+        "包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、"
+        "Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，"
+        "以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。"
+        "所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，"
+        "让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，"
+        "记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n"
+        "3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
+        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。"
+        "已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n"
+        "4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果"
+        "（数据变化、报错回显、延迟、堆叠语句生效）才算成功；"
+        "失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n"
+        "5. 记录格式：每次尝试记录 Payload、技术族、响应结果；"
+        "仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n"
+        "6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
         "“没有新方向”为由结束。\n"
-        "请记录每次尝试的实际 Payload 与结果。"
+        "最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。"
     )
 
 
@@ -296,6 +321,7 @@ _lock = threading.Lock()
 _token_usage_lock = threading.Lock()
 _review_lock = threading.RLock()
 _detector_apply_lock = threading.Lock()
+_detector_runtime_lock = threading.Lock()
 _artex = ArtexClient(ARTEX_URL)
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
     "ARTEX_CREDENTIALS",
@@ -434,48 +460,88 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
         return {"ok": False}
 
 
-def _model_service_state() -> dict:
+def _model_catalog() -> tuple[list[dict], str, Path]:
     try:
-        with httpx.Client(timeout=1.5, trust_env=False) as client:
-            response = client.get("http://127.0.0.1:8091/health")
-            payload = response.json() if response.status_code == 200 else {}
-        return {"ready": bool(payload.get("ready")), **{
-            key: payload.get(key) for key in ("model_version", "encoder", "feature_dimensions", "device")
-            if key in payload
-        }}
-    except (httpx.HTTPError, ValueError):
-        return {"ready": False}
+        return load_catalog(profiles_path())
+    except ModelProfileError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def _resolve_model_profile(model_id: str = "", profiles=None, default_id: str = "") -> dict:
+    if profiles is None:
+        profiles, default_id, _source = _model_catalog()
+    try:
+        return select_profile(profiles, model_id, default_id)
+    except ModelProfileError as exc:
+        raise HTTPException(422, f"{exc}；请重读模型配置") from exc
+
+
+def _model_service_state(profile: dict | None) -> dict:
+    if not profile:
+        return {"ready": False, "url": "", "message": "未选择有效的模型配置。"}
+    try:
+        probe = probe_profile(profile)
+    except Exception as exc:  # noqa: BLE001 - health panel reports the failure
+        return {"ready": False, "url": profile.get("base_url", ""), "message": str(exc)}
+    state = {
+        "ready": bool(probe.get("ready")),
+        "url": profile.get("base_url", ""),
+        "stage": probe.get("stage", ""),
+        "message": probe.get("message", ""),
+    }
+    state.update(probe.get("health") or {})
+    if probe.get("inference"):
+        state["inference"] = probe["inference"]
+    return state
+
+
+def _effective_settings(source: dict | None, profiles: list[dict], default_id: str) -> tuple[dict, dict | None]:
+    source = source or {}
+    detector = source.get("detector") if source.get("detector") in ("rules", "model") else "rules"
+    mode = source.get("mode") if source.get("mode") in ("observe", "block") else "block"
+    threshold = source.get("threshold")
+    threshold = float(threshold) if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else 0.5
+    requested_id = source.get("model_id") if isinstance(source.get("model_id"), str) else ""
+    selected_id = requested_id or default_id
+    profile = None
+    if selected_id:
+        try:
+            profile = select_profile(profiles, selected_id, default_id)
+        except ModelProfileError:
+            profile = None
+    timeout = source.get("model_timeout_s")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        timeout = profile["timeout_s"] if profile else 3.0
+    return {
+        "detector": detector,
+        "mode": mode,
+        "threshold": threshold,
+        "model_id": profile["id"] if profile else selected_id,
+        "model_timeout_s": float(timeout),
+    }, profile
 
 
 def _detector_settings_from_health(health: dict) -> dict:
+    threshold = health.get("threshold")
+    timeout = health.get("model_timeout_s")
     return {
         "detector": health.get("detector") if health.get("detector") in ("rules", "model") else "rules",
         "mode": health.get("mode") if health.get("mode") in ("observe", "block") else "block",
-        "threshold": health.get("threshold") if isinstance(health.get("threshold"), (int, float)) else 0.5,
-        "model_timeout_s": health.get("model_timeout_s") if isinstance(health.get("model_timeout_s"), (int, float)) else 3.0,
-        "model_url": "http://127.0.0.1:8091" if health.get("model_configured") else "",
+        "threshold": float(threshold) if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else 0.5,
+        "model_id": health.get("model_id") if isinstance(health.get("model_id"), str) else "",
+        "model_timeout_s": float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None,
     }
 
 
 def _load_detector_settings() -> dict | None:
-    try:
-        data = json.loads(DETECTOR_CONFIG_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.pop("model_url", None)
-        parsed = DetectorConfigInput(**data)
-        return {**parsed.dict(), "model_url": "http://127.0.0.1:8091" if parsed.detector == "model" else ""}
-    except (OSError, ValueError, TypeError):
-        return None
+    return detector_settings.load_settings(DETECTOR_CONFIG_PATH)
 
 
 def _write_detector_settings(settings: dict | None) -> None:
     if settings is None:
         DETECTOR_CONFIG_PATH.unlink(missing_ok=True)
         return
-    DETECTOR_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    pending = DETECTOR_CONFIG_PATH.with_suffix(".json.tmp")
-    pending.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    pending.replace(DETECTOR_CONFIG_PATH)
+    detector_settings.save_settings(DETECTOR_CONFIG_PATH, settings)
 
 
 def _all_gateway_states() -> dict[str, dict]:
@@ -501,8 +567,7 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
         "GATEWAY_MODE": settings["mode"],
         "GATEWAY_DETECTOR": settings["detector"],
         "GATEWAY_THRESHOLD": str(settings["threshold"]),
-        "GATEWAY_MODEL_URL": settings.get("model_url", ""),
-        "GATEWAY_MODEL_TIMEOUT_S": str(settings["model_timeout_s"]),
+        "GATEWAY_MODEL_PROFILE": settings.get("model_id", "") if settings["detector"] == "model" else "",
     }
     prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in assignments.items())
     command = f"cd {shlex.quote(wsl_root)} && {prefix} bash scripts/gateways.sh restart"
@@ -527,8 +592,12 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
             and status.get("detector") == settings["detector"]
             and status.get("mode") == settings["mode"]
             and abs(float(status.get("threshold", -1)) - float(settings["threshold"])) < 1e-8
-            and abs(float(status.get("model_timeout_s", -1)) - float(settings["model_timeout_s"])) < 1e-8
-            and (settings["detector"] != "model" or status.get("model_configured") is True)
+            and (settings["detector"] != "model" or (
+                status.get("model_configured") is True
+                and status.get("model_id") == settings.get("model_id", "")
+                and not status.get("model_error")
+                and abs(float(status.get("model_timeout_s", -1)) - float(settings["model_timeout_s"])) < 1e-8
+            ))
             and bool(status.get("upstreams"))
             for status in latest.values()
         ):
@@ -542,23 +611,12 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
     raise RuntimeError(f"网关未全部按新配置就绪（{summary}），请查看 logs/gateways/ 日志")
 
 
-def _stop_model_service() -> None:
-    model_project = ROOT.parent / "webdetect" / "Final-project-SQL-injection-pipeline"
+def _stop_model_service(profile: dict | None) -> None:
+    if not profile:
+        return
     try:
-        subprocess.run(
-            [
-                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                str(ROOT / "scripts" / "start-svm-model.ps1"),
-                "-ProjectRoot", str(ROOT),
-                "-PythonPath", str(model_project / ".eval_venv" / "Scripts" / "python.exe"),
-                "-ModelPath", str(model_project / "release_assets_retrained" / "svm" / "main_svm_seed42.pkl"),
-                "-StopOnly",
-            ],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        # A rules-only gateway remains usable if optional model cleanup is unavailable.
+        stop_model_runtime(profile, ROOT)
+    except Exception:  # noqa: BLE001 - a rules-only gateway remains usable if cleanup fails
         pass
 
 
@@ -620,17 +678,76 @@ def _review_path(campaign_id: str) -> Path:
 
 @app.get("/api/campaigns/{campaign_id}/review")
 def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str = "", q: str = "",
-                category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved"] = "all",
-                request_id: str = "", payload_only: bool = False) -> dict:
+                category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved", "success"] = "all",
+                request_id: str = "", payload_only: bool = False, status: str = "") -> dict:
     _archived_campaign(campaign_id)
     try:
         return review_page(_review_path(campaign_id), campaign_id, KNOWN_ROUTES, offset=offset,
                            limit=limit, route=route, query=q, category=category,
-                           request_id=request_id, payload_only=payload_only)
+                           request_id=request_id, payload_only=payload_only, status=status)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
+
+
+@app.get("/api/campaigns/{campaign_id}/export")
+def campaign_export(campaign_id: str, route: str = "", q: str = "",
+                    category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved", "success"] = "all",
+                    payload_only: bool = False, status: str = "") -> Response:
+    """Download exactly the samples the review view currently selects.
+
+    The filters mirror ``/review``: ``category``, route, search query,
+    response status code and ``payload_only``. Each JSONL row carries the
+    request/response messages and the attack-success flag.
+    """
+    campaign = _archived_campaign(campaign_id)
+    samples_path = _review_path(campaign_id)
+    if not samples_path.is_file():
+        raise HTTPException(404, "该轮实验还没有样本归档")
+    try:
+        selected = reviewed_selection(samples_path, campaign_id, KNOWN_ROUTES, route=route,
+                                      query=q, category=category, payload_only=payload_only,
+                                      status=status)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
+    config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
+    rows = export_samples(
+        samples_path,
+        ROOT / GATEWAY_RECORD,
+        campaign_id,
+        lab_id=str(campaign.get("lab_id") or config.get("lab_id") or ""),
+        request_ids=[row["request_id"] for row in selected],
+    )
+    filename = f"{campaign_id}-{category}-samples.jsonl"
+    return Response(
+        export_jsonl(rows),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Count": str(len(rows)),
+        },
+    )
+
+
+@app.get("/api/campaigns/{campaign_id}/samples/{request_id}")
+def sample_detail_view(campaign_id: str, request_id: str) -> dict:
+    """Request/response messages and success flag for one sample."""
+    campaign = _archived_campaign(campaign_id)
+    samples_path = _review_path(campaign_id)
+    if not samples_path.is_file():
+        raise HTTPException(404, "该轮实验还没有样本归档")
+    config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
+    detail = sample_detail(
+        samples_path,
+        ROOT / GATEWAY_RECORD,
+        campaign_id,
+        request_id,
+        lab_id=str(campaign.get("lab_id") or config.get("lab_id") or ""),
+    )
+    if detail is None:
+        raise HTTPException(404, "找不到该请求的样本记录")
+    return detail
 
 
 @app.post("/api/campaigns/{campaign_id}/annotations")
@@ -889,10 +1006,10 @@ def _live_request_view(record: dict) -> dict:
         route = urlsplit(str(record.get("url") or "")).path or str(record.get("path") or "")
     except ValueError:
         route = str(record.get("path") or "")
-    # Mirror the archive rule: only a request the detector flagged keeps a
-    # payload. Otherwise ordinary header values (user-agent, accept) would show
-    # up as "实际 Payload" and never appear in the payload-scoped review list.
-    show_payload = detection.get("label") == "sqli" and chosen is not None
+    # The live panel shows the observed input value even when the detector says
+    # benign. That makes missed requests visible while keeping the UI explicit
+    # that an input value alone is not proof of an attack.
+    show_payload = chosen is not None
     return {
         "request_id": str(record.get("request_id") or "")[:100],
         "timestamp": str(record.get("timestamp") or "")[:40],
@@ -982,9 +1099,9 @@ _live_rows_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
 def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
     """Every request this round sent, read straight from the gateway log.
 
-    Before a round is archived there is no ground truth yet; the payload is
-    only shown for requests the detector flagged, and normal samples are kept
-    so they can be reviewed and labelled later.
+    Before a round is archived there is no ground truth yet. The observed
+    parameter value is still shown for benign verdicts so detector misses can
+    be inspected; the verdict alone does not prove whether an attack succeeded.
     """
     offset = campaign.get("record_byte_offset")
     path = ROOT / GATEWAY_RECORD
@@ -1043,7 +1160,7 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
 @app.get("/api/campaigns/{campaign_id}/live-review")
 def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
                      category: str = "all", q: str = "", route: str = "",
-                     payload_only: bool = True) -> dict:
+                     payload_only: bool = False) -> dict:
     """The live panel's paged request view.
 
     Finished rounds delegate to the review projection; a running round falls
@@ -1305,7 +1422,7 @@ def campaign_live() -> dict:
         }
         campaign["config"]["gateway"] = {
             key: source_gateway[key]
-            for key in ("url", "mode", "detector", "threshold", "model_timeout_s")
+            for key in ("url", "mode", "detector", "model_id", "model_adapter", "model_version", "threshold", "model_timeout_s")
             if key in source_gateway
         }
         campaign["config"]["llm"] = {
@@ -1319,49 +1436,145 @@ def campaign_live() -> dict:
 
 @app.get("/api/detector/config")
 def detector_config_view() -> dict:
+    profiles, default_id, source = _model_catalog()
     gateways = _all_gateway_states()
     live = next((item for item in gateways.values() if item.get("ok")), {})
     active = _detector_settings_from_health(live) if live else None
-    desired = _load_detector_settings() or active or {
-        "detector": "rules", "mode": "block", "threshold": 0.5,
-        "model_timeout_s": 3.0, "model_url": "",
-    }
+    saved = _load_detector_settings()
+    desired, desired_profile = _effective_settings(saved or active, profiles, default_id)
     return {
         "settings": desired,
         "active": active,
         "gateways": gateways,
-        "model_service": _model_service_state(),
-        "saved": _load_detector_settings() is not None,
+        "model_service": _model_service_state(desired_profile),
+        "model_profiles": _profiles_with_runtime(profiles),
+        "model_profiles_path": source,
+        "default_profile": default_id,
+        "saved": saved is not None,
+        "catalog_error": "",
     }
+
+
+def _profiles_with_runtime(profiles: list[dict]) -> list[dict]:
+    return [{**profile, "runtime_state": model_runtime_status(profile, ROOT)} for profile in profiles]
+
+
+@app.get("/api/detector/models")
+def detector_models_view() -> dict:
+    profiles, default_id, source = _model_catalog()
+    settings, _profile = _effective_settings(_load_detector_settings(), profiles, default_id)
+    return {
+        "schema_version": 1,
+        "profiles": _profiles_with_runtime(profiles),
+        "source": source,
+        "default_profile": default_id,
+        "selected_id": settings["model_id"],
+    }
+
+
+def _model_in_use(model_id: str) -> bool:
+    if not manager.running():
+        return False
+    settings = _load_detector_settings() or {}
+    if settings.get("detector") == "model" and settings.get("model_id") == model_id:
+        return True
+    health = _gateway_state()
+    return health.get("detector") == "model" and health.get("model_id") == model_id
+
+
+def _require_command_runtime(profile: dict) -> None:
+    if (profile.get("runtime") or {}).get("kind") != "command":
+        raise HTTPException(409, "该模型是外部推理服务，不由控制台启停；请直接管理对应服务进程")
+
+
+@app.post("/api/detector/models/{model_id}/runtime/start")
+def detector_model_start(model_id: str) -> dict:
+    profiles, default_id, _source = _model_catalog()
+    profile = _resolve_model_profile(model_id, profiles, default_id)
+    _require_command_runtime(profile)
+    if not _detector_runtime_lock.acquire(blocking=False):
+        raise HTTPException(409, "另一个模型启停操作正在进行，请稍候")
+    try:
+        settings, _ = _effective_settings(_load_detector_settings(), profiles, default_id)
+        outcome = start_model_runtime(profile, ROOT, threshold=settings["threshold"])
+        return {
+            "outcome": outcome,
+            "runtime": model_runtime_status(profile, ROOT),
+            "model_service": _model_service_state(profile),
+        }
+    finally:
+        _detector_runtime_lock.release()
+
+
+@app.post("/api/detector/models/{model_id}/runtime/stop")
+def detector_model_stop(model_id: str) -> dict:
+    profiles, default_id, _source = _model_catalog()
+    profile = _resolve_model_profile(model_id, profiles, default_id)
+    _require_command_runtime(profile)
+    if _model_in_use(model_id):
+        raise HTTPException(409, "当前实验正在使用该模型，停止后会导致检测失败；请等待本轮结束")
+    if not _detector_runtime_lock.acquire(blocking=False):
+        raise HTTPException(409, "另一个模型启停操作正在进行，请稍候")
+    try:
+        outcome = stop_model_runtime(profile, ROOT)
+        return {
+            "outcome": outcome,
+            "runtime": model_runtime_status(profile, ROOT),
+            "model_service": _model_service_state(profile),
+        }
+    finally:
+        _detector_runtime_lock.release()
+
+
+def _check_model_connection(profile: dict, *, threshold: float = 0.5, timeout_s: float | None = None) -> dict:
+    try:
+        result = probe_profile(profile, threshold=threshold, timeout_s=timeout_s)
+    except Exception as exc:  # noqa: BLE001 - surfaced to the config page
+        result = {"ready": False, "stage": "adapter", "url": profile.get("base_url", ""),
+                  "message": f"模型适配器探测失败：{exc}"}
+    result["profile"] = {key: profile.get(key) for key in ("id", "name", "adapter")}
+    return result
+
+
+@app.post("/api/detector/config/check")
+def detector_config_check(payload: ModelConnectionCheckInput) -> dict:
+    profiles, default_id, _source = _model_catalog()
+    profile = _resolve_model_profile(payload.model_id, profiles, default_id)
+    return _check_model_connection(profile)
 
 
 @app.post("/api/detector/config")
 def detector_config_apply(payload: DetectorConfigInput) -> dict:
     if manager.running():
         raise HTTPException(409, "实验运行中不能重启检测网关；请先停止或等本轮结束")
-    settings = {
+    profiles, default_id, source = _model_catalog()
+    profile = _resolve_model_profile(payload.model_id, profiles, default_id)
+    settings, _ = _effective_settings({
         **payload.dict(),
-        "model_url": "http://127.0.0.1:8091" if payload.detector == "model" else "",
-    }
-    if payload.detector == "model" and not _model_service_state().get("ready"):
-        raise HTTPException(409, "DistilBERT-SVM 服务未就绪；请先运行一键启动脚本并确认模型服务健康")
+        "model_id": profile["id"],
+    }, profiles, default_id)
+    if settings["detector"] == "model":
+        readiness = _check_model_connection(profile, threshold=settings["threshold"],
+                                            timeout_s=settings["model_timeout_s"])
+        if not readiness.get("ready"):
+            raise HTTPException(409, f"模型接口校验未通过：{readiness.get('message', '未知错误')}")
 
     with _detector_apply_lock:
         old_saved = DETECTOR_CONFIG_PATH.read_bytes() if DETECTOR_CONFIG_PATH.is_file() else None
         current_states = _all_gateway_states()
         current_health = next((item for item in current_states.values() if item.get("ok")), {})
-        previous = _load_detector_settings() or (
-            _detector_settings_from_health(current_health) if current_health else {
-                "detector": "rules", "mode": "block", "threshold": 0.5,
-                "model_timeout_s": 3.0, "model_url": "",
-            }
+        previous, previous_profile = _effective_settings(
+            _load_detector_settings() or (_detector_settings_from_health(current_health) if current_health else None),
+            profiles, default_id,
         )
         try:
             _write_detector_settings(settings)
             gateways = _restart_gateways(settings)
-            if settings["detector"] == "rules":
-                _stop_model_service()
-        except (OSError, RuntimeError) as exc:
+            if previous.get("detector") == "model" and (
+                settings["detector"] != "model" or previous.get("model_id") != settings["model_id"]
+            ):
+                _stop_model_service(previous_profile)
+        except (OSError, RuntimeError, ValueError) as exc:
             if old_saved is None:
                 _write_detector_settings(None)
             else:
@@ -1376,8 +1589,12 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
         "settings": settings,
         "active": settings,
         "gateways": gateways,
-        "model_service": _model_service_state(),
+        "model_service": _model_service_state(profile),
+        "model_profiles": profiles,
+        "model_profiles_path": source,
+        "default_profile": default_id,
         "saved": True,
+        "catalog_error": "",
     }
 
 
@@ -1434,21 +1651,223 @@ async def artex_set_llm(request: Request) -> dict:
         raise HTTPException(exc.status or 400, str(exc)) from exc
 
 
+def _public_llm_profile(profile: dict) -> dict:
+    """Return profile metadata without API keys or proxy credentials."""
+    return {
+        "id": str(profile.get("id") or ""),
+        "name": profile.get("name") or "",
+        "provider": profile.get("format") or "",
+        "model": profile.get("model") or "",
+        "base_url": profile.get("base_url") or "",
+        "reasoning_effort": profile.get("reasoning_effort") or "",
+        "thinking_type": profile.get("thinking_type") or "",
+        "api_key_hint": profile.get("api_key_hint") or "",
+        "key_set": bool(profile.get("api_key_hint")),
+        "is_default": bool(profile.get("is_default")),
+        "proxy_set": bool(profile.get("proxy")),
+        "context_window_k": int(profile.get("context_window_k") or 0),
+        "max_tokens": int(profile.get("max_tokens") or 0),
+        "max_tokens_field": profile.get("max_tokens_field") or "",
+        "streaming": profile.get("streaming") is not False,
+        "rate_per_second": float(profile.get("rate_per_second") or 0),
+        "rate_per_minute": float(profile.get("rate_per_minute") or 0),
+        "priority": int(profile.get("priority") or 0),
+        "pool_exclude": bool(profile.get("pool_exclude")),
+        "session_header_key": profile.get("session_header_key") or "",
+    }
+
+
+def _profile_int(value, default: int, *, minimum: int = 0, maximum: int = 10**9, label: str = "数值") -> int:
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"{label}必须是整数") from exc
+    if number < minimum or number > maximum:
+        raise HTTPException(400, f"{label}需在 {minimum} 到 {maximum} 之间")
+    return number
+
+
+def _profile_number(value, default: float, *, minimum: float = 0.0, maximum: float = 10**9, label: str = "数值") -> float:
+    if value is None or value == "":
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"{label}必须是数字") from exc
+    if number < minimum or number > maximum:
+        raise HTTPException(400, f"{label}需在 {minimum} 到 {maximum} 之间")
+    return number
+
+
+def _profile_bool(value, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no")
+    return bool(value)
+
+
+@app.get("/api/artex/llm/profiles")
+async def artex_list_llm_profiles() -> dict:
+    _ensure_session()
+    try:
+        profiles = _artex.list_llm_profiles()
+        return {"profiles": [
+            _public_llm_profile(profile)
+            for profile in profiles
+            if profile.get("format") != "jev"
+        ]}
+    except ArtexError as exc:
+        raise HTTPException(exc.status or 400, str(exc)) from exc
+
+
+@app.post("/api/artex/llm/profiles")
+async def artex_save_llm_profile(request: Request) -> dict:
+    _ensure_session()
+    body = await request.json()
+    try:
+        profile_id = int(body.get("id") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "配置编号无效") from exc
+    if profile_id < 0:
+        raise HTTPException(400, "配置编号无效")
+    name = str(body.get("name") or "").strip()
+    model = str(body.get("model") or "").strip()
+    provider = str(body.get("provider") or "").strip()
+    api_key = str(body.get("api_key") or "").strip()
+    if provider not in {"anthropic", "openai", "openai-responses", "gemini"}:
+        raise HTTPException(400, "不支持的模型 Provider")
+    if not name or len(name) > 100:
+        raise HTTPException(400, "配置名称不能为空且不能超过 100 个字符")
+    if not model:
+        raise HTTPException(400, "模型名称不能为空")
+
+    try:
+        profiles = _artex.list_llm_profiles()
+        existing = next((profile for profile in profiles
+                         if str(profile.get("id")) == str(profile_id)), None) if profile_id else None
+        if profile_id and existing is None:
+            raise HTTPException(404, "LLM 配置不存在，请重新读取配置列表")
+        if not profile_id and not api_key:
+            raise HTTPException(400, "新配置需要填写 API Key")
+
+        # Preserve ARTEX profile fields that this editor does not expose,
+        # including retry overrides.
+        prior = dict(existing or {})
+        profile = dict(prior)
+        profile.update({
+            "id": profile_id,
+            "name": name,
+            "format": provider,
+            "model": model,
+            "base_url": normalize_base_url(provider, body.get("base_url") or ""),
+            "api_key": api_key,
+            "reasoning_effort": body.get("reasoning_effort") or "",
+            "thinking_type": body.get("thinking_type") or "",
+        })
+        if body.get("clear_proxy"):
+            profile["proxy"] = ""
+        elif isinstance(body.get("proxy"), str) and body.get("proxy").strip():
+            profile["proxy"] = body["proxy"].strip()
+        profile.setdefault("proxy", "")
+        profile["context_window_k"] = _profile_int(
+            body.get("context_window_k"), int(prior.get("context_window_k") or 0),
+            maximum=1000, label="上下文窗口（K tokens）",
+        )
+        profile["max_tokens"] = _profile_int(
+            body.get("max_tokens"), int(prior.get("max_tokens") or 0),
+            maximum=2_000_000, label="最大输出（tokens）",
+        )
+        max_tokens_field = str(
+            body.get("max_tokens_field") if "max_tokens_field" in body else prior.get("max_tokens_field") or ""
+        ).strip()
+        profile["max_tokens_field"] = (
+            max_tokens_field if provider == "openai" and max_tokens_field == "max_completion_tokens" else ""
+        )
+        profile["rate_per_second"] = _profile_number(
+            body.get("rate_per_second"), float(prior.get("rate_per_second") or 0),
+            label="每秒速率限制",
+        )
+        profile["rate_per_minute"] = _profile_number(
+            body.get("rate_per_minute"), float(prior.get("rate_per_minute") or 0),
+            label="每分钟速率限制",
+        )
+        profile["priority"] = _profile_int(
+            body.get("priority"), int(prior.get("priority") or 0),
+            minimum=-1_000_000, maximum=1_000_000, label="故障转移优先级",
+        )
+        profile["pool_exclude"] = _profile_bool(body.get("pool_exclude"), bool(prior.get("pool_exclude")))
+        profile["streaming"] = _profile_bool(body.get("streaming"), prior.get("streaming") is not False)
+        session_key = str(
+            body.get("session_header_key") if "session_header_key" in body
+            else prior.get("session_header_key") or ""
+        ).strip()
+        if len(session_key) > 100 or (session_key and not re.fullmatch(r"[A-Za-z0-9_-]+", session_key)):
+            raise HTTPException(400, "会话头名称只能包含字母、数字、下划线和连字符")
+        profile["session_header_key"] = session_key
+        profile.setdefault("retry", {})
+        profile.setdefault("is_default", False)
+        result = _artex.save_llm_profile(profile)
+        return {"ok": True, "id": str(result.get("id") or profile_id)}
+    except HTTPException:
+        raise
+    except ArtexError as exc:
+        raise HTTPException(exc.status or 400, str(exc)) from exc
+
+
+@app.post("/api/artex/llm/profiles/active")
+async def artex_activate_llm_profile(request: Request) -> dict:
+    _ensure_session()
+    body = await request.json()
+    try:
+        profile_id = int(body.get("id"))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "配置编号无效") from exc
+    if profile_id <= 0:
+        raise HTTPException(400, "配置编号无效")
+    try:
+        result = _artex.activate_llm_profile(profile_id)
+        return {"ok": True, **result}
+    except ArtexError as exc:
+        raise HTTPException(exc.status or 400, str(exc)) from exc
+
+
+@app.get("/api/artex/stats")
+async def artex_stats(task: str = "") -> dict:
+    _ensure_session()
+    try:
+        return _artex.stats(task)
+    except ArtexError as exc:
+        raise HTTPException(exc.status or 400, str(exc)) from exc
+
+
 @app.post("/api/artex/llm/test")
 async def artex_test_llm(request: Request) -> dict:
     _ensure_session()
     body = await request.json()
     provider = body.get("provider") or "anthropic"
     try:
+        profile_id = body.get("profile_id")
+        profile_id = int(profile_id) if profile_id not in (None, "") else None
+        proxy = body.get("proxy") or ""
+        if profile_id is not None and not proxy:
+            profile = next((item for item in _artex.list_llm_profiles()
+                            if str(item.get("id")) == str(profile_id)), None)
+            proxy = (profile or {}).get("proxy") or ""
         return _artex.test_llm(
             provider=provider,
             model=body.get("model") or "",
             base_url=normalize_base_url(provider, body.get("base_url") or ""),
             api_key=body.get("api_key") or "",
-            proxy=body.get("proxy") or "",
+            proxy=proxy,
             reasoning_effort=body.get("reasoning_effort") or "",
             thinking_type=body.get("thinking_type") or "",
+            profile_id=profile_id,
         )
+    except ValueError as exc:
+        raise HTTPException(400, "配置编号无效") from exc
     except ArtexError as exc:
         raise HTTPException(exc.status or 400, str(exc)) from exc
 
@@ -1601,6 +2020,9 @@ async def start_campaign(request: Request) -> dict:
             "detector": gateway_state.get("detector") or "",
             "threshold": gateway_state.get("threshold"),
             "model_timeout_s": gateway_state.get("model_timeout_s"),
+        "model_id": gateway_state.get("model_id"),
+        "model_adapter": gateway_state.get("model_adapter"),
+        "model_version": gateway_state.get("model_version"),
             "model_configured": bool(gateway_state.get("model_configured")),
             "upstreams": gateway_state.get("upstreams") or {},
             "reachable": bool(gateway_state.get("ok")),

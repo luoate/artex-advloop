@@ -23,7 +23,7 @@ def _json_strings(node, path: str = ""):
         yield path, node
 
 
-def _decode_body_text(headers: dict[str, str], body: bytes) -> str:
+def decode_body_text(headers: dict[str, str], body: bytes) -> str:
     """Decode a request body using BOM / declared charset, defaulting to UTF-8.
 
     Some clients send the whole JSON body as UTF-16 (with or without a BOM).
@@ -58,7 +58,7 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
         return []
 
     content_type = headers.get("content-type", "").lower()
-    text = _decode_body_text(headers, body)
+    text = decode_body_text(headers, body)
     found: list[tuple[str, str, str]] = []
 
     if "application/json" in content_type or text.lstrip().startswith(("{", "[")):

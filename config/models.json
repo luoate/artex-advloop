@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "default_profile": "distilbert-svm-seed42",
+  "profiles": [
+    {
+      "id": "distilbert-svm-seed42",
+      "name": "DistilBERT-SVM · seed42",
+      "description": "基于 DistilBERT [CLS] 768 维向量的 SVM 检测器。",
+      "adapter": "http-v1",
+      "base_url": "http://127.0.0.1:8091",
+      "timeout_s": 3.0,
+      "expected_model_version": "distilbert-svm-samples-black-white-seed42-v1",
+      "runtime": {
+        "kind": "command",
+        "working_dir": ".",
+        "command": [
+          "../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe",
+          "-m",
+          "model_service.server"
+        ],
+        "env": {
+          "SQLI_SVM_MODEL_PATH": "{root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl",
+          "SQLI_SVM_MODEL_VERSION": "distilbert-svm-samples-black-white-seed42-v1",
+          "SQLI_SVM_HOST": "127.0.0.1",
+          "SQLI_SVM_PORT": "8091",
+          "SQLI_SVM_TORCH_THREADS": "4"
+        },
+        "health_timeout_s": 180
+      }
+    }
+  ]
+}

@@ -31,28 +31,11 @@ function Stop-ProjectListeners([int[]]$Ports, [string]$ExpectedCommand) {
 }
 
 Write-Log "开始停止 ARTEX AdvLoop 服务。"
-Write-Log "[1/3] 停止控制台与检测网关进程。"
+Write-Log "[1/2] 停止控制台与检测网关进程。"
 Stop-ProjectListeners -Ports @(8090, 8092) -ExpectedCommand "dashboard\.server"
 Stop-ProjectListeners -Ports @(8080, 8081, 8082, 8083, 8084, 8085) -ExpectedCommand "gateway\.proxy"
 
-Write-Log "[2/3] 停止 SVM 推理服务。"
-$modelProject = Join-Path (Split-Path $root -Parent) "webdetect\Final-project-SQL-injection-pipeline"
-$modelArgs = @(
-  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $root "scripts\start-svm-model.ps1"),
-  "-ProjectRoot", $root,
-  "-PythonPath", (Join-Path $modelProject ".eval_venv\Scripts\python.exe"),
-  "-ModelPath", (Join-Path $modelProject "release_assets_retrained\svm\main_svm_seed42.pkl"),
-  "-StopOnly"
-)
-$modelOutput = & powershell.exe @modelArgs 2>&1
-$modelCode = $LASTEXITCODE
-foreach ($line in $modelOutput) { Write-Log ([string]$line) }
-if ($modelCode -ne 0) {
-  Write-Log "SVM 服务未停止或 8091 端口被其他程序占用。"
-  $script:Errors = 1
-}
-
-Write-Log "[3/3] 停止 WSL 网关、靶场、MariaDB 与 ARTEX 容器。"
+Write-Log "[2/2] 停止 WSL 网关、靶场、MariaDB 与 ARTEX 容器。"
 $scriptPath = Join-Path $root "scripts\stop-services-wsl.sh"
 $windowsPath = $root
 if ($windowsPath.Length -lt 3 -or $windowsPath[1] -ne ':' -or $windowsPath[2] -notin @('\', '/')) {

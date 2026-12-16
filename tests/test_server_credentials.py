@@ -32,3 +32,11 @@ def test_goal_path_prefers_route_named_in_goal():
     assert server._goal_path("目标 /Less-3 参数 id") == "/Less-3/"
     assert server._goal_path("对目标进行 SQL 注入测试") == ""
     assert server._goal_path("测试 /vulnerabilities/sqli/ 页面") == "/vulnerabilities/sqli/"
+
+
+def test_default_goals_forbid_encoding_evasion():
+    for lab_id, profile in server.LAB_PROFILES.items():
+        goal = profile["goal"]
+        assert "禁止编码绕过" in goal, lab_id
+        assert "UTF-8" in goal, lab_id
+        assert "绕过方式" not in goal, lab_id

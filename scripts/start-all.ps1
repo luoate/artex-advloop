@@ -46,18 +46,6 @@ function Invoke-WslBash([string]$Command) {
   if ($code -ne 0) { throw "WSL 命令失败，退出码 $code" }
 }
 
-function Test-Endpoint([string]$Url) {
-  $previousErrorAction = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    $null = & curl.exe --silent --fail --max-time 2 $Url 2>$null
-    $code = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $previousErrorAction
-  }
-  return $code -eq 0
-}
-
 function Start-WslKeepAlive {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $wslKeepAlivePidPath) | Out-Null
   if (Test-Path -LiteralPath $wslKeepAlivePidPath) {
@@ -101,65 +89,6 @@ function Stop-ExistingConsole {
   }
 }
 
-function Get-ModelScriptArguments([switch]$StopOnly) {
-  $modelProject = Join-Path (Split-Path $root -Parent) "webdetect\Final-project-SQL-injection-pipeline"
-  $python = Join-Path $modelProject ".eval_venv\Scripts\python.exe"
-  $model = Join-Path $modelProject "release_assets_retrained\svm\main_svm_seed42.pkl"
-  $modelArgs = @(
-    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $root "scripts\start-svm-model.ps1"),
-    "-ProjectRoot", $root, "-PythonPath", $python, "-ModelPath", $model
-  )
-  if ($StopOnly) { $modelArgs += "-StopOnly" }
-  return ,$modelArgs
-}
-
-function Stop-ModelService {
-  $modelArgs = Get-ModelScriptArguments -StopOnly
-  $previousErrorAction = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    $output = & powershell.exe @modelArgs 2>&1
-    $code = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $previousErrorAction
-  }
-  foreach ($line in $output) { Write-Log ([string]$line) }
-  return $code
-}
-
-function Test-ModelServiceReady {
-  try {
-    $health = Invoke-RestMethod -Uri "http://127.0.0.1:8091/health" -TimeoutSec 3
-    return [bool]($health.ready -and $health.model_version -eq "distilbert-svm-samples-black-white-seed42-v1")
-  } catch {
-    return $false
-  }
-}
-
-function Start-ModelService {
-  $modelArgs = Get-ModelScriptArguments
-  return Start-Process -FilePath "powershell.exe" -ArgumentList $modelArgs -WorkingDirectory $root `
-    -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "svm-bootstrap.out.log") `
-    -RedirectStandardError (Join-Path $logDir "svm-bootstrap.err.log") -PassThru
-}
-
-function Wait-ModelService([System.Diagnostics.Process]$Launcher) {
-  $deadline = (Get-Date).AddSeconds(180)
-  $attempt = 0
-  while ((Get-Date) -lt $deadline) {
-    if (Test-ModelServiceReady) { return $true }
-    $Launcher.Refresh()
-    if ($Launcher.HasExited -and $Launcher.ExitCode -ne 0) {
-      Write-Log "SVM 启动器已退出，退出码 $($Launcher.ExitCode)。"
-      return $false
-    }
-    if (($attempt % 5) -eq 0) { Write-Log "等待 DistilBERT-SVM 健康检查通过…" }
-    $attempt++
-    Start-Sleep -Seconds 2
-  }
-  return (Test-ModelServiceReady)
-}
-
 try {
   Write-Log "启动请求。"
   if (-not (Test-Path -LiteralPath (Join-Path $root ".venv\Scripts\python.exe"))) {
@@ -182,48 +111,49 @@ try {
   Write-Log "[2/6] 跳过靶场启动。所有靶场默认关闭，创建实验时按需启动所选靶场。"
 
   $settingsPath = Join-Path $root ".local\detector.json"
-  $configured = Test-Path -LiteralPath $settingsPath
   $mode = "block"
   $threshold = "0.5"
-  $modelTimeout = "3.0"
   $detector = "model"
-  if ($configured) {
-    $saved = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
-    $mode = [string]$saved.mode
-    $threshold = [Convert]::ToString($saved.threshold, [Globalization.CultureInfo]::InvariantCulture)
-    $modelTimeout = [Convert]::ToString($saved.model_timeout_s, [Globalization.CultureInfo]::InvariantCulture)
-    $detector = [string]$saved.detector
+  $modelId = ""
+  if (Test-Path -LiteralPath $settingsPath) {
+    $saved = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($saved.mode -in @("observe", "block")) { $mode = [string]$saved.mode }
+    if ($null -ne $saved.threshold) { $threshold = [Convert]::ToString([double]$saved.threshold, [Globalization.CultureInfo]::InvariantCulture) }
+    if ($saved.detector -in @("rules", "model")) { $detector = [string]$saved.detector }
+    if ($saved.model_id) { $modelId = [string]$saved.model_id }
   }
-
-  Write-Log "[3/6] 准备 DistilBERT-SVM 检测服务。"
-  if ($configured -and $detector -eq "rules") {
-    if ((Stop-ModelService) -ne 0) { Write-Log "SVM 服务未运行或清理失败，继续使用 Rules。" }
-  } else {
-    if (Test-ModelServiceReady) {
-      Write-Log "DistilBERT-SVM 已就绪，复用现有实例。"
-      $detector = "model"
-    } else {
-      Write-Log "启动 DistilBERT-SVM 后台服务。"
-      $launcher = Start-ModelService
-      if (Wait-ModelService $launcher) {
-        Write-Log "DistilBERT-SVM 健康检查通过。"
-        $detector = "model"
-      } else {
-        Write-Log "SVM 未就绪，回退到 Rules 检测器。"
+  $python = Join-Path $root ".venv\Scripts\python.exe"
+  $runtimeArgs = @("-m", "gateway.detector.runtime")
+  Push-Location $root
+  try {
+    if ($detector -eq "model") {
+      Write-Log "[3/6] 准备模型推理服务（$modelId）。"
+      if ($modelId) { $runtimeOutput = & $python @runtimeArgs start $modelId --root $root 2>&1 }
+      else { $runtimeOutput = & $python @runtimeArgs start --root $root 2>&1 }
+      $runtimeCode = $LASTEXITCODE
+      foreach ($line in $runtimeOutput) { Write-Log ([string]$line) }
+      if ($runtimeCode -ne 0) {
+        Write-Log "模型服务未就绪，回退到 Rules 检测器。"
         $detector = "rules"
-        if ((Stop-ModelService) -ne 0) { Write-Log "模型服务清理未完成；网关仍使用 Rules。" }
+        if ($modelId) { $null = & $python @runtimeArgs stop $modelId --root $root 2>&1 }
+        else { $null = & $python @runtimeArgs stop --root $root 2>&1 }
       }
+    } else {
+      Write-Log "[3/6] 准备规则检测器。"
+      $cleanupOutput = & $python @runtimeArgs stop-all --root $root 2>&1
+      foreach ($line in $cleanupOutput) { Write-Log ([string]$line) }
     }
+  } finally {
+    Pop-Location
   }
 
   Write-Log "[4/6] 重启六个检测网关。"
-  $modelUrl = if ($detector -eq "model") { "http://127.0.0.1:8091" } else { "" }
+  $gatewayModelProfile = if ($detector -eq "model") { $modelId } else { "" }
   $gatewayAssignments = @(
     "GATEWAY_MODE=$(Quote-Bash $mode)",
     "GATEWAY_DETECTOR=$(Quote-Bash $detector)",
     "GATEWAY_THRESHOLD=$(Quote-Bash $threshold)",
-    "GATEWAY_MODEL_URL=$(Quote-Bash $modelUrl)",
-    "GATEWAY_MODEL_TIMEOUT_S=$(Quote-Bash $modelTimeout)"
+    "GATEWAY_MODEL_PROFILE=$(Quote-Bash $gatewayModelProfile)"
   ) -join " "
   $gatewayCommand = "cd $qWslRoot && $gatewayAssignments bash scripts/gateways.sh restart"
   Invoke-WslBash $gatewayCommand

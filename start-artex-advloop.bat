@@ -3,9 +3,11 @@ chcp 65001 >nul
 setlocal EnableExtensions
 title ARTEX 对抗迭代环境
 for %%I in ("%~dp0.") do set "PROJECT_ROOT=%%~fI"
+set "WSL_DISTRO=%ARTEX_WSL_DISTRO%"
+if "%WSL_DISTRO%"=="" set "WSL_DISTRO=DockerEngine"
 
 echo 正在启动 ARTEX 对抗迭代环境，请稍候...
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%\scripts\start-all.ps1" -ProjectRoot "%PROJECT_ROOT%" -WslDistro "DockerEngine"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%\scripts\start-all.ps1" -ProjectRoot "%PROJECT_ROOT%" -WslDistro "%WSL_DISTRO%"
 set "START_RESULT=%ERRORLEVEL%"
 if not "%START_RESULT%"=="0" (
   echo.

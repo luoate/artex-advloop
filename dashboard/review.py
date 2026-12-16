@@ -159,15 +159,30 @@ def reviewed_rows(path: Path, campaign_id: str, known_paths: set[str], stamp: st
     return _snapshot(path, campaign_id, frozenset(known_paths), stamp)[0]
 
 
-def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: int = 0, limit: int = 10,
-                route: str = "", query: str = "", category: str = "all", request_id: str = "",
-                payload_only: bool = False) -> dict:
-    stamp = revision(path)
-    rows, summary = _snapshot(path, campaign_id, frozenset(known_paths), stamp)
+def _status_key(row: dict) -> str:
+    return str(row["status"]) if row["status"] is not None else "none"
+
+
+def _matches_status(row: dict, status: str) -> bool:
+    if not status or status == "all":
+        return True
+    if status == "none":
+        return row["status"] is None
+    try:
+        wanted = int(status)
+    except ValueError:
+        return False
+    return row["status"] == wanted
+
+
+def _select_rows(rows: list[dict], *, route: str = "", query: str = "", category: str = "all",
+                 payload_only: bool = False, status: str = "") -> tuple[list[dict], list[str], list[str], dict, list[dict]]:
     # `payload_only` is the request-archive scope: normal page loads teach the
     # detector nothing here and only add noise to the list.
     visible = [row for row in rows if row["payload_present"]] if payload_only else rows
     routes = sorted({row["route"] or "unavailable" for row in visible})
+    statuses = sorted({_status_key(row) for row in visible},
+                      key=lambda value: (value == "none", int(value) if value.isdigit() else 0))
     needle = query.strip().casefold()
     filters = {
         "all": lambda row: True,
@@ -176,9 +191,12 @@ def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: 
         "pending": lambda row: row["request_label"] == "unknown",
         "eligible": lambda row: row["eligible"],
         "blocked": lambda row: row["gateway_action"] == "blocked",
+        "success": lambda row: row["truth_success"],
         "unresolved": lambda row: not row["identifiable"],
     }
-    scoped = [row for row in visible if (not route or (row["route"] or "unavailable") == route)
+    scoped = [row for row in visible
+              if (not route or (row["route"] or "unavailable") == route)
+              and _matches_status(row, status)
               and (not needle
                    or needle in row["request_id"].casefold()
                    or needle in (row["route"] or "").casefold()
@@ -190,6 +208,26 @@ def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: 
                    ))).casefold())]
     counts = {key: sum(test(row) for row in scoped) for key, test in filters.items()}
     selected = [row for row in scoped if filters[category](row)]
+    return visible, routes, statuses, counts, selected
+
+
+def reviewed_selection(path: Path, campaign_id: str, known_paths: set[str], *, route: str = "",
+                       query: str = "", category: str = "all", payload_only: bool = False,
+                       status: str = "") -> list[dict]:
+    """Every review row matching the current filters, across all pages."""
+    stamp = revision(path)
+    rows, _ = _snapshot(path, campaign_id, frozenset(known_paths), stamp)
+    return _select_rows(rows, route=route, query=query, category=category,
+                        payload_only=payload_only, status=status)[4]
+
+
+def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: int = 0, limit: int = 10,
+                route: str = "", query: str = "", category: str = "all", request_id: str = "",
+                payload_only: bool = False, status: str = "") -> dict:
+    stamp = revision(path)
+    rows, summary = _snapshot(path, campaign_id, frozenset(known_paths), stamp)
+    visible, routes, statuses, counts, selected = _select_rows(
+        rows, route=route, query=query, category=category, payload_only=payload_only, status=status)
     limit = max(1, min(100, limit))
     last = max(0, len(selected) - 1) // limit
     page = min(last, max(0, offset) // limit)
@@ -202,7 +240,8 @@ def review_page(path: Path, campaign_id: str, known_paths: set[str], *, offset: 
         page = index // limit
     offset = page * limit
     return {
-        "campaign_id": campaign_id, "revision": stamp, "summary": summary, "routes": routes,
+        "campaign_id": campaign_id, "revision": stamp, "summary": summary,
+        "routes": routes, "statuses": statuses,
         "scope_total": len(visible), "counts": counts, "matched": len(selected),
         "offset": offset, "limit": limit,
         "items": [{key: value for key, value in item.items() if not key.startswith("_")}

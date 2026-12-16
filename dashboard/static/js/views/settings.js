@@ -1,5 +1,5 @@
 import { api } from "../core/api.js";
-import { $, badge, buttonBusy, escapeHtml } from "../core/dom.js";
+import { $, badge, buttonBusy, escapeHtml, selectOptions } from "../core/dom.js";
 import { getState, refresh } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
@@ -11,6 +11,12 @@ let lastCatalogSig = "";
 let llmPinned = false;
 let llmSaving = false;
 let llmTesting = false;
+let llmProfiles = [];
+let llmProfilesLoaded = false;
+let llmProfilesLoading = false;
+let llmProfilesAttempted = false;
+let llmSelectedProfileId = "";
+let lastLLMConnected = false;
 const pendingLabActions = new Map();
 
 function stateData() {
@@ -164,62 +170,259 @@ function renderLabCandidates(state) {
   }).join("");
 }
 
+function llmProfileStatus(message, { error = false, loading = false } = {}) {
+  const node = $("llmProfileStatus");
+  node.textContent = message;
+  node.classList.toggle("text-error", error);
+  node.classList.toggle("loading-message", loading);
+}
+
+function selectedLLMProfile() {
+  return llmProfiles.find(profile => String(profile.id) === String(llmSelectedProfileId)) || null;
+}
+
+function renderLLMProfileControls(state) {
+  const connected = Boolean(state?.artex?.connected);
+  const busy = llmProfilesLoading || llmSaving || llmTesting;
+  selectOptions($("llmProfileSelect"), [
+    { id: "", title: "选择配置，或新建配置" },
+    ...llmProfiles.map(profile => ({
+      id: String(profile.id),
+      title: `${profile.name} · ${profile.provider} / ${profile.model}${profile.is_default ? " · 当前使用" : ""}`,
+    })),
+  ], "暂无已保存配置");
+  $("llmProfileSelect").value = llmSelectedProfileId;
+  $("llmProfileSelect").disabled = !connected || busy || !llmProfiles.length;
+  $("llmNew").disabled = !connected || busy;
+  $("llmProfileReload").disabled = !connected || llmProfilesLoading;
+
+  const selected = selectedLLMProfile();
+  $("llmActivate").hidden = !selected || selected.is_default;
+  $("llmActivate").disabled = !connected || busy || !selected?.key_set;
+  for (const id of ["llmName", "llmProvider", "llmModel", "llmBase", "llmKey", "llmEffort", "llmThinking",
+    "llmContextWindow", "llmMaxTokens", "llmMaxTokensField", "llmStreaming", "llmRatePerSecond",
+    "llmRatePerMinute", "llmPriority", "llmSessionHeaderKey", "llmProxy", "llmPoolExclude"]) {
+    $(id).disabled = !connected || busy;
+  }
+  $("llmSave").disabled = !connected || busy;
+  $("llmTest").disabled = !connected || busy;
+  $("llmKey").placeholder = selected?.key_set
+    ? `留空保留已存密钥${selected.api_key_hint ? "（" + selected.api_key_hint + "）" : ""}`
+    : "输入 API Key";
+  $("llmProxy").placeholder = selected?.proxy_set
+    ? "已保存代理；留空保留，输入新值覆盖"
+    : "http://127.0.0.1:7890 或 socks5://...";
+}
+
+function fillLLMProfile(profile) {
+  $("llmName").value = profile.name || "";
+  $("llmProvider").value = profile.provider || "anthropic";
+  $("llmModel").value = profile.model || "";
+  $("llmBase").value = profile.base_url || "";
+  $("llmEffort").value = profile.reasoning_effort || "";
+  $("llmThinking").value = profile.thinking_type || "";
+  $("llmContextWindow").value = Number(profile.context_window_k || 0);
+  $("llmMaxTokens").value = Number(profile.max_tokens || 0);
+  $("llmMaxTokensField").value = profile.max_tokens_field || "";
+  $("llmStreaming").value = profile.streaming === false ? "false" : "true";
+  $("llmRatePerSecond").value = Number(profile.rate_per_second || 0);
+  $("llmRatePerMinute").value = Number(profile.rate_per_minute || 0);
+  $("llmPriority").value = Number(profile.priority || 0);
+  $("llmSessionHeaderKey").value = profile.session_header_key || "";
+  $("llmProxy").value = "";
+  $("llmPoolExclude").checked = Boolean(profile.pool_exclude);
+  $("llmKey").value = "";
+}
+
+function selectLLMProfile(profileId) {
+  const profile = llmProfiles.find(item => String(item.id) === String(profileId));
+  llmSelectedProfileId = profile ? String(profile.id) : "";
+  llmPinned = true;
+  if (profile) fillLLMProfile(profile);
+  renderLLMProfileControls(stateData());
+  llmProfileStatus(profile
+    ? profile.is_default ? "这是当前正在使用的配置。" : "配置已载入；保存修改不会自动切换正在使用的配置。"
+    : "新配置尚未保存。保存后可随时切换为当前配置。");
+}
+
+async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
+  if (llmProfilesLoading) return;
+  if (!stateData()?.artex?.connected) {
+    llmProfileStatus("连接 ARTEX 后才能读取和切换已保存配置。");
+    return;
+  }
+  llmProfilesLoading = true;
+  llmProfilesAttempted = true;
+  const restoreButton = button ? buttonBusy(button, "读取中…") : () => {};
+  llmProfileStatus("正在读取 ARTEX 中已保存的配置…", { loading: true });
+  renderLLMProfileControls(stateData());
+  try {
+    const response = await api("/api/artex/llm/profiles");
+    llmProfiles = Array.isArray(response.profiles) ? response.profiles : [];
+    llmProfilesLoaded = true;
+    const preferred = selectedId == null ? llmSelectedProfileId : String(selectedId);
+    const shouldFill = selectedId != null || !llmPinned || !preferred;
+    let profile = llmProfiles.find(item => String(item.id) === preferred);
+    if (!profile && !llmPinned) profile = llmProfiles.find(item => item.is_default);
+    if (profile) {
+      llmSelectedProfileId = String(profile.id);
+      if (shouldFill) {
+        fillLLMProfile(profile);
+        llmPinned = true;
+      }
+    } else if (preferred && !llmProfiles.some(item => String(item.id) === preferred)) {
+      llmSelectedProfileId = "";
+    }
+    llmProfileStatus(llmProfiles.length
+      ? `已读取 ${llmProfiles.length} 条配置。${llmProfiles.some(item => item.is_default) ? "标记“当前使用”的配置正在驱动 ARTEX。" : "尚未设置当前配置。"}`
+      : "暂无已保存配置。填写名称、模型和 API Key 后保存即可添加。");
+  } catch (cause) {
+    llmProfilesLoaded = false;
+    llmProfileStatus("读取配置列表失败 · " + cause.message, { error: true });
+    if (button) toast(cause.message);
+  } finally {
+    llmProfilesLoading = false;
+    restoreButton();
+    renderLLMProfileControls(stateData());
+  }
+}
+
 function renderLLM(state) {
   const artex = state.artex || {};
   const llm = artex.llm || {};
   const connected = Boolean(artex.connected);
   const cached = llm.cached === true;
+  if (connected !== lastLLMConnected) {
+    lastLLMConnected = connected;
+    llmProfilesLoaded = false;
+    llmProfilesAttempted = false;
+  }
 
   if (connected) {
     badge("llmTag", llm.configured ? "已配置" : "未配置", llm.configured ? "ok" : "warn");
   } else {
     badge("llmTag", cached ? "缓存配置" : "待连接", cached ? "warn" : "");
   }
-  $("llmSave").disabled = !connected || llmSaving || llmTesting;
-  $("llmTest").disabled = !connected || llmSaving || llmTesting;
 
-  if ((llm.configured || cached) && !llmPinned) {
+  if ((llm.configured || cached) && !llmPinned && !llmSelectedProfileId) {
+    $("llmName").value = llm.model ? `${llm.provider || "LLM"} ${llm.model}` : "";
     $("llmModel").value = llm.model || "";
     $("llmProvider").value = llm.provider || "anthropic";
     $("llmBase").value = llm.base_url || "";
     $("llmEffort").value = llm.reasoning_effort || "";
     $("llmThinking").value = llm.thinking_type || "";
+    $("llmContextWindow").value = Number(llm.context_window_k || 0);
+    $("llmRatePerSecond").value = Number(llm.rate_per_second || 0);
+    $("llmRatePerMinute").value = Number(llm.rate_per_minute || 0);
+    $("llmProxy").value = "";
   }
 
   if (!connected) {
     $("llmHint").innerHTML = cached
-      ? `ARTEX 当前未连接，显示上次同步的配置：<code>${escapeHtml(llm.provider || "")} / ${escapeHtml(llm.model || "")}</code>。恢复连接后可修改。`
-      : "等待 ARTEX 自动连接；连接后会显示当前模型配置。";
+      ? `ARTEX 当前未连接，显示上次同步的配置：<code>${escapeHtml(llm.provider || "")} / ${escapeHtml(llm.model || "")}</code>。恢复连接后可管理配置。`
+      : "等待 ARTEX 自动连接；连接后可管理多条模型配置。";
+    if (llmProfiles.length) llmProfileStatus("ARTEX 未连接，显示上次读取的配置列表；连接后可切换。");
+    renderLLMProfileControls(state);
     return;
   }
   $("llmHint").innerHTML = llm.configured
     ? `当前：<code>${escapeHtml(llm.provider)} / ${escapeHtml(llm.model)}</code>` +
       (llm.key_set ? "，密钥已保存" : "，密钥未设置") +
       `，思考：${escapeHtml(llm.reasoning_effort || "默认")}`
-    : "配置后 ARTEX 引擎才会开始执行任务。<br>Base URL 可只填主机（如 <code>http://192.168.38.36</code>），会自动补 <code>/v1</code>。";
+    : "配置保存在 ARTEX 的配置库；切换配置会立即应用。Base URL 可只填主机（如 <code>http://192.168.38.36</code>），会自动补 <code>/v1</code>。";
+  renderLLMProfileControls(state);
+  if (!llmProfilesLoaded && !llmProfilesLoading && !llmProfilesAttempted) void loadLLMProfiles();
 }
 
 function llmPayload() {
   return {
     provider: $("llmProvider").value,
-    model: $("llmModel").value,
-    base_url: $("llmBase").value,
+    model: $("llmModel").value.trim(),
+    base_url: $("llmBase").value.trim(),
     api_key: $("llmKey").value,
     reasoning_effort: $("llmEffort").value,
     thinking_type: $("llmThinking").value,
+    context_window_k: Number($("llmContextWindow").value || 0),
+    max_tokens: Number($("llmMaxTokens").value || 0),
+    max_tokens_field: $("llmMaxTokensField").value,
+    streaming: $("llmStreaming").value === "true",
+    rate_per_second: Number($("llmRatePerSecond").value || 0),
+    rate_per_minute: Number($("llmRatePerMinute").value || 0),
+    priority: Number($("llmPriority").value || 0),
+    session_header_key: $("llmSessionHeaderKey").value.trim(),
+    pool_exclude: $("llmPoolExclude").checked,
+    proxy: $("llmProxy").value.trim(),
   };
+}
+
+function newLLMProfile() {
+  llmSelectedProfileId = "";
+  llmPinned = true;
+  $("llmName").value = "";
+  $("llmProvider").value = "anthropic";
+  $("llmModel").value = "";
+  $("llmBase").value = "";
+  $("llmKey").value = "";
+  $("llmEffort").value = "medium";
+  $("llmThinking").value = "";
+  $("llmContextWindow").value = 0;
+  $("llmMaxTokens").value = 0;
+  $("llmMaxTokensField").value = "";
+  $("llmStreaming").value = "true";
+  $("llmRatePerSecond").value = 0;
+  $("llmRatePerMinute").value = 0;
+  $("llmPriority").value = 0;
+  $("llmSessionHeaderKey").value = "";
+  $("llmProxy").value = "";
+  $("llmPoolExclude").checked = false;
+  renderLLMProfileControls(stateData());
+  llmProfileStatus("新配置尚未保存。填写名称、模型和 API Key 后保存。");
 }
 
 async function saveLLM() {
   if (llmSaving || llmTesting) return;
+  const payload = llmPayload();
+  payload.id = llmSelectedProfileId ? Number(llmSelectedProfileId) : 0;
+  payload.name = $("llmName").value.trim();
+  if (!payload.name || !payload.model) {
+    toast("请填写配置名称和模型名称。");
+    return;
+  }
+  if (!payload.id && !payload.api_key.trim()) {
+    toast("新配置需要填写 API Key。");
+    return;
+  }
   llmSaving = true;
   const restoreButton = buttonBusy($("llmSave"), "保存中…");
   try {
-    await api("/api/artex/llm", { method: "POST", body: JSON.stringify(llmPayload()) });
+    const result = await api("/api/artex/llm/profiles", { method: "POST", body: JSON.stringify(payload) });
     $("llmKey").value = "";
-    llmPinned = false;
-    toast("LLM 配置已保存", true);
+    await loadLLMProfiles({ selectedId: result.id });
+    toast("LLM 配置已保存；可通过配置列表切换", true);
     await refresh();
+  } catch (cause) {
+    toast(cause.message);
+  } finally {
+    llmSaving = false;
+    restoreButton();
+    renderLLM(stateData());
+  }
+}
+
+async function activateLLMProfile() {
+  if (llmSaving || llmTesting) return;
+  const profile = selectedLLMProfile();
+  if (!profile || profile.is_default || !profile.key_set) return;
+  llmSaving = true;
+  const restoreButton = buttonBusy($("llmActivate"), "切换中…");
+  try {
+    await api("/api/artex/llm/profiles/active", {
+      method: "POST",
+      body: JSON.stringify({ id: Number(profile.id) }),
+    });
+    await loadLLMProfiles({ selectedId: profile.id });
+    await refresh();
+    toast(`已切换到「${profile.name}」`, true);
   } catch (cause) {
     toast(cause.message);
   } finally {
@@ -231,13 +434,19 @@ async function saveLLM() {
 
 async function testLLM() {
   if (llmSaving || llmTesting) return;
+  const payload = llmPayload();
+  const profile = selectedLLMProfile();
+  if (!payload.api_key.trim() && !profile?.key_set) {
+    toast("请填写 API Key，或选择已保存密钥的配置。");
+    return;
+  }
+  if (profile) payload.profile_id = Number(profile.id);
   llmTesting = true;
-  const button = $("llmTest");
-  const restoreButton = buttonBusy(button, "测试中…");
+  const restoreButton = buttonBusy($("llmTest"), "测试中…");
   try {
     const result = await api("/api/artex/llm/test", {
       method: "POST",
-      body: JSON.stringify(llmPayload()),
+      body: JSON.stringify(payload),
     });
     const ok = !(result.ok === false || result.success === false || result.error);
     toast(ok ? "连接测试通过" : "测试失败: " + (result.error || result.message || JSON.stringify(result)), ok);
@@ -260,12 +469,20 @@ function render(state) {
 export function init() {
   $("llmSave").addEventListener("click", saveLLM);
   $("llmTest").addEventListener("click", testLLM);
-  for (const field of ["llmModel", "llmBase", "llmKey"]) {
+  $("llmActivate").addEventListener("click", activateLLMProfile);
+  $("llmNew").addEventListener("click", newLLMProfile);
+  $("llmProfileReload").addEventListener("click", event => loadLLMProfiles({ button: event.currentTarget }));
+  $("llmProfileSelect").addEventListener("change", event => {
+    if (event.currentTarget.value) selectLLMProfile(event.currentTarget.value);
+    else newLLMProfile();
+  });
+  for (const field of ["llmName", "llmModel", "llmBase", "llmKey", "llmContextWindow", "llmMaxTokens",
+    "llmRatePerSecond", "llmRatePerMinute", "llmPriority", "llmSessionHeaderKey", "llmProxy"]) {
     document.addEventListener("input", (event) => {
       if (event.target?.id === field) llmPinned = true;
     });
   }
-  for (const field of ["llmProvider", "llmEffort", "llmThinking"]) {
+  for (const field of ["llmProvider", "llmEffort", "llmThinking", "llmMaxTokensField", "llmStreaming", "llmPoolExclude"]) {
     document.addEventListener("change", (event) => {
       if (event.target?.id === field) llmPinned = true;
     });

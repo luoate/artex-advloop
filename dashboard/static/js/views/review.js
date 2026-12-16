@@ -2,11 +2,13 @@ import { api } from "../core/api.js";
 import { $, badge, buttonBusy, count, el, selectOptions, text } from "../core/dom.js";
 import { archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
 import { getState } from "../core/store.js";
+import { toast } from "../core/toast.js";
 
 const categories = {
   all: "全部",
   undetected: "未检出",
   detected: "已检出",
+  success: "攻击成功",
   pending: "待标注",
   eligible: "可评分",
   unresolved: "标识异常",
@@ -15,6 +17,13 @@ const actions = { blocked: "已阻断", forwarded: "已放行", forward_error: "
 const evidenceNames = {
   query_struct_diff: "结构变化", time_based: "耗时异常", error_based: "错误信号",
   canary_exfil: "测试标记", side_effect: "写入迹象",
+};
+const evidenceNotes = {
+  query_struct_diff: "数据库日志中实际执行的 SQL 与正常基线请求不同，攻击者输入进入了 SQL 结构。",
+  time_based: "响应耗时明显高于基线，时间盲注生效。",
+  error_based: "响应包含数据库错误特征。",
+  canary_exfil: "响应或数据库日志中出现了预设的测试标记。",
+  side_effect: "数据库执行了基线之外的写操作。",
 };
 const sources = { human_review: "人工复核", curated_case: "预标注用例" };
 const outcomes = { success: "有证据确认成功", failure: "有证据确认未成功", unknown: "待核验", not_observed: "未观测" };
@@ -25,6 +34,7 @@ let revision = "";
 let category = "all";
 let query = "";
 let route = "";
+let status = "";
 let offset = 0;
 let limit = 10;
 let payloadOnly = true;
@@ -32,6 +42,8 @@ let selection = "";
 let result = null;
 let timer;
 let controller;
+let detailController;
+let detailKey = "";
 let initialized = false;
 
 function eligibleText(row) {
@@ -60,6 +72,9 @@ function pair(label, value) {
 }
 
 function showMessage(message, error = false, noArchive = false) {
+  detailController?.abort();
+  detailKey = "";
+  $("traceTraffic").hidden = true;
   $("archiveContent").hidden = true;
   $("sampleBody").replaceChildren();
   $("traceDetails").replaceChildren();
@@ -71,6 +86,112 @@ function showMessage(message, error = false, noArchive = false) {
   text("sampleHint", message);
   $("sampleHint").classList.toggle("loading-message", !error && message.startsWith("正在"));
   badge("sampleTag", error ? "读取失败" : noArchive ? "暂无记录" : "加载中", error ? "bad" : "");
+}
+
+function headersText(headers) {
+  if (!headers || typeof headers !== "object") return "";
+  return Object.entries(headers).map(([key, value]) =>
+    key + ": " + (Array.isArray(value) ? value.join(", ") : value)).join("\n");
+}
+
+function requestMessageText(request) {
+  const requestLine = [request?.method || "", request?.url || request?.path || ""].filter(Boolean).join(" ");
+  const head = [requestLine, headersText(request?.headers)].filter(Boolean).join("\n");
+  return head + "\n\n" + (request?.body_text || "（无请求体）");
+}
+
+function responseMessageText(response) {
+  if (!response) return "（无响应报文：请求被网关阻断或未到达服务端）";
+  const head = ["HTTP " + (response.status ?? "—"), headersText(response.headers)].filter(Boolean).join("\n");
+  return head + "\n\n" + (response.body_text || "（无响应体）");
+}
+
+function appendSql(target, sql, highlight) {
+  target.replaceChildren();
+  const needle = highlight || "";
+  const index = needle && sql ? sql.indexOf(needle) : -1;
+  if (index < 0) {
+    target.textContent = sql || "";
+    return;
+  }
+  const mark = el("mark", needle);
+  target.append(sql.slice(0, index), mark, sql.slice(index + needle.length));
+}
+
+function renderTruth(detail) {
+  const truth = detail.ground_truth && typeof detail.ground_truth === "object" ? detail.ground_truth : null;
+  const before = truth?.query_before || "";
+  const after = truth?.query_after || "";
+  const queries = Array.isArray(truth?.queries) ? truth.queries : [];
+  const evidence = (detail.success_evidence || []).map(key => evidenceNames[key] || key);
+  if (!truth || (!before && !after && !queries.length)) {
+    $("traceTruth").hidden = true;
+    return;
+  }
+  $("traceTruth").hidden = false;
+  const notes = (detail.success_evidence || []).map(key => evidenceNotes[key]).filter(Boolean);
+  text("traceTruthNote", detail.attack_success
+    ? "服务端真值确认：数据库实际执行了被攻击者改写后的 SQL。" + (notes.join(" "))
+    : notes.join(" ") || "未记录可核验的数据库证据。");
+  appendSql($("traceSqlBefore"), before || "（未记录基线）");
+  appendSql($("traceSqlAfter"), after || "（未记录执行语句）", detail.payload?.raw || "");
+  $("traceQueriesBlock").hidden = queries.length <= 1;
+  text("traceQueriesText", queries.join("\n"));
+}
+
+function renderTraffic(detail) {
+  $("traceTraffic").hidden = false;
+  const success = detail.attack_success === true;
+  badge("traceSuccessTag", success ? "攻击成功" : "未确认成功", success ? "ok" : "");
+  $("traceTrafficStatus").hidden = true;
+  text("traceTrafficStatus", "");
+  const evidence = (detail.success_evidence || []).map(key => evidenceNames[key] || key);
+  const response = detail.response;
+  const meta = [
+    ...pair("成功标志", success ? "攻击成功（服务端真值确认）" : "未确认成功"),
+    ...pair("成功依据", evidence.length ? evidence.join("、") : "—"),
+    ...pair("置信度", detail.success_confidence || "—"),
+    ...pair("请求", [detail.request?.method, detail.request?.url || detail.request?.path].filter(Boolean).join(" ") || "—"),
+    ...pair("响应状态", response ? "HTTP " + response.status : "无响应"),
+  ];
+  if (response) {
+    if (Number.isFinite(response.duration_ms)) meta.push(...pair("响应耗时", response.duration_ms + " ms"));
+    if (Number.isFinite(response.body_len)) meta.push(...pair("响应体长度", response.body_len + " 字节"));
+  }
+  $("traceTrafficMeta").replaceChildren(...meta);
+  renderTruth(detail);
+  text("traceRequestText", requestMessageText(detail.request));
+  text("traceResponseText", responseMessageText(response));
+}
+
+async function loadTraffic(row) {
+  detailController?.abort();
+  const active = new AbortController();
+  detailController = active;
+  const key = campaignId + "/" + row.request_id;
+  detailKey = key;
+  $("traceTraffic").hidden = false;
+  badge("traceSuccessTag", "读取中", "");
+  $("traceTrafficStatus").hidden = false;
+  text("traceTrafficStatus", "正在读取请求/响应报文…");
+  $("traceTrafficMeta").replaceChildren();
+  $("traceTruth").hidden = true;
+  $("traceSqlBefore").textContent = "";
+  $("traceSqlAfter").textContent = "";
+  text("traceRequestText", "");
+  text("traceResponseText", "");
+  try {
+    const detail = await api("/api/campaigns/" + encodeURIComponent(campaignId) +
+      "/samples/" + encodeURIComponent(row.request_id),
+      { signal: AbortSignal.any([active.signal, AbortSignal.timeout(15000)]) });
+    if (detailKey !== key) return;
+    renderTraffic(detail);
+  } catch (error) {
+    if (detailKey !== key || error.name === "AbortError") return;
+    $("traceTrafficStatus").hidden = false;
+    text("traceTrafficStatus", "读取报文明细失败 · " + error.message);
+    badge("traceSuccessTag", "读取失败", "bad");
+  }
 }
 
 function renderDetail(row) {
@@ -137,11 +258,12 @@ function renderDetail(row) {
   text("annotationStatus", row.decisions?.length
     ? "最近一次标注为 " + labelOf(row) + "，再次保存会追加新版本。"
     : "此请求尚无人工标注记录。");
+  loadTraffic(row);
 }
 
 function renderPage() {
   if (!result) return;
-  const { summary, matched, items, routes, counts } = result;
+  const { summary, matched, items, routes, statuses = [], counts } = result;
   if (!summary.present) {
     showMessage("本轮尚无归档文件。", false, true);
     return;
@@ -150,6 +272,10 @@ function renderPage() {
     ...routes.map(id => ({ id, title: id === "unavailable" ? "路由未记录" : id }))]);
   $("traceRoute").value = route;
   $("traceRoute").disabled = !route && routes.length < 2;
+  selectOptions($("traceStatus"), [{ id: "", title: "全部状态码" },
+    ...statuses.map(value => ({ id: value, title: value === "none" ? "无响应（阻断/未到达）" : "HTTP " + value }))]);
+  $("traceStatus").value = status;
+  $("traceStatus").disabled = !status && statuses.length < 2;
   $("sampleFilters").replaceChildren(...Object.entries(categories).map(([key, name]) => {
     const button = el("button", name, "sample-filter");
     button.type = "button";
@@ -194,7 +320,8 @@ function renderPage() {
     const server = serverOutcome(row);
     const serverCell = el("td", resultLabels[server] || "待核验", server === "success" ? "result-success" : "");
     tr.append(title);
-    for (const value of [labelOf(row), verdict(row), actions[row.gateway_action]]) {
+    const actionText = actions[row.gateway_action] + (row.status ? " · HTTP " + row.status : "");
+    for (const value of [labelOf(row), verdict(row), actionText]) {
       tr.append(el("td", value));
     }
     tr.append(serverCell, el("td", eligibleText(row)));
@@ -229,7 +356,7 @@ async function load() {
   controller = active;
   showMessage("正在读取归档…");
   const params = new URLSearchParams({
-    category, q: query, route, offset, limit, payload_only: payloadOnly ? "1" : "0",
+    category, q: query, route, status, offset, limit, payload_only: payloadOnly ? "1" : "0",
   });
   if (selection) params.set("request_id", selection);
   try {
@@ -257,7 +384,44 @@ function changePage(next = 0) {
   load();
 }
 
+async function exportSamples() {
+  if (!campaignId) {
+    toast("请先选择一轮实验。");
+    return;
+  }
+  const button = $("exportSamples");
+  const restoreButton = buttonBusy(button, "导出中…");
+  const params = new URLSearchParams({
+    category, q: query, route, status, payload_only: payloadOnly ? "1" : "0",
+  });
+  try {
+    const response = await fetch("/api/campaigns/" + encodeURIComponent(campaignId) + "/export?" + params);
+    if (!response.ok) {
+      let detail = "HTTP " + response.status;
+      try {
+        const body = await response.json();
+        if (body?.detail) detail = body.detail;
+      } catch {}
+      throw new Error(detail);
+    }
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = campaignId + "-" + category + "-samples.jsonl";
+    link.click();
+    URL.revokeObjectURL(link.href);
+    const total = response.headers.get("X-Export-Count") || "0";
+    toast("已导出 " + total + " 条「" + (categories[category] || category) + "」样本" +
+      (payloadOnly ? "（仅含 Payload）" : ""), true);
+  } catch (cause) {
+    toast("导出失败 · " + cause.message);
+  } finally {
+    restoreButton();
+  }
+}
+
 function bind() {
+  $("exportSamples").addEventListener("click", exportSamples);
   $("sampleBody").addEventListener("click", event => {
     const btn = event.target.closest("button[data-trace-request]");
     if (!btn || btn.disabled || !result || btn.dataset.traceCampaign !== campaignId) return;
@@ -315,6 +479,7 @@ function bind() {
     changePage();
   });
   $("traceRoute").addEventListener("change", () => { route = $("traceRoute").value; changePage(); });
+  $("traceStatus").addEventListener("change", () => { status = $("traceStatus").value; changePage(); });
   $("sampleQuery").addEventListener("input", () => {
     clearTimeout(timer);
     controller?.abort();
@@ -352,11 +517,12 @@ export function mountReview(params = null) {
   const changedId = next !== campaignId;
   if (changedId) {
     category = "all";
-    route = query = selection = "";
+    route = status = query = selection = "";
     offset = 0;
     $("sampleQuery").value = "";
     $("sampleFilters").replaceChildren();
     selectOptions($("traceRoute"), [], "全部路由");
+    selectOptions($("traceStatus"), [], "全部状态码");
     if ($("samplePayloadOnly")) $("samplePayloadOnly").checked = payloadOnly;
   }
   if (params?.requestId) selection = params.requestId;
