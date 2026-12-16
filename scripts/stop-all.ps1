@@ -5,6 +5,8 @@
 )
 
 $ErrorActionPreference = "Continue"
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

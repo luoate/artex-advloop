@@ -70,6 +70,40 @@
 .artex-stats .stat .v { font-size: clamp(14px, 1.5vw, 19px); overflow-wrap: anywhere; }
 .artex-stats .stat .s { line-height: 1.35; overflow-wrap: anywhere; }
 .artex-panel #overviewArtexMessage { margin: 10px 0 0; }
+.artex-detail { margin-top: 12px; display: grid; gap: 10px; }
+.artex-task-head { padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.artex-task-title { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.artex-task-title strong { font-size: 12.5px; overflow-wrap: anywhere; }
+.artex-task-meta { margin-top: 4px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.artex-task-note { margin: 0; padding: 7px 9px; border: 1px solid #e7c9c9; border-radius: 7px; background: #fdf3f3; color: var(--bad); font-size: 11.5px; overflow-wrap: anywhere; }
+.artex-detail-grid { display: grid; grid-template-columns: minmax(0,.92fr) minmax(0,1.08fr); gap: 10px; align-items: start; }
+.artex-detail-col { display: grid; gap: 10px; min-width: 0; }
+.artex-block { min-width: 0; padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: #fbfcff; }
+.artex-block h4 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 7px; font-size: 12px; }
+.artex-block h4 .muted { font-weight: 400; font-size: 11px; }
+.artex-empty { margin: 0; color: var(--muted); font-size: 11px; }
+.artex-goals, .artex-activity { list-style: none; margin: 0; padding: 0 2px 0 0; max-height: 190px; overflow: auto; }
+.artex-goals { display: grid; gap: 5px; }
+.artex-goal { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 6px; align-items: start; font-size: 11.5px; line-height: 1.4; }
+.artex-goal .tag { white-space: nowrap; }
+.artex-goal-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.artex-findings { display: grid; gap: 7px; max-height: 190px; overflow: auto; }
+.artex-finding { padding: 7px 8px; border: 1px solid var(--line-soft); border-radius: 7px; background: var(--panel); }
+.artex-finding-head { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; line-height: 1.4; }
+.artex-finding-head strong { overflow-wrap: anywhere; }
+.artex-finding-summary { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.artex-activity { display: grid; gap: 6px; max-height: 380px; }
+.artex-event { display: grid; grid-template-columns: 58px minmax(0,1fr); gap: 2px 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line-soft); font-size: 11px; line-height: 1.4; }
+.artex-event:last-child { padding-bottom: 0; border-bottom: 0; }
+.artex-event-time { grid-row: span 2; color: var(--muted); font-size: 10.5px; }
+.artex-event-tag { color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+.artex-event-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.artex-event.is-error .artex-event-tag, .artex-event.is-error .artex-event-text { color: var(--bad); }
+.artex-constraints { font-size: 11.5px; }
+.artex-constraints summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.artex-constraint-body { display: grid; gap: 5px; margin-top: 7px; max-height: 180px; overflow: auto; }
+.artex-scope-item, .artex-constraint-item { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.artex-scope-item .muted { font-size: 11px; }
 .log-details summary { color: var(--accent); font-weight: 600; cursor: pointer; }
 .log-details[open] summary { margin-bottom: 8px; }
 .overview-graph-panel, .requests-panel, .history-panel { margin-top: 18px; }
@@ -274,6 +308,8 @@
   .llm-profile-toolbar { grid-template-columns: minmax(0, 1fr) auto; }
   .llm-profile-toolbar .field { grid-column: 1 / -1; }
   .artex-stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .artex-detail-grid { grid-template-columns: minmax(0,1fr); }
+  .artex-activity { max-height: 280px; }
 }
 @media (max-width: 1080px) {
   .settings-grid { grid-template-columns: minmax(0, 1fr); }

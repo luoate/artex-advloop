@@ -7,11 +7,8 @@ import { toast } from "../core/toast.js";
 const categories = {
   all: "全部",
   undetected: "未检出",
+  success: "成功注入",
   detected: "已检出",
-  success: "攻击成功",
-  pending: "待标注",
-  eligible: "可评分",
-  unresolved: "标识异常",
 };
 const actions = { blocked: "已阻断", forwarded: "已放行", forward_error: "转发失败", unknown: "待核验" };
 const evidenceNames = {
@@ -291,7 +288,8 @@ function renderPage() {
   $("archiveRetry").hidden = true;
   $("archiveContent").hidden = !items.length;
   if (!items.length) {
-    text("sampleHint", (result.scope_total ?? 0) ? "当前筛选没有匹配请求。" : "该轮没有带有效 Payload 的请求。");
+    text("sampleHint", (result.scope_total ?? 0) ? "当前筛选没有匹配请求。"
+      : payloadOnly ? "该轮没有带有效 Payload 的请求。" : "该轮没有归档请求。");
     return;
   }
   const chosen = selection ? items.find(r => r.identifiable && r.request_id === selection) : items.find(r => r.identifiable);
@@ -458,9 +456,6 @@ function bind() {
         if (item?.campaign_id === campaignId) item.review_revision = saved.revision;
       }
       revision = JSON.stringify([campaignId, saved.revision]);
-      // A newly labeled request no longer matches the pending filter. Keep the
-      // request selected by switching to all before reloading its detail.
-      if (category === "pending") category = "all";
       $("annotationReference").value = "";
       result = null;
       await load();

@@ -137,3 +137,89 @@ def test_add_goal_posts_human_goal():
     client.add_goal("42", "继续测试", vulnclass="sqli")
     assert seen["path"] == "/api/tasks/42/goals"
     assert seen["body"] == {"text": "继续测试", "vulnclass": "sqli"}
+
+
+def test_task_detail_curates_task_activity_and_sections():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer tok"
+        path = request.url.path
+        if path == "/api/tasks/13":
+            return httpx.Response(200, json={
+                "id": "13", "name": "n", "status": "timeout",
+                "goal": "x" * 5000, "run_seconds": 961,
+                "findings": {"high": 0},
+            })
+        if path == "/api/tasks/13/goals":
+            return httpx.Response(200, json={"goals": [
+                {"id": "2", "state": "open", "text": "b" * 500, "extra": "drop"},
+            ]})
+        if path == "/api/exploration/intents":
+            assert request.url.params["task"] == "13"
+            return httpx.Response(200, json=[
+                {"id": "86", "state": "open", "type": "intent", "payload": "hidden"},
+            ])
+        if path == "/api/exploration/activity":
+            assert request.url.params["task"] == "13"
+            assert request.url.params["limit"] == "500"
+            assert "since" not in request.url.params
+            return httpx.Response(200, json={"items": [
+                {"seq": "5", "kind": "usage", "summary": ""},
+                {"seq": "2", "kind": "tool_use", "tool": "Bash", "summary": "B" * 900, "is_error": False},
+                {"seq": "4", "kind": "result", "summary": "done", "is_error": True},
+                {"seq": "1", "kind": "round", "summary": "r0"},
+                {"seq": "3", "kind": "text", "summary": "t"},
+            ]})
+        if path == "/api/tasks/13/coverage":
+            return httpx.Response(200, json={"enabled": True, "tested": 1, "denominator": 1, "pct": 1})
+        if path == "/api/tasks/13/scope":
+            return httpx.Response(200, json={"scope": [{"id": 37, "kind": "ip", "net": "10.0.0.1/32"}]})
+        if path == "/api/tasks/13/constraints":
+            return httpx.Response(404, json={"error": "no constraints"})
+        if path == "/api/exploration/findings":
+            assert request.url.params["task"] == "13"
+            return httpx.Response(200, json=[{
+                "id": "84", "name": "SQLi", "severity": "high",
+                "evidence": "huge", "summary": "s" * 1500,
+            }])
+        raise AssertionError(request.url)
+
+    client = _client(handler)
+    client._token = "tok"
+    detail = client.task_detail("13", activity_limit=3)
+    assert detail["task_id"] == "13"
+    assert detail["task"]["status"] == "timeout"
+    assert "goal" not in detail["task"]
+    assert detail["goals"][0]["text"].endswith("…") and len(detail["goals"][0]["text"]) == 400
+    assert "extra" not in detail["goals"][0]
+    assert detail["intents"] == [{
+        "id": "86", "state": "open", "type": "intent", "origin": "", "priority": None, "ts": "",
+    }]
+    assert [item["seq"] for item in detail["activity"]] == ["4", "3", "2"]
+    assert detail["activity"][0]["is_error"] is True
+    assert detail["activity"][-1]["summary"].endswith("…")
+    assert len(detail["activity"][-1]["summary"]) == 800
+    assert detail["coverage"]["pct"] == 1
+    assert detail["scope"][0]["net"] == "10.0.0.1/32"
+    assert detail["constraints"] == []
+    assert detail["findings"][0]["name"] == "SQLi"
+    assert "evidence" not in detail["findings"][0]
+    assert len(detail["findings"][0]["summary"]) == 1200
+
+
+def test_recent_activity_paginates_with_cursor(monkeypatch):
+    client = _client(lambda request: httpx.Response(200, json={}))
+    calls = []
+
+    def fake(task_id, *, limit=80, since=0):
+        calls.append((limit, since))
+        if since == 0:
+            return [{"seq": str(i), "kind": "text"} for i in range(1, 501)]
+        if since == 500:
+            return [{"seq": "501", "kind": "result"}]
+        return []
+
+    monkeypatch.setattr(client, "exploration_activity", fake)
+    recent = client._recent_activity("1", keep=10)
+    assert calls == [(500, 0), (500, 500)]
+    assert len(recent) == 10
+    assert recent[-1]["seq"] == "501"

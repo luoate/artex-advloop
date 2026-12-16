@@ -265,7 +265,15 @@ def _load_profile(root: Path, profile_id: str = "") -> dict:
     return select_profile(profiles, selected_id, default_id)
 
 
+def _ensure_utf8_stdout() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdout()
     parser = argparse.ArgumentParser(prog="python -m gateway.detector.runtime", description="Model service runtime controller")
     parser.add_argument("command", choices=("start", "stop", "status", "stop-all"))
     parser.add_argument("profile", nargs="?", default="")

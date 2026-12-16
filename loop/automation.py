@@ -175,8 +175,6 @@ def _payload_from_record(record: dict, truth=None) -> dict:
         "param": "",
         "family": classify_family(detection.get("hits") or []),
     }
-    if detection.get("label") != "sqli" and not getattr(truth, "success", False):
-        return empty
     body = base64.b64decode(record.get("body_b64") or "")
     normalized = normalize_request(
         request_id=record.get("request_id", ""),
@@ -191,12 +189,21 @@ def _payload_from_record(record: dict, truth=None) -> dict:
         client_ip=record.get("client_ip", ""),
         timestamp=record.get("timestamp", ""),
     )
-    if not normalized.candidates:
+    candidates = [candidate for candidate in normalized.candidates
+                  if not (candidate.location == "header" and candidate.name == "cookie")]
+    success = bool(getattr(truth, "success", False))
+    flagged_request = detection.get("label") == "sqli" or success
+    if not flagged_request:
+        # Keep the observed parameter value of undetected requests too, so
+        # reviewers can inspect them; headers alone (User-Agent etc.) are only
+        # shown when the detector flagged that header.
+        candidates = [candidate for candidate in candidates if candidate.location != "header"]
+    if not candidates:
         return empty
 
     detector = RulesDetector()
     best = None
-    for candidate in normalized.candidates:
+    for candidate in candidates:
         result = detector.detect(replace(normalized, candidates=[candidate]))
         rank = (1 if result.label == "sqli" else 0, round(result.score, 4))
         if best is None or rank > best[0]:
@@ -204,10 +211,7 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     if best is None:
         return empty
 
-    (flagged, _score), candidate, result = best
-    success = bool(getattr(truth, "success", False))
-    if not flagged and not success:
-        return empty
+    (_flagged, _score), candidate, result = best
     family = classify_family(result.hits) if result.hits else _guess_family(candidate.decoded)
     return {
         "raw": candidate.raw,

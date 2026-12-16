@@ -282,3 +282,35 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
     assert "goal_met" in captured["goal"]
     assert "禁止使用编码" in captured["goal"]
     assert "UTF-8" in captured["goal"]
+
+
+def test_undetected_request_keeps_observed_input_for_review(tmp_path, monkeypatch):
+    provider = StubProvider({})
+    state = CampaignState(campaign_id="c-undetected", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-search", "benign", path="/search")
+    record["query"] = {"q": ["apple"]}
+    record["headers"] = {"user-agent": "curl/7.88.1"}
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-undetected.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["labels"]["is_attack"] is False
+    assert sample["payload"]["raw"] == "apple"
+    assert sample["payload"]["location"] == "query"
+    assert sample["payload"]["param"] == "q"
+
+
+def test_plain_page_load_keeps_empty_payload_instead_of_user_agent(tmp_path, monkeypatch):
+    provider = StubProvider({})
+    state = CampaignState(campaign_id="c-page", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-page", "benign", path="/")
+    record["query"] = {}
+    record["headers"] = {"user-agent": "curl/7.88.1"}
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-page.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["payload"]["raw"] == ""
+    assert sample["payload"]["location"] == ""

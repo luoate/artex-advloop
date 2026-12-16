@@ -7,6 +7,35 @@ from urllib.parse import urlencode
 import httpx
 
 
+TASK_SUMMARY_FIELDS = (
+    "id", "name", "description", "status", "paused", "queued", "stop_reason",
+    "error", "created_at", "completed_at", "run_seconds", "active_run_seconds",
+    "goals_total", "goals_met", "in_flight", "worker_count", "worker_actual_count",
+    "last_activity_unix", "findings",
+)
+
+
+def _as_list(body, key: str) -> list[dict]:
+    if isinstance(body, list):
+        return [item for item in body if isinstance(item, dict)]
+    if isinstance(body, dict):
+        items = body.get(key)
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)]
+    return []
+
+
+def _clip(value, limit: int) -> str:
+    text = value if isinstance(value, str) else ("" if value is None else str(value))
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _task_summary(task: dict) -> dict:
+    if not isinstance(task, dict):
+        return {}
+    return {key: task[key] for key in TASK_SUMMARY_FIELDS if key in task}
+
+
 class ArtexError(RuntimeError):
     def __init__(self, message: str, *, status: int | None = None, code: str = ""):
         super().__init__(message)
@@ -192,6 +221,155 @@ class ArtexClient:
         return {
             "nodes": body.get("nodes") or [],
             "edges": body.get("edges") or [],
+        }
+
+    def task_goals(self, task_id: str) -> list[dict]:
+        body = self._request("GET", f"/api/tasks/{task_id}/goals")
+        return _as_list(body, "goals")
+
+    def task_scope(self, task_id: str) -> list[dict]:
+        body = self._request("GET", f"/api/tasks/{task_id}/scope")
+        return _as_list(body, "scope")
+
+    def task_constraints(self, task_id: str) -> list[dict]:
+        body = self._request("GET", f"/api/tasks/{task_id}/constraints")
+        return _as_list(body, "constraints")
+
+    def task_coverage(self, task_id: str) -> dict:
+        body = self._request("GET", f"/api/tasks/{task_id}/coverage")
+        return body if isinstance(body, dict) else {}
+
+    def task_findings(self, task_id: str) -> list[dict]:
+        query = urlencode({"task": task_id})
+        body = self._request("GET", f"/api/exploration/findings?{query}")
+        return _as_list(body, "findings")
+
+    def exploration_intents(self, task_id: str) -> list[dict]:
+        query = urlencode({"task": task_id})
+        body = self._request("GET", f"/api/exploration/intents?{query}")
+        return _as_list(body, "intents")
+
+    def exploration_activity(self, task_id: str, *, limit: int = 80, since: int = 0) -> list[dict]:
+        params = {"task": task_id, "limit": limit}
+        if since:
+            params["since"] = since
+        query = urlencode(params)
+        body = self._request("GET", f"/api/exploration/activity?{query}")
+        return _as_list(body, "items")
+
+    def _recent_activity(self, task_id: str, *, keep: int) -> list[dict]:
+        page_size = 500
+        cursor = 0
+        items: list[dict] = []
+        for _ in range(20):
+            batch = self.exploration_activity(task_id, limit=page_size, since=cursor)
+            if not batch:
+                break
+            items.extend(batch)
+            next_cursor = cursor
+            for item in batch:
+                try:
+                    next_cursor = max(next_cursor, int(item.get("seq")))
+                except (TypeError, ValueError):
+                    pass
+            if len(batch) < page_size or next_cursor <= cursor:
+                break
+            cursor = next_cursor
+        return items[-keep:]
+
+    def _optional(self, call, default):
+        try:
+            return call()
+        except ArtexError as exc:
+            if exc.status in (400, 404, 405, 501):
+                return default
+            raise
+
+    def task_detail(self, task_id: str, *, activity_limit: int = 60) -> dict:
+        """Curated task view (goals, activity, findings, scope) for the dashboard."""
+        task = self.get_task(task_id)
+        goals = self._optional(lambda: self.task_goals(task_id), [])
+        intents = self._optional(lambda: self.exploration_intents(task_id), [])
+        activity = self._optional(
+            lambda: self._recent_activity(task_id, keep=max(activity_limit * 3, 200)),
+            [],
+        )
+        coverage = self._optional(lambda: self.task_coverage(task_id), {})
+        scope = self._optional(lambda: self.task_scope(task_id), [])
+        constraints = self._optional(lambda: self.task_constraints(task_id), [])
+        findings = self._optional(lambda: self.task_findings(task_id), [])
+
+        def seq_number(item: dict) -> int:
+            try:
+                return int(item.get("seq"))
+            except (TypeError, ValueError):
+                return 0
+
+        events = [
+            item
+            for item in activity
+            if isinstance(item, dict) and item.get("kind") != "usage"
+        ]
+        events.sort(key=seq_number)
+        events = events[-activity_limit:][::-1]
+
+        return {
+            "task_id": str(task_id),
+            "task": _task_summary(task),
+            "goals": [
+                {
+                    "id": str(goal.get("id") or ""),
+                    "text": _clip(goal.get("text"), 400),
+                    "state": goal.get("state") or "",
+                    "vulnclass": goal.get("vulnclass") or "",
+                    "origin": goal.get("origin") or "",
+                    "ts": goal.get("ts") or "",
+                }
+                for goal in goals
+                if isinstance(goal, dict)
+            ],
+            "intents": [
+                {
+                    "id": str(intent.get("id") or ""),
+                    "state": intent.get("state") or "",
+                    "type": intent.get("type") or "",
+                    "origin": intent.get("origin") or "",
+                    "priority": intent.get("priority"),
+                    "ts": intent.get("ts") or "",
+                }
+                for intent in intents
+                if isinstance(intent, dict)
+            ],
+            "activity": [
+                {
+                    "seq": str(item.get("seq") or ""),
+                    "ts": item.get("ts") or "",
+                    "worker": item.get("worker") or "",
+                    "kind": item.get("kind") or "",
+                    "is_error": bool(item.get("is_error")),
+                    "summary": _clip(item.get("summary"), 800),
+                    "tool": item.get("tool") or "",
+                    "intent_id": str(item.get("intent_id") or ""),
+                }
+                for item in events
+            ],
+            "coverage": coverage,
+            "scope": [item for item in scope if isinstance(item, dict)],
+            "constraints": [item for item in constraints if isinstance(item, dict)],
+            "findings": [
+                {
+                    "id": str(finding.get("id") or ""),
+                    "finding_id": str(finding.get("finding_id") or ""),
+                    "vulnclass": finding.get("vulnclass") or "",
+                    "name": finding.get("name") or "",
+                    "severity": finding.get("severity") or "",
+                    "status": finding.get("status") or "",
+                    "summary": _clip(finding.get("summary"), 1200),
+                    "ts": finding.get("ts") or "",
+                }
+                for finding in findings
+                if isinstance(finding, dict)
+            ],
         }
 
     def list_tasks(self) -> list[dict]:

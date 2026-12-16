@@ -96,11 +96,188 @@ function updateCampaignChoice(state) {
   }
 }
 
+const ARTEX_TASK_STATUS = {
+  created: ["已创建", "warn"], running: ["运行中", "ok"], paused: ["已暂停", "warn"],
+  queued: ["排队中", "warn"], done: ["已完成", "ok"], timeout: ["超时", "bad"],
+  failed: ["失败", "bad"], stopped: ["已停止", "warn"],
+};
+const ARTEX_GOAL_STATES = {
+  met: ["达成", "ok"], open: ["未完成", "warn"], abandoned: ["已放弃", ""],
+  dropped: ["已放弃", ""], failed: ["失败", "bad"],
+};
+const ARTEX_KINDS = {
+  round: "轮次", text: "输出", thinking: "思考", tool_use: "调用",
+  tool_result: "结果", result: "结论",
+};
+const ARTEX_SEVERITIES = { critical: ["严重", "bad"], high: ["高", "bad"], medium: ["中", "warn"], low: ["低", ""] };
+const ARTEX_CONSTRAINT_KINDS = { allow: ["允许", "ok"], deny: ["禁止", "bad"] };
+
+function secondsLabel(value) {
+  const total = Math.max(0, Math.round(Number(value) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours} 小时 ${minutes} 分`;
+  if (minutes) return `${minutes} 分 ${seconds} 秒`;
+  return `${seconds} 秒`;
+}
+
+function clockTime(value) {
+  const full = beijingTime(value);
+  return full ? full.slice(11) : "";
+}
+
+function artexBlock(title, aside) {
+  const block = el("section", null, "artex-block");
+  const head = el("h4");
+  head.append(el("span", title));
+  if (aside) head.append(el("span", aside, "muted"));
+  block.append(head);
+  return block;
+}
+
+function renderArtexDetail(detail, detailError = "") {
+  const container = $("overviewArtexDetail");
+  container.replaceChildren();
+  if (!detail || !detail.task || !Object.keys(detail.task).length) {
+    if (!detailError) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    container.append(el("p", "任务详情读取失败：" + detailError, "hint text-error"));
+    return;
+  }
+  container.hidden = false;
+  const task = detail.task || {};
+  const [statusLabel, statusTone] = ARTEX_TASK_STATUS[task.status] || [task.status || "未知状态", ""];
+  const head = el("div", null, "artex-task-head");
+  const title = el("div", null, "artex-task-title");
+  title.append(el("span", statusLabel, "tag " + statusTone));
+  title.append(el("strong", `任务 #${task.id || detail.task_id}${task.name ? " · " + task.name : ""}`));
+  head.append(title);
+  const meta = [];
+  const runSeconds = task.run_seconds ?? task.active_run_seconds;
+  if (Number.isFinite(Number(runSeconds)) && Number(runSeconds) > 0) meta.push(`运行 ${secondsLabel(runSeconds)}`);
+  if (task.created_at) meta.push(`开始 ${beijingTime(task.created_at)}`);
+  const lastTs = detail.activity?.[0]?.ts || task.completed_at || task.created_at;
+  if (lastTs) meta.push(`最后活动 ${beijingTime(lastTs)}`);
+  if (Number(task.worker_actual_count) > 0) meta.push(`worker ${task.worker_actual_count}`);
+  if (meta.length) head.append(el("div", meta.join(" · "), "artex-task-meta"));
+  container.append(head);
+
+  const interrupt = (detail.activity || []).find((item) => item.kind === "result" && item.is_error);
+  const note = task.stop_reason || interrupt?.summary || task.error || "";
+  if (note) container.append(el("p", String(note), "artex-task-note"));
+
+  const goals = detail.goals || [];
+  const findings = detail.findings || [];
+  const events = detail.activity || [];
+  const grid = el("div", null, "artex-detail-grid");
+
+  const left = el("div", null, "artex-detail-col");
+  const metCount = goals.filter((goal) => goal.state === "met").length;
+  const goalsBlock = artexBlock("目标进展", goals.length ? `${metCount} / ${goals.length}` : "");
+  if (!goals.length) {
+    goalsBlock.append(el("p", "暂无目标", "artex-empty"));
+  } else {
+    const list = el("ul", null, "artex-goals");
+    for (const goal of goals) {
+      const [label, tone] = ARTEX_GOAL_STATES[goal.state] || [goal.state || "未知", ""];
+      const row = el("li", null, "artex-goal");
+      row.append(el("span", label, "tag " + tone));
+      const goalText = el("span", goal.text || `#${goal.id}`, "artex-goal-text");
+      goalText.title = goal.text || "";
+      row.append(goalText);
+      list.append(row);
+    }
+    goalsBlock.append(list);
+  }
+  left.append(goalsBlock);
+
+  const findingsBlock = artexBlock("发现", findings.length ? `${findings.length} 条` : "");
+  if (!findings.length) {
+    findingsBlock.append(el("p", "暂无发现", "artex-empty"));
+  } else {
+    const list = el("div", null, "artex-findings");
+    for (const finding of findings) {
+      const [severity, tone] = ARTEX_SEVERITIES[finding.severity] || [finding.severity || "", ""];
+      const card = el("article", null, "artex-finding");
+      const cardHead = el("div", null, "artex-finding-head");
+      if (severity) cardHead.append(el("span", severity, "tag " + tone));
+      cardHead.append(el("strong", finding.name || finding.vulnclass || `发现 #${finding.id}`));
+      card.append(cardHead);
+      if (finding.summary) {
+        const summary = el("p", finding.summary, "artex-finding-summary");
+        summary.title = finding.summary;
+        card.append(summary);
+      }
+      list.append(card);
+    }
+    findingsBlock.append(list);
+  }
+  left.append(findingsBlock);
+  grid.append(left);
+
+  const activityBlock = artexBlock("最近动态", events.length ? `${events.length} 条` : "");
+  if (!events.length) {
+    activityBlock.append(el("p", "暂无运行动态", "artex-empty"));
+  } else {
+    const list = el("ol", null, "artex-activity");
+    for (const item of events) {
+      const kindName = ARTEX_KINDS[item.kind] || item.kind || "";
+      const row = el("li", null, "artex-event" + (item.is_error ? " is-error" : ""));
+      const time = el("span", clockTime(item.ts), "artex-event-time mono");
+      time.title = beijingTime(item.ts);
+      const tagText = [item.worker, kindName, item.tool].filter(Boolean).join(" · ");
+      const snippet = String(item.summary || "").replace(/\s+/g, " ").trim();
+      const body = el("span", snippet || (item.tool ? `调用 ${item.tool}` : "（无摘要）"), "artex-event-text");
+      body.title = item.summary || snippet;
+      row.append(time, el("span", tagText, "artex-event-tag"), body);
+      list.append(row);
+    }
+    activityBlock.append(list);
+  }
+  grid.append(activityBlock);
+  container.append(grid);
+
+  const scope = detail.scope || [];
+  const coverage = detail.coverage || {};
+  const constraints = detail.constraints || [];
+  const coverageEnabled = coverage.enabled !== false && Number(coverage.denominator) > 0;
+  const pct = coverageEnabled && Number.isFinite(Number(coverage.pct))
+    ? ` (${Math.round(Number(coverage.pct) * 100)}%)` : "";
+  const summaryParts = [];
+  if (scope.length) summaryParts.push(`范围 ${scope.length} 项`);
+  if (coverageEnabled) summaryParts.push(`覆盖 ${coverage.tested ?? 0}/${coverage.denominator}${pct}`);
+  if (constraints.length) summaryParts.push(`约束 ${constraints.length} 条`);
+  if (summaryParts.length) {
+    const details = el("details", null, "artex-constraints");
+    details.append(el("summary", summaryParts.join(" · ")));
+    const body = el("div", null, "artex-constraint-body");
+    for (const item of scope) {
+      const line = el("p", null, "artex-scope-item");
+      line.append(el("strong", item.net || item.kind || `#${item.id}`));
+      if (item.reason) line.append(el("span", " " + item.reason, "muted"));
+      body.append(line);
+    }
+    for (const item of constraints) {
+      const [label, tone] = ARTEX_CONSTRAINT_KINDS[item.kind] || [item.kind || "约束", ""];
+      const line = el("p", null, "artex-constraint-item");
+      line.append(el("span", label, "tag " + tone), el("span", " " + (item.text || "")));
+      body.append(line);
+    }
+    details.append(body);
+    container.append(details);
+  }
+}
+
 function renderArtexPanel(data, campaign, state, { loading = false, error = "" } = {}) {
   const connected = Boolean(state?.artex?.connected);
   if (!connected) {
     badge("overviewArtexTag", "未连接", "bad");
     $("overviewArtexStats").replaceChildren();
+    renderArtexDetail(null);
     text("overviewArtexMessage", "ARTEX 未连接。连接后会显示引擎状态、探索任务和资产统计。");
     $("overviewArtexMessage").classList.remove("loading-message", "text-error");
     return;
@@ -115,6 +292,7 @@ function renderArtexPanel(data, campaign, state, { loading = false, error = "" }
       metricTile("LLM 请求中", "—", "并发调用"),
       metricTile("目标进展", "—", "已满足 / 总数"),
     );
+    renderArtexDetail(null);
     text("overviewArtexMessage", error || "正在读取 ARTEX 运行面板…");
     $("overviewArtexMessage").classList.toggle("loading-message", loading && !error);
     $("overviewArtexMessage").classList.toggle("text-error", Boolean(error));
@@ -123,14 +301,20 @@ function renderArtexPanel(data, campaign, state, { loading = false, error = "" }
 
   const task = data.active_task || {};
   const exploration = data.exploration || {};
+  const detail = data.task_detail || null;
+  const detailGoals = detail?.goals || [];
   const nodeTotal = Object.values(exploration).reduce((sum, value) => sum + (Number(value) || 0), 0);
   const mode = data.engine_mode || task.engine_mode || "idle";
   const modeNames = { exploring: "探索中", paused: "已暂停", stalled: "可能停滞", idle: "空闲" };
   const modeTone = mode === "exploring" ? "ok" : mode === "stalled" ? "bad" : mode === "paused" ? "warn" : "";
   badge("overviewArtexTag", modeNames[mode] || mode, modeTone);
-  const goalProgress = Number(task.goals_total) > 0
-    ? `${count(task.goals_met || 0)} / ${count(task.goals_total)}` : "暂无目标";
+  const goalsMet = detailGoals.length
+    ? detailGoals.filter((goal) => goal.state === "met").length : Number(task.goals_met || 0);
+  const goalsTotal = detailGoals.length || Number(task.goals_total || 0);
+  const goalProgress = goalsTotal > 0
+    ? `${count(goalsMet)} / ${count(goalsTotal)}` : "暂无目标";
   const breakdown = Object.entries(exploration).map(([kind, amount]) => `${kind} ${count(amount)}`).join(" · ") || "暂无节点";
+  renderArtexDetail(detail, data.task_detail_error || "");
   $("overviewArtexStats").replaceChildren(
     metricTile("ARTEX 引擎", modeNames[mode] || mode, task.id ? `任务 #${task.id}` : "当前没有活动任务"),
     metricTile("资产", count(data.assets), "ARTEX 资产库"),
@@ -182,7 +366,12 @@ async function loadArtexPanel(campaign, state) {
   const request = ++artexStatsRequest;
   renderArtexPanel(artexStatsData, campaign, state, { loading: true, error: artexStatsError });
   try {
-    const query = campaign.task_id ? "?" + new URLSearchParams({ task: campaign.task_id }) : "";
+    const params = new URLSearchParams();
+    if (campaign.task_id) {
+      params.set("task", campaign.task_id);
+      params.set("detail", "1");
+    }
+    const query = params.toString() ? "?" + params.toString() : "";
     const result = await api("/api/artex/stats" + query);
     if (request !== artexStatsRequest || key !== artexStatsKey) return;
     artexStatsData = result;
@@ -435,6 +624,7 @@ function scheduleGraphRefresh(campaign) {
 const LIVE_REVIEW_CATEGORIES = [
   ["all", "全部"],
   ["undetected", "未检出"],
+  ["success", "成功注入"],
   ["detected", "已检出"],
 ];
 
@@ -507,7 +697,9 @@ function renderLiveRequests(campaign) {
       tr.append(title);
       const detection = label === "sqli" ? "检出 SQLi" : label === "benign" ? "判为正常" : "待判定";
       const score = Number.isFinite(row.prediction?.score) ? ` · ${Number(row.prediction.score).toFixed(2)}` : "";
-      tr.append(el("td", detection + score));
+      const detectionCell = el("td", detection + score);
+      if (row.truth_success) detectionCell.append(el("small", "成功注入"));
+      tr.append(detectionCell);
       const action = row.gateway_action === "blocked" ? "已阻断"
         : row.gateway_action === "forwarded" ? `已放行${row.server_status ? ` · HTTP ${row.server_status}` : ""}` : "处理中";
       tr.append(el("td", action));

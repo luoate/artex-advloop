@@ -171,12 +171,14 @@ def _multi_tech_goal(scene: str) -> str:
     )
 
 
-# Per-lab wiring for campaigns. Both labs share one MariaDB general log, so the
-# truth provider is the same; only the request shape and credentials differ.
+# Per-lab wiring for campaigns. Each Docker Compose lab runs its own database
+# and writes its truth log to labs/<lab>/gt/; only the request shape and
+# credentials differ between labs.
 LAB_PROFILES: dict[str, dict] = {
     "sqli-labs": {
         "baselines": "labs/sqli-labs/baselines.json",
         "payloads": "labs/sqli-labs/payloads.jsonl",
+        "truth_log": "labs/sqli-labs/gt/general.log",
         "session": "",
         "path": "/Less-1/",
         "goal": _multi_tech_goal("对 Less-1 的 id 参数（MySQL）进行多技术 SQL 注入对抗实验。"),
@@ -184,6 +186,7 @@ LAB_PROFILES: dict[str, dict] = {
     "dvna": {
         "baselines": "labs/dvna/baselines.json",
         "payloads": "labs/dvna/payloads.jsonl",
+        "truth_log": "labs/dvna/gt/general.log",
         "session": "labs/dvna/session.json",
         "path": "/app/usersearch",
         "goal": _multi_tech_goal("登录后对用户搜索接口进行多技术 SQL 注入对抗实验。"),
@@ -201,6 +204,7 @@ LAB_PROFILES: dict[str, dict] = {
     "bwapp": {
         "baselines": "labs/bwapp/baselines.json",
         "payloads": "labs/bwapp/payloads.jsonl",
+        "truth_log": "labs/bwapp/gt/general.log",
         "session": "labs/bwapp/session.json",
         "path": "/sqli_1.php",
         "goal": _multi_tech_goal(
@@ -218,6 +222,7 @@ LAB_PROFILES: dict[str, dict] = {
         ),
     },
     "dvwa": {
+        "truth_log": "labs/dvwa/gt/general.log",
         "goal": _multi_tech_goal("登录后对 DVWA SQL Injection 页面进行多技术 SQL 注入对抗实验。"),
         "security_levels": {
             "low": {
@@ -249,6 +254,18 @@ KNOWN_ROUTES.update(
     level_profile["path"]
     for level_profile in LAB_PROFILES["dvwa"]["security_levels"].values()
 )
+
+
+def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
+    if lab_id == "juice-shop":
+        # SQLite has no MariaDB general log; the Juice Shop preload writes one
+        # JSONL row per Sequelize query tagged with the gateway request id.
+        return JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
+    if lab_id == "vulnado":
+        # PostgreSQL logs every statement with application_name = request id.
+        return PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
+    truth_log = os.getenv("GT_LOG_PATH") or profile.get("truth_log") or GT_LOG
+    return GeneralLogProvider(str(ROOT / truth_log), baseline_path=baseline_file)
 
 
 def _profile(lab_id: str, security_level: str | None = None) -> dict:
@@ -678,7 +695,7 @@ def _review_path(campaign_id: str) -> Path:
 
 @app.get("/api/campaigns/{campaign_id}/review")
 def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str = "", q: str = "",
-                category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved", "success"] = "all",
+                category: Literal["all", "undetected", "success", "detected"] = "all",
                 request_id: str = "", payload_only: bool = False, status: str = "") -> dict:
     _archived_campaign(campaign_id)
     try:
@@ -693,7 +710,7 @@ def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str =
 
 @app.get("/api/campaigns/{campaign_id}/export")
 def campaign_export(campaign_id: str, route: str = "", q: str = "",
-                    category: Literal["all", "undetected", "detected", "pending", "eligible", "blocked", "unresolved", "success"] = "all",
+                    category: Literal["all", "undetected", "success", "detected"] = "all",
                     payload_only: bool = False, status: str = "") -> Response:
     """Download exactly the samples the review view currently selects.
 
@@ -978,6 +995,10 @@ def _live_request_view(record: dict) -> dict:
     ).candidates
     display_candidates = [candidate for candidate in candidates
                           if not (candidate.location == "header" and candidate.name == "cookie")]
+    input_candidates = [candidate for candidate in display_candidates
+                        if candidate.location != "header"]
+    header_candidates = [candidate for candidate in display_candidates
+                         if candidate.location == "header"]
 
     evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
     chosen = None
@@ -988,16 +1009,21 @@ def _live_request_view(record: dict) -> dict:
         if candidate in display_candidates:
             chosen = candidate
     if chosen is None:
-        for value in evidence.values():
+        for key, value in evidence.items():
             if not isinstance(value, dict):
                 continue
-            name, location = value.get("name"), value.get("location")
+            name, location = value.get("name") or key, value.get("location")
             chosen = next((candidate for candidate in display_candidates
                            if candidate.name == name and candidate.location == location), None)
             if chosen:
                 break
-    if chosen is None and display_candidates:
-        chosen = display_candidates[0]
+    if chosen is None and input_candidates:
+        chosen = input_candidates[0]
+    if chosen is None and detection.get("label") == "sqli" and header_candidates:
+        # Header-only requests are only shown when the detector flagged them;
+        # otherwise every benign browser/curl page load would display the
+        # client's User-Agent as if it were an injected parameter.
+        chosen = header_candidates[0]
 
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
     blocked = record.get("blocked") is True
@@ -1092,7 +1118,7 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
     }
 
 
-LIVE_REVIEW_CATEGORIES = ("all", "undetected", "detected", "blocked")
+LIVE_REVIEW_CATEGORIES = ("all", "undetected", "success", "detected")
 _live_rows_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
 
 
@@ -1204,8 +1230,8 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     tests = {
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
+        "success": lambda row: row["truth_success"],
         "detected": lambda row: row["prediction"]["label"] == "sqli",
-        "blocked": lambda row: row["gateway_action"] == "blocked",
     }
     chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
     selected = [row for row in scoped if tests[chosen](row)]
@@ -1835,12 +1861,25 @@ async def artex_activate_llm_profile(request: Request) -> dict:
 
 
 @app.get("/api/artex/stats")
-async def artex_stats(task: str = "") -> dict:
+async def artex_stats(task: str = "", detail: bool = False) -> dict:
     _ensure_session()
     try:
-        return _artex.stats(task)
+        data = _artex.stats(task)
     except ArtexError as exc:
         raise HTTPException(exc.status or 400, str(exc)) from exc
+    if detail and task:
+        try:
+            data["task_detail"] = _artex.task_detail(task)
+            data["task_detail_error"] = ""
+        except ArtexError as exc:
+            if exc.status in (401, 403):
+                raise HTTPException(401, "ARTEX 会话不可用，请重新连接") from exc
+            data["task_detail"] = None
+            data["task_detail_error"] = str(exc)
+        except httpx.HTTPError as exc:
+            data["task_detail"] = None
+            data["task_detail_error"] = str(exc)
+    return data
 
 
 @app.post("/api/artex/llm/test")
@@ -1977,15 +2016,7 @@ async def start_campaign(request: Request) -> dict:
     session_headers = _session_headers(lab_id, security_level)
 
     baseline_file = str(ROOT / "groundtruth/baselines.json")
-    if lab_id == "juice-shop":
-        # SQLite has no MariaDB general log; the Juice Shop preload writes one
-        # JSONL row per Sequelize query tagged with the gateway request id.
-        provider = JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
-    elif lab_id == "vulnado":
-        # PostgreSQL logs every statement with application_name = request id.
-        provider = PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
-    else:
-        provider = GeneralLogProvider(str(ROOT / GT_LOG), baseline_path=baseline_file)
+    provider = _truth_provider(lab_id, profile, baseline_file)
     baselines = _baseline_specs(lab_id, security_level)
     if not any(spec.get("path") == path for spec in baselines):
         method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"

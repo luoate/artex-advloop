@@ -57,6 +57,16 @@ def test_live_requests_show_observed_payload_for_every_request(archive, monkeypa
          "headers": {"user-agent": "curl/7.88.1"},
          "detection": {"label": "benign", "score": 0.0},
          "response": {"status": 200}, "blocked": False},
+        {"request_id": "r-query", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:54+00:00",
+         "method": "GET", "path": "/search", "query": {"q": ["apple"]},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "benign", "score": 0.0},
+         "response": {"status": 200}, "blocked": False},
+        {"request_id": "r-header-sqli", "campaign_id": "c-a",
+         "timestamp": "2026-12-14T07:37:55+00:00",
+         "method": "GET", "path": "/learn", "query": {},
+         "headers": {"user-agent": "curl/7.88.1 ' OR 1=1--"},
+         "detection": {"label": "sqli", "score": 1.0}, "blocked": True},
     ]
     record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
     monkeypatch.setattr(server, "load_campaign",
@@ -65,10 +75,15 @@ def test_live_requests_show_observed_payload_for_every_request(archive, monkeypa
     data = client.get("/api/campaigns/c-a/live-requests", params={"limit": 10}).json()
     items = {row["request_id"]: row for row in data["items"]}
     assert items["r-sqli"]["payload"]["raw"]
-    # Benign requests also show the observed input value (here the user-agent
-    # header candidate) so missed requests stay visible on the live panel.
-    assert items["r-page"]["payload"]["raw"] == "curl/7.88.1"
+    # A benign page load with no query/body shows no "observed parameter":
+    # the client User-Agent is not request input and must not be displayed.
+    assert items["r-page"]["payload"]["raw"] == ""
     assert items["r-page"]["gateway_action"] == "forwarded"
+    # Real parameter values are still shown for benign requests.
+    assert items["r-query"]["payload"]["raw"] == "apple"
+    assert items["r-query"]["payload"]["location"] == "query"
+    # Header-only requests are shown when the detector flagged that header.
+    assert items["r-header-sqli"]["payload"]["raw"] == "curl/7.88.1 ' OR 1=1--"
 
 
 def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypatch, tmp_path):
@@ -100,14 +115,20 @@ def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypa
     assert data["scope_total"] == 4
     assert data["counts"]["all"] == 4
     assert data["counts"]["detected"] == 3
-    assert data["counts"]["blocked"] == 1
     assert data["counts"]["undetected"] == 1
+    assert data["counts"]["success"] == 0
     assert data["matched"] == 4 and len(data["items"]) == 2
     second = client.get("/api/campaigns/c-a/live-review", params={"limit": 2, "offset": 2}).json()
     assert len(second["items"]) == 2
-    blocked = client.get("/api/campaigns/c-a/live-review",
+    undetected = client.get("/api/campaigns/c-a/live-review",
+                            params={"limit": 10, "category": "undetected"}).json()
+    assert undetected["matched"] == 1 and undetected["items"][0]["request_id"] == "r-page"
+    success = client.get("/api/campaigns/c-a/live-review",
+                         params={"limit": 10, "category": "success"}).json()
+    assert success["matched"] == 0
+    removed = client.get("/api/campaigns/c-a/live-review",
                          params={"limit": 10, "category": "blocked"}).json()
-    assert blocked["matched"] == 1 and blocked["items"][0]["request_id"] == "r-sqli-2"
+    assert removed["matched"] == 4
 
 
 def test_live_review_uses_archive_when_finished(archive):
@@ -129,7 +150,12 @@ def test_live_review_uses_archive_when_finished(archive):
     assert data["scope_total"] == 3
     assert data["counts"]["detected"] == 1
     assert data["counts"]["undetected"] == 2
+    assert data["counts"]["success"] == 2
     assert {row["request_id"] for row in data["items"]} == {"r-hit", "r-miss", "r-page"}
+    success = client.get("/api/campaigns/c-a/live-review",
+                         params={"limit": 10, "category": "success"}).json()
+    assert success["matched"] == 2
+    assert {row["request_id"] for row in success["items"]} == {"r-hit", "r-miss"}
     # The normal page load has no payload; it is only hidden when the list is
     # explicitly limited to payload-bearing requests.
     payload_only = client.get("/api/campaigns/c-a/live-review",
@@ -198,10 +224,14 @@ def test_review_independent_labels_and_blocked_outcome(archive):
         dict(base, request_id="bad_source", label_source="inferred"),
         dict(base, request_id="bad_version", label_version="  "),
     ])
-    result = client.get(URL, params={"category": "blocked"}).json()
-    assert result["counts"]["eligible"] == 3 and result["counts"]["pending"] == 2
-    assert result["items"][0]["server_outcome"] == "not_observed"
-    assert result["items"][0]["has_evidence"] is False
+    result = client.get(URL).json()
+    assert set(result["counts"]) == {"all", "undetected", "success", "detected"}
+    assert result["counts"] == {"all": 6, "undetected": 1, "success": 0, "detected": 4}
+    blocked = next(row for row in result["items"] if row["request_id"] == "fp")
+    assert blocked["server_outcome"] == "not_observed"
+    assert blocked["has_evidence"] is False
+    assert client.get(URL, params={"category": "blocked"}).status_code == 422
+    assert client.get(URL, params={"category": "pending"}).status_code == 422
     metrics = result["summary"]["detection"]
     assert metrics["fp"] == metrics["fn"] == metrics["tp"] == 1
     assert metrics["recall"] == 0.5

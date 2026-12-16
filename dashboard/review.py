@@ -187,12 +187,8 @@ def _select_rows(rows: list[dict], *, route: str = "", query: str = "", category
     filters = {
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
-        "detected": lambda row: row["prediction"]["label"] == "sqli",
-        "pending": lambda row: row["request_label"] == "unknown",
-        "eligible": lambda row: row["eligible"],
-        "blocked": lambda row: row["gateway_action"] == "blocked",
         "success": lambda row: row["truth_success"],
-        "unresolved": lambda row: not row["identifiable"],
+        "detected": lambda row: row["prediction"]["label"] == "sqli",
     }
     scoped = [row for row in visible
               if (not route or (row["route"] or "unavailable") == route)

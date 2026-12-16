@@ -243,3 +243,67 @@ def test_filter_sample_rows_separates_bypassed_and_blocked_requests():
     assert [row["request_id"] for row in blocked] == ["r-blocked"]
     searched, _ = filter_sample_rows(rows, "all", "50000")
     assert [row["request_id"] for row in searched] == ["r-evaded"]
+
+
+class _FakeDetailArtex:
+    connected = True
+
+    def __init__(self, detail_error=None):
+        self.detail_error = detail_error
+
+    def stats(self, task=""):
+        assert task == "42"
+        return {"engine_mode": "paused", "active_task": {"id": "42"}}
+
+    def task_detail(self, task_id):
+        assert task_id == "42"
+        if self.detail_error is not None:
+            raise self.detail_error
+        return {
+            "task_id": "42",
+            "task": {"id": "42", "status": "timeout", "run_seconds": 961},
+            "goals": [{"id": "1", "state": "open", "text": "goal"}],
+            "activity": [{"seq": "1", "kind": "result", "summary": "timeout", "is_error": True}],
+        }
+
+
+def test_artex_stats_attaches_task_detail_only_when_requested(monkeypatch):
+    fake = _FakeDetailArtex()
+    monkeypatch.setattr(server, "_artex", fake)
+    with TestClient(server.app) as client:
+        plain = client.get("/api/artex/stats", params={"task": "42"})
+        assert plain.status_code == 200
+        assert "task_detail" not in plain.json()
+        detailed = client.get("/api/artex/stats", params={"task": "42", "detail": "1"})
+        assert detailed.status_code == 200
+        assert detailed.json()["task_detail"]["task"]["status"] == "timeout"
+        assert detailed.json()["task_detail_error"] == ""
+
+
+def test_artex_stats_keeps_stats_when_detail_fails(monkeypatch):
+    from artex_adapter.client import ArtexError
+
+    monkeypatch.setattr(server, "_artex", _FakeDetailArtex(detail_error=ArtexError("boom", status=500)))
+    with TestClient(server.app) as client:
+        response = client.get("/api/artex/stats", params={"task": "42", "detail": "1"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["active_task"]["id"] == "42"
+    assert body["task_detail"] is None
+    assert body["task_detail_error"] == "boom"
+
+
+def test_truth_provider_reads_each_labs_own_general_log(tmp_path, monkeypatch):
+    from groundtruth.collector import GeneralLogProvider
+
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    monkeypatch.delenv("GT_LOG_PATH", raising=False)
+    for lab_id in ("sqli-labs", "dvna", "bwapp"):
+        provider = server._truth_provider(lab_id, server._profile(lab_id), "baselines.json")
+        assert isinstance(provider, GeneralLogProvider)
+        assert provider.log_path == str(tmp_path / "labs" / lab_id / "gt" / "general.log")
+    medium = server._truth_provider("dvwa", server._profile("dvwa", "medium"), "baselines.json")
+    assert medium.log_path == str(tmp_path / "labs/dvwa/gt/general.log")
+    monkeypatch.setenv("GT_LOG_PATH", "custom/general.log")
+    overridden = server._truth_provider("bwapp", server._profile("bwapp"), "baselines.json")
+    assert overridden.log_path == str(tmp_path / "custom/general.log")

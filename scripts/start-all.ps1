@@ -4,6 +4,12 @@
 )
 
 $ErrorActionPreference = "Stop"
+# Keep native tools (python/wsl) and PowerShell on UTF-8 even when the console
+# code page differs, otherwise Chinese output arrives as mojibake.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $logDir = Join-Path $root "logs"
 $logPath = Join-Path $logDir "startup.log"
@@ -123,7 +129,7 @@ try {
     if ($saved.model_id) { $modelId = [string]$saved.model_id }
   }
   $python = Join-Path $root ".venv\Scripts\python.exe"
-  $runtimeArgs = @("-m", "gateway.detector.runtime")
+  $runtimeArgs = @("-X", "utf8", "-m", "gateway.detector.runtime")
   Push-Location $root
   try {
     if ($detector -eq "model") {

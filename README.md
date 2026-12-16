@@ -296,7 +296,7 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 | `LLM_CACHE_PATH` | `~/.artex-advloop/llm.json` | ARTEX 不可达时展示的最近 LLM 配置缓存 |
 | `GATEWAY_URL` | `http://127.0.0.1:8080` | 检测网关地址 |
 | `GATEWAY_ARTEX_TARGET` | 自动探测 | 覆盖下发给 ARTEX 的目标地址 |
-| `GT_LOG_PATH` | `labs/sqli-labs/gt/general.log` | 真值日志 |
+| `GT_LOG_PATH` | 按靶场读取 `labs/<lab>/gt/general.log` | 覆盖 MariaDB 靶场的真值日志路径 |
 | `CONSOLE_PORT` | `8090` | 控制台端口 |
 
 ## 当前状态
