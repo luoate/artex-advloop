@@ -84,9 +84,17 @@ def _is_alive(pid: int) -> bool:
             kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # Linux 上已退出但尚未被父进程回收的进程处于僵尸状态，kill(pid, 0) 仍会成功；
+    # 读取 /proc/<pid>/stat 的状态字段，把 Z（僵尸）与 X（已死亡）视为不存活。
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    # comm 字段可能包含空格与括号，因此从最后一个 ')' 之后读取状态字符。
+    tail = stat.rsplit(")", 1)[-1].split()
+    return not (tail and tail[0] in ("Z", "X"))
 
 
 def _process_command_line(pid: int) -> str | None:

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -355,6 +358,24 @@ def test_command_runtime_start_status_and_stop(tmp_path):
     finally:
         # 无论断言是否失败都尝试停止子进程，避免端口/进程泄漏
         stop_profile(profile, root)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="需要 Linux /proc")
+def test_is_alive_treats_zombie_process_as_dead():
+    """Linux 上已退出但未回收的僵尸进程应被判定为不存活，避免 stop 超时。"""
+    from gateway.detector import runtime
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            stat = Path(f"/proc/{child.pid}/stat").read_text(encoding="utf-8", errors="replace")
+            if stat.rsplit(")", 1)[-1].split()[0] in ("Z", "X"):
+                break
+            time.sleep(0.05)
+        assert runtime._is_alive(child.pid) is False
+    finally:
+        child.wait(timeout=5)
 
 
 def test_external_runtime_start_does_not_spawn(tmp_path):
