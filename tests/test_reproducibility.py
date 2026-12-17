@@ -204,7 +204,7 @@ class FakeDocker:
         self.compose_calls: list[list[str]] = []
         self.networks: list[str] = []
 
-    def ensure_network(self, name):
+    def ensure_network(self, name, subnet=""):
         self.networks.append(name)
         return True
 

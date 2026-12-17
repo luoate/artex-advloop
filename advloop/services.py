@@ -22,7 +22,7 @@ from pathlib import Path
 from project_config import ROOT, check_config, load_dotenv, wsl_distro
 from gateway.ports import GATEWAY_MARKER, HOST_GATEWAYS
 
-from .docker import DockerUnavailable, detect_docker
+from .docker import DockerUnavailable, advloop_subnet, detect_docker
 from .process import (
     project_python,
     spawn_background,
@@ -435,7 +435,7 @@ def up(root: Path = ROOT, *, open_browser: bool = False, with_artex: bool = True
         log(f"警告：{exc}；跳过 Docker 相关步骤。")
     else:
         # 共享网络 advloop 同时供 ARTEX、靶场 ingress 与统一 Compose 栈使用。
-        if docker.ensure_network("advloop"):
+        if docker.ensure_network("advloop", subnet=advloop_subnet()):
             log("已创建共享 Docker 网络 advloop。")
         if with_artex:
             start_artex(root, docker, log)

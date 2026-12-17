@@ -632,7 +632,11 @@ function ProfileSheet({
             <Label htmlFor="p-api-key">API Key</Label>
             <Input
               id="p-api-key"
-              type="password"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              data-lpignore="true"
+              data-1p-ignore="true"
               placeholder={keyHint ? ui("screen.d717c6180a8bd7", { v0: keyHint }) : "sk-…"}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}

@@ -519,8 +519,8 @@
             </div>
             <div class="field">
               <label for="llmKey">API Key</label>
-              <!-- 密码框不回显已有密钥：留空提交表示保留现有密钥。 -->
-              <input id="llmKey" name="llmKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空则保留现有密钥…">
+              <!-- 明文文本框：已保存密钥不回显，留空提交表示保留现有密钥；避免浏览器密码管理器自动填充登录密码。 -->
+              <input id="llmKey" name="llmKey" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" placeholder="输入 API Key（明文显示）…">
             </div>
             <div class="row">
               <div class="field">

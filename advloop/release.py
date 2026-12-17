@@ -27,7 +27,7 @@ from urllib import request as urllib_request
 from project_config import ROOT, load_dotenv, wsl_distro
 
 from .bootstrap import ensure_dirs, ensure_env_files
-from .docker import detect_docker
+from .docker import advloop_subnet, detect_docker
 from .process import run_wsl_bash, wsl_path
 from .services import console_port, http_json, http_ok
 
@@ -226,7 +226,7 @@ def smoke(root: Path = ROOT, *, keep: bool = False, skip_build: bool = False,
         return 1
 
     try:
-        if docker.ensure_network("advloop"):
+        if docker.ensure_network("advloop", subnet=advloop_subnet()):
             log("已创建共享 Docker 网络 advloop。")
         with override_detector_settings(root, SMOKE_DETECTOR, log):
             try:
@@ -288,7 +288,7 @@ def release(root: Path = ROOT, *, pull: bool = False, with_model: bool = False,
         return 1
 
     try:
-        if docker.ensure_network("advloop"):
+        if docker.ensure_network("advloop", subnet=advloop_subnet()):
             log("已创建共享 Docker 网络 advloop。")
         build_args = ["build"]
         if pull:

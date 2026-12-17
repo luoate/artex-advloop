@@ -137,6 +137,9 @@ networks:
   advloop:
     name: advloop
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${ADVLOOP_SUBNET:-172.16.254.0/24}
 
 volumes:
   # Transformers 编码器缓存，避免模型容器重建后重复下载。

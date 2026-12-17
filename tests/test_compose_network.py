@@ -37,6 +37,8 @@ def test_root_compose_defines_core_services_and_network():
     assert data["name"] == "advloop"
     assert set(data["services"]) >= {"gateway", "dashboard", "model"}
     assert data["networks"]["advloop"]["name"] == "advloop"
+    subnet = data["networks"]["advloop"]["ipam"]["config"][0]["subnet"]
+    assert "172.16.254.0/24" in subnet
     gateway = data["services"]["gateway"]
     assert gateway["environment"]["ADVLOOP_NETWORK_MODE"] == "compose"
     assert any("8080-8085" in str(port) for port in gateway["ports"])
@@ -121,8 +123,11 @@ def test_docker_runner_ensure_network_creates_only_when_missing():
         return Result(1 if args[:2] == ["network", "inspect"] else 0)
 
     runner.run = fake_run_missing  # type: ignore[method-assign]
-    assert runner.ensure_network("advloop") is True
-    assert calls == [["network", "inspect", "advloop"], ["network", "create", "advloop"]]
+    assert runner.ensure_network("advloop", subnet="172.16.254.0/24") is True
+    assert calls == [
+        ["network", "inspect", "advloop"],
+        ["network", "create", "--subnet", "172.16.254.0/24", "advloop"],
+    ]
 
 
 def test_decode_chunked_response():

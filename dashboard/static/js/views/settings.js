@@ -338,8 +338,8 @@ function renderLLMProfileControls(state) {
   $("llmTest").disabled = !connected || busy;
   // 敏感字段不显示已保存值，只用占位符提示“留空表示沿用已保存内容”。
   $("llmKey").placeholder = selected?.key_set
-    ? `留空保留已存密钥${selected.api_key_hint ? "（" + selected.api_key_hint + "）" : ""}…`
-    : "输入 API Key…";
+    ? `已保存密钥${selected.api_key_hint ? "（" + selected.api_key_hint + "）" : ""}，留空保持不变，输入新值覆盖…`
+    : "输入 API Key（明文显示）…";
   $("llmProxy").placeholder = selected?.proxy_set
     ? "已保存代理；留空保留，输入新值覆盖…"
     : "例如 http://127.0.0.1:7890 或 socks5://…";
@@ -350,7 +350,7 @@ function renderLLMProfileControls(state) {
  * @param {object} profile 后端返回的配置对象。
  * @returns {void}
  * 约定：密钥（api_key）和代理（proxy）永远不会从后端回显，因此每次都把 #llmKey 与 #llmProxy
- * 清空（空值在保存时由后端解释为“保留原值”）；数值型字段缺省按 0 回填；
+ * 清空（空值在保存时由后端解释为“保留原值”）；#llmKey 是明文文本框，输入内容对用户可见；数值型字段缺省按 0 回填；
  * streaming 字段除显式 false 外都显示为 "true"。
  */
 function fillLLMProfile(profile) {

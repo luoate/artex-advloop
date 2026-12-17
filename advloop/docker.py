@@ -25,6 +25,16 @@ from project_config import wsl_distro
 
 from .process import wsl_path
 
+# advloop 共享网络的固定子网。Docker 默认从 192.168.0.0/16 顺序分配 /20，
+# 容易与宿主机局域网重叠（例如 192.168.38.36 落在 192.168.32.0/20 内），
+# 导致容器把局域网地址当成同网段主机直连却无法到达。
+DEFAULT_ADVLOOP_SUBNET = "172.16.254.0/24"
+
+
+def advloop_subnet() -> str:
+    """返回 advloop 网络子网，可通过 ADVLOOP_SUBNET 覆盖。"""
+    return os.environ.get("ADVLOOP_SUBNET", "").strip() or DEFAULT_ADVLOOP_SUBNET
+
 
 class DockerUnavailable(RuntimeError):
     """本机既没有可用的原生 docker，也无法通过 WSL 访问 Docker Engine。"""
@@ -131,12 +141,16 @@ class DockerRunner:
         compose_args.extend(args)
         return self.run(compose_args, cwd=Path(cwd), timeout=timeout, check=check, capture=capture)
 
-    def ensure_network(self, name: str) -> bool:
+    def ensure_network(self, name: str, subnet: str = "") -> bool:
         """确保指定名称的 Docker 网络存在；新建时返回 True，已存在返回 False。"""
         probe = self.run(["network", "inspect", name], check=False, capture=True)
         if probe.returncode == 0:
             return False
-        self.run(["network", "create", name], check=True, capture=True)
+        args = ["network", "create"]
+        if subnet:
+            args.extend(["--subnet", subnet])
+        args.append(name)
+        self.run(args, check=True, capture=True)
         return True
 
 

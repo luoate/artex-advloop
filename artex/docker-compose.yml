@@ -171,6 +171,12 @@ networks:
     # 外部无法访问且本机请求被识别为沙箱来源。固定为 artex-internal 保证始终排在前面。
     name: artex-internal
     driver: bridge
+    ipam:
+      config:
+        # 固定到不冲突的私网段：Docker 默认的 172.18.0.0/16 会覆盖部分办公网/内网的
+        # 172.18.x.x 地址（如模型网关），导致容器把内网地址误判为同网段主机而无法路由。
+        - subnet: ${ARTEX_INTERNAL_SUBNET:-10.250.0.0/24}
+          gateway: ${ARTEX_INTERNAL_GATEWAY:-10.250.0.1}
   artex-sandbox:
     name: ${ARTEX_SANDBOX_NETWORK:-artex-sandbox}
     driver: bridge
