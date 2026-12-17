@@ -1,0 +1,145 @@
+# 跨环境部署改造路线
+
+本文记录让 `artex-advloop` 在 Windows（WSL / Docker Desktop）、Linux 服务器和 CI 中用同一套方式部署的改造方案，按收益与成本排序。
+
+实施状态：
+
+- 第一阶段（配置与平台假设收口）：**已完成**（2026-12-17）
+- 第二至第四阶段：待实施
+
+## 现状限制
+
+1. **启动与编排绑定 Windows + WSL**：启动逻辑分散在 `.bat`、PowerShell、Bash 脚本和直调 `wsl.exe` 的 Python 代码里。
+2. **配置来源分散且有硬编码**：`.env`、`artex/.env`、`config/models.json`、`.local/detector.json`、代码默认值混用；多个地方的 WSL 发行版环境变量名不一致。
+3. **外部资产不在仓库内**：模型权重和独立虚拟环境位于仓库外，实验数据、凭据、报告均被 `.gitignore` 忽略。
+4. **核心服务没有统一容器编排**：控制台、检测网关、ARTEX、模型服务运行在宿主机，靶场各自独立 Compose，服务间靠固定端口和 WSL 宿主机 IP 通信。
+
+---
+
+## 目标形态：一个 `docker compose` 管全部服务
+
+把控制台、检测网关、ARTEX、可选模型和靶场统一成一套 Compose 项目，用 profile 控制可选组件：
+
+```bash
+docker compose up -d                    # 控制台 + 网关 + ARTEX + PostgreSQL
+docker compose --profile labs up -d     # 按需启动靶场（或继续使用单个 lab profile）
+docker compose --profile model up -d    # 可选模型服务
+```
+
+目标拓扑：
+
+```text
+dashboard (:8090)
+   │
+gateway (:8080-8085)
+   ├─ 通过 Docker 网络访问 labs：http://sqli-labs / http://dvwa ...
+   └─ 写入 dataset/raw/requests.jsonl
+artex + postgres + docker-socket-proxy
+   └─ ARTEX 沙箱访问 gateway：显式配置目标地址，不猜测 WSL 宿主机 IP
+labs（每个靶场一个 compose 文件，加入同一网络）
+model（可选 profile，:8091）
+```
+
+关键约定：
+
+- **服务间通信走服务名**：网关访问靶场使用 `http://sqli-labs:80`、`http://dvwa:80` 等 Compose 服务名，而不是 `127.0.0.1:18080`，保证 Windows、Linux、CI 一致。
+- **ARTEX 不再依赖 `wsl.exe ip route`**：优先让 ARTEX 与网关处于同一 Docker 网络、直接使用服务名；必须访问宿主机时使用 Compose 的 `host.docker.internal` 加 `extra_hosts: host-gateway`，并通过明确的环境变量传入目标地址。
+- **靶场入口端口 `18080-18085` 仅用于浏览器访问**，服务间调用不进宿主机端口。
+- **数据目录可配置**：`dataset/`、`reports/`、`labs/**/gt/`、`artex/data/` 统一挂载到可配置的 `ADVLOOP_DATA_DIR`，不再依赖 `/mnt/c` 或固定相对目录。
+- **健康检查与启动顺序**：所有服务配置 `healthcheck`，启动顺序用 `depends_on.condition`；数据库种子、会话刷新做成一次性 init 容器。
+
+---
+
+## 第一阶段：配置与平台假设收口（已完成）
+
+成本最低、收益最大，换机器时最先解决问题。
+
+1. **统一配置入口**
+   - 新增 `project_config.py`：解析并加载 `.env`（`ADVLOOP_ENV_FILE` 可改路径，进程环境变量优先）、提供 `wsl_distro()`、`models_dir()`、`venv_python()` 统一路径解析。
+   - 控制台、检测网关、模型运行时在启动或解析配置时调用 `load_dotenv`，`.env` 真正生效。
+   - `config/models.json`：模型 profile 路径改用占位符，不再写死仓库外路径。
+   - `.local/`：检测器选择、PID 等运行期状态。
+   - 配置自检命令：`python -m project_config check`（安装后为 `artex-check check`），支持 `--json`、`--skip-wsl`、`--skip-ports`；`deploy.ps1` 部署时也会运行。检查 `.env`、模型配置与运行时路径、目录可写性、WSL/Docker 与端口占用。
+
+2. **消除 WSL / Windows 硬编码**
+   - 唯一配置项为 `ADVLOOP_WSL_DISTRO`（默认 `DockerEngine`，可写入 `.env`）。
+   - `dashboard/server.py` 的 `_wsl_host_ip()` 改用 `WSL_DISTRO`，不再硬编码发行版名。
+   - `dashboard/labs.py` 删除 `WSL_DISTRO` 环境变量，改由 `project_config.wsl_distro()` 动态读取。
+   - `scripts/deploy.ps1`、`scripts/start-all.ps1`、`scripts/stop-all.ps1` 与三个 `.bat` 统一按“参数 > 环境变量 `ADVLOOP_WSL_DISTRO` > `.env` > `DockerEngine`”解析，停止批处理不再写死发行版。
+   - 控制台自动探测 ARTEX 目标地址的覆盖变量统一为 `ARTEX_TARGET`（原 `GATEWAY_ARTEX_TARGET` 已移除）。
+
+3. **模型配置去机器绝对路径**
+   - 模型运行时占位符新增 `{models}`（`MODELS_DIR`，默认 `<root>/models`）、`{venv_python}`（跨平台 `.venv` 解释器）、`{env:NAME}` / `{env:NAME:-默认值}`。
+   - `config/models.json` 的默认 profile 改为 `{env:SQLI_SVM_PYTHON:-{venv_python}}` 与 `{env:SQLI_SVM_MODEL_PATH}`，解释器与权重路径写入本机 `.env`（`.env.example` 有说明，`deploy.ps1` 检测到相邻 `webdetect` 项目时自动补全）。
+   - `pyproject.toml` 新增可选 extra `model = ["numpy", "scikit-learn", "torch", "transformers"]`，基础安装不引入推理依赖。
+   - 权重缺失或配置不完整时，配置自检给出警告，模型运行时不可用，网关继续回退规则检测器。
+
+后续阶段仍可将模型服务也纳入 Compose，并通过 volume 挂载权重。
+
+---
+
+## 第二阶段：跨平台启动器
+
+把分散在 PowerShell / BAT / Bash 的逻辑收拢为一个 Python 启动器（Python 已是项目依赖）：
+
+```bash
+python -m advloop preflight     # 检查 Python、Docker、端口、磁盘、网络
+python -m advloop bootstrap     # 生成 .env、初始化目录、构建镜像
+python -m advloop up            # docker compose up
+python -m advloop down          # docker compose down
+python -m advloop status        # 健康检查与日志摘要
+```
+
+要点：
+
+- 路径使用 `pathlib`，自动区分 `.venv/Scripts/python.exe` 与 `.venv/bin/python`。
+- Docker 调用统一走 `docker compose`，不再依赖 `wsl.exe`、PowerShell、`wslpath`。
+- 现有 `.bat` / `.ps1` 保留为薄包装，只设置默认参数并调用 Python 启动器。
+- 短期仍以 Windows 为主时，可先保留 `deploy.ps1`，把通用逻辑抽到 Python，Linux 下用 `scripts/up.sh` 或 `make up` 复用。
+
+---
+
+## 第三阶段：统一 Compose 与网络
+
+- 把 `artex/docker-compose.yml`、各 `labs/*/compose.yaml`、控制台、检测网关、模型服务合并或通过 `include` 组合。
+- 检测网关目前是 6 个独立进程（8080-8085，每个对应一个靶场）：
+  - 短期：一个 Compose 服务内启动 6 个网关进程。
+  - 长期：一个网关进程监听多个端口，或按 `Host` / 路径路由，减少进程和端口管理复杂度。
+- 数据库不通过宿主机端口暴露，容器内直连。
+- 日志统一输出到 stdout，按需挂载 volume，便于容器与排查。
+- 代理配置通过环境变量传入构建阶段，替代写死 `7897` 的说明。
+
+---
+
+## 第四阶段：CI/CD 与可重复性
+
+- 最小 CI 流水线：
+  - `pytest` 在 Ubuntu 和 Windows 上跑核心逻辑测试。
+  - `docker compose config` 校验编排文件。
+  - 可选 Docker 冒烟测试：启动一个靶场 + 网关 + 控制台，发一次请求并校验真值结果。
+- 锁定依赖版本（`uv.lock` / `requirements.lock`），镜像继续使用 digest。
+- 提供发布脚本：生成 `.env`、拉取或构建镜像、执行 smoke test。
+- 凭据只通过环境变量或宿主机挂载注入，不进入镜像和仓库。
+
+---
+
+## 最小可行方案
+
+如果当前仅需“换一台 Windows + WSL 机器方便部署”，只做三件事：
+
+1. 统一 WSL 发行版配置，去掉所有硬编码 `DockerEngine`。
+2. `deploy.ps1` 中本机路径改为相对路径或环境变量；模型配置缺失时自动使用规则检测器。
+3. 为 `.env`、模型权重、实验数据提供显式迁移或备份脚本，并用一条命令完成 `git clone → deploy → 配置 LLM`。
+
+---
+
+## 优先级
+
+| 顺序 | 内容 | 解决的问题 |
+| --- | --- | --- |
+| 1 | 统一配置、去硬编码、配置自检 | 换机后因发行版名、模型路径、本地数据缺失而失败 |
+| 2 | 核心服务纳入 Compose，服务名通信 | 跨平台与网络假设（`127.0.0.1`、WSL 宿主机 IP） |
+| 3 | 跨平台 Python 启动器 | 替换 PowerShell / WSL 启动逻辑 |
+| 4 | 模型打包、CI 冒烟测试、镜像发布 | 可重复部署与回归验证 |
+
+最终目标：Windows（WSL 或 Docker Desktop）、Linux 服务器和 CI 均通过同一套 `docker compose` 与配置完成部署，不依赖特定 WSL 发行版名称或宿主机路径。

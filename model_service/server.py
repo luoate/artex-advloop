@@ -18,6 +18,7 @@ from pathlib import Path
 
 from model_service.distilbert_svm import DistilBertSVM
 from model_service.http_api import run_service
+from project_config import load_dotenv
 
 
 def main() -> None:
@@ -27,6 +28,8 @@ def main() -> None:
         加载模型文件与编码器（可能耗时较长），随后阻塞运行 HTTP 服务。
         环境变量缺失/非法时，由 ``DistilBertSVM`` 或 ``int``/``Path`` 抛出异常退出。
     """
+    # 直接手动启动本模块时也可从项目根目录 .env 读取模型路径与端口（不覆盖已有环境变量）。
+    load_dotenv(root=Path(__file__).resolve().parents[1])
     model_path = Path(os.environ.get("SQLI_SVM_MODEL_PATH", ""))
     model_version = os.environ.get("SQLI_SVM_MODEL_VERSION", "").strip()
     inference = DistilBertSVM(

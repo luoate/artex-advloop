@@ -10,7 +10,7 @@
 #
 # 参数：
 #   -ProjectRoot   必填，项目根目录（必须是 Windows 盘符路径，以便换算为 WSL /mnt/<drive>/... 路径）。
-#   -WslDistro     WSL 发行版，默认 DockerEngine。
+#   -WslDistro     WSL 发行版；留空时依次读取环境变量 ADVLOOP_WSL_DISTRO、项目 .env、默认 DockerEngine。
 #   -Quiet         不打印“按任意键关闭窗口”也不等待按键，供脚本/自动回滚调用。
 #
 # 失败处理：
@@ -19,7 +19,7 @@
 # ============================================================================
 param(
   [Parameter(Mandatory = $true)][string]$ProjectRoot,
-  [string]$WslDistro = "DockerEngine",
+  [string]$WslDistro = "",
   [switch]$Quiet
 )
 
@@ -32,6 +32,30 @@ $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+# 读取项目 .env 中指定键的值；文件或键不存在时返回空串。
+function Get-DotEnvValue([string]$Key) {
+  $envFile = if ($env:ADVLOOP_ENV_FILE) { $env:ADVLOOP_ENV_FILE } else { Join-Path $root ".env" }
+  if (-not (Test-Path -LiteralPath $envFile)) { return "" }
+  foreach ($line in Get-Content -LiteralPath $envFile -Encoding UTF8) {
+    if ($line -match "^\s*(?:export\s+)?$([regex]::Escape($Key))\s*=\s*(.*)$") {
+      $value = $Matches[1].Trim()
+      if ($value -match "^'(.*)'$") { return $Matches[1] }
+      if ($value -match '^"(.*)"$') { return $Matches[1] }
+      return ($value -replace "\s+#.*$", "").Trim()
+    }
+  }
+  return ""
+}
+
+# 统一 WSL 发行版配置：命令行参数 > 环境变量 ADVLOOP_WSL_DISTRO > .env > DockerEngine。
+if (-not $WslDistro) {
+  if ($env:ADVLOOP_WSL_DISTRO) { $WslDistro = $env:ADVLOOP_WSL_DISTRO }
+  else {
+    $fromEnvFile = Get-DotEnvValue "ADVLOOP_WSL_DISTRO"
+    if ($fromEnvFile) { $WslDistro = $fromEnvFile } else { $WslDistro = "DockerEngine" }
+  }
+}
 $logPath = Join-Path $logDir "shutdown.log"
 $script:Errors = 0
 
@@ -102,7 +126,7 @@ if (Test-Path -LiteralPath $keepAlivePidPath) {
         $keepAlive.CommandLine -match [regex]::Escape($WslDistro) -and
         $keepAlive.CommandLine -match "sleep\s+infinity") {
       Stop-Process -Id $keepAlivePid -Force -ErrorAction SilentlyContinue
-      Write-Log "已停止 DockerEngine WSL 保持会话（PID $keepAlivePid）。"
+      Write-Log "已停止 WSL 发行版 $WslDistro 的保持会话（PID $keepAlivePid）。"
     }
   }
   Remove-Item -LiteralPath $keepAlivePidPath -Force -ErrorAction SilentlyContinue

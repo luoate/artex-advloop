@@ -25,12 +25,25 @@ Dashboard、检测网关与启动脚本共用两份本地配置：
 
 | 字段 | 用途 |
 | --- | --- |
-| `working_dir` | 工作目录，相对路径基于项目根目录；可用 `{root}`、`{working_dir}` 占位符 |
+| `working_dir` | 工作目录，相对路径基于项目根目录；支持全部占位符 |
 | `command` | 非空字符串数组；第一个元素为可执行文件，相对路径基于 `working_dir` |
-| `env` | 追加到子进程环境的键值；值支持 `{root}`、`{working_dir}` 占位符 |
+| `env` | 追加到子进程环境的键值；值支持全部占位符 |
 | `health_timeout_s` | 启动后等待 `base_url` 健康检查通过的最长秒数，默认 120 |
 
-示例（当前仓库自带的 DistilBERT-SVM 配置）：
+占位符（路径字段与 `env` 值均可用，运行时先加载项目根目录 `.env`，进程环境变量优先）：
+
+| 占位符 | 解析结果 |
+| --- | --- |
+| `{root}` | 项目根目录绝对路径 |
+| `{working_dir}` | 解析后的工作目录 |
+| `{models}` | 模型权重目录：`MODELS_DIR`（相对路径基于项目根目录），默认 `<root>/models` |
+| `{venv_python}` | 项目虚拟环境解释器：Windows 为 `.venv/Scripts/python.exe`，其他平台为 `.venv/bin/python` |
+| `{env:NAME}` | 环境变量 `NAME` 的值；未设置时校验报错 |
+| `{env:NAME:-默认值}` | 环境变量未设置或为空时使用默认值，默认值内可继续写其他占位符 |
+
+必填环境变量缺失只会让对应 profile 不可用（控制台启动模型和 `project_config check` 给出提示），检测网关仍会回退到规则检测器。
+
+示例（当前仓库自带的 DistilBERT-SVM 配置，仓库外路径全部从 `.env` 读取）：
 
 ```json
 {
@@ -49,11 +62,12 @@ Dashboard、检测网关与启动脚本共用两份本地配置：
         "kind": "command",
         "working_dir": ".",
         "command": [
-          "../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe",
-          "-m", "model_service.server"
+          "{env:SQLI_SVM_PYTHON:-{venv_python}}",
+          "-m",
+          "model_service.server"
         ],
         "env": {
-          "SQLI_SVM_MODEL_PATH": "{root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl",
+          "SQLI_SVM_MODEL_PATH": "{env:SQLI_SVM_MODEL_PATH}",
           "SQLI_SVM_MODEL_VERSION": "distilbert-svm-samples-black-white-seed42-v1",
           "SQLI_SVM_HOST": "127.0.0.1",
           "SQLI_SVM_PORT": "8091",
@@ -65,6 +79,15 @@ Dashboard、检测网关与启动脚本共用两份本地配置：
   ]
 }
 ```
+
+对应的项目 `.env`（`deploy.ps1` 检测到相邻 `webdetect` 项目时会自动补全）：
+
+```dotenv
+SQLI_SVM_PYTHON={root}/../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe
+SQLI_SVM_MODEL_PATH={root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl
+```
+
+权重放在其他位置时只需修改 `.env`。模型推理依赖不随基础安装引入，需要时执行 `pip install -e ".[model]"` 安装 `numpy`、`scikit-learn`、`torch`、`transformers`。
 
 多模型约定：
 
@@ -153,6 +176,12 @@ Dashboard、检测网关与启动脚本共用两份本地配置：
 在 `gateway/detector/adapters/` 新增一个继承 `ModelAdapter` 的文件，实现 `infer(req)` 与类方法 `probe(profile, timeout_s=..., threshold=...)`，可选实现 `validate_options(profile)`；然后在 `gateway/detector/adapters/__init__.py` 的 `ADAPTERS` 中注册名称。配置校验、网关调用、接口测试和运行时控制会自动使用新适配器。
 
 ## 运行时与生命周期
+
+修改配置文件或 `.env` 后先运行配置自检（检查 JSON、占位符、解释器、工作目录与权重路径）：
+
+```powershell
+.venv\Scripts\python.exe -m project_config check
+```
 
 ```powershell
 # 启动配置中的模型（省略 ID 时用 .local/detector.json 的 model_id 或 default_profile）

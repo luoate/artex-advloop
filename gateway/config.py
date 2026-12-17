@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gateway.detector.settings import gateway_settings
+from project_config import load_dotenv
 
 
 def _parse_upstreams(raw: str) -> dict[str, str]:
@@ -89,6 +90,8 @@ class GatewayConfig:
             ``GATEWAY_UPSTREAMS`` 格式错误时由 ``_parse_upstreams`` 抛出 ValueError；
             ``GATEWAY_THRESHOLD`` 无法转换为 float 时抛出 ValueError。
         """
+        # 先加载项目根目录 .env（不覆盖已有进程环境变量），让 .env 中的 GATEWAY_* 生效。
+        load_dotenv(root=Path(root) if root is not None else None)
         # 设置文件是事实来源；少量环境变量保留为显式的进程级覆盖（供启动脚本和测试使用）。
         saved = gateway_settings(root)
         # 环境变量为空串时回退到设置文件中的 detector 值。

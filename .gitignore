@@ -33,3 +33,6 @@ labs/vulnado/app/target/
 
 # 运行期归档
 reports/campaigns/
+
+# 本地工具配置（含本机绝对路径）
+.claude/

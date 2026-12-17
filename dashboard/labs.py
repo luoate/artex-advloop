@@ -29,8 +29,8 @@ from pathlib import Path
 
 import httpx
 
-# 运行 Docker/靶场的 WSL 发行版名称。
-WSL_DISTRO = os.getenv("WSL_DISTRO", "DockerEngine")
+from project_config import wsl_distro
+
 # 项目 labs 目录的绝对路径。
 LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
 # 所有靶场（已集成 + 候选）的唯一数据来源。运行时可不可用由健康检查决定；
@@ -75,8 +75,12 @@ class LabSpec:
 
 
 def _wsl_script(script: str) -> list[str]:
-    """构造通过 WSL 在指定发行版中以 bash 登录 shell 执行脚本的命令行参数。"""
-    return ["wsl", "-d", WSL_DISTRO, "-e", "bash", "-lc", script]
+    """构造通过 WSL 在指定发行版中以 bash 登录 shell 执行脚本的命令行参数。
+
+    发行版名称每次调用时从 ``project_config.wsl_distro()`` 读取，统一使用
+    环境变量 ``ADVLOOP_WSL_DISTRO``（默认 DockerEngine），不再单独读取 WSL_DISTRO。
+    """
+    return ["wsl", "-d", wsl_distro(), "-e", "bash", "-lc", script]
 
 
 def _wsl_root() -> str:

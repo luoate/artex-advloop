@@ -5,7 +5,7 @@ REM ARTEX AdvLoop 一键部署入口（Windows 批处理）
 REM ----------------------------------------------------------------------------
 REM 用途：
 REM   调用 scripts\deploy.ps1 完成环境准备与首次部署：
-REM   创建 Python 虚拟环境、安装依赖、生成 .env 随机密钥、检查 WSL DockerEngine 与 Docker Engine、
+REM   创建 Python 虚拟环境、安装依赖、生成 .env 随机密钥、检查 WSL 发行版（ADVLOOP_WSL_DISTRO）与 Docker Engine、
 REM   构建六个靶场镜像，并调用 start-all.ps1 启动等。完成后自动打开控制台 http://127.0.0.1:8090。
 REM
 REM 流程：

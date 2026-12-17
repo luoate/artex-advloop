@@ -14,7 +14,7 @@
 #
 # 参数：
 #   -ProjectRoot   必填，项目根目录（必须位于 Windows 盘符路径，以便换算成 /mnt/<drive>/...）。
-#   -WslDistro     WSL 发行版，默认 DockerEngine（Docker 运行在该 WSL 发行版内）。
+#   -WslDistro     WSL 发行版；留空时依次读取环境变量 ADVLOOP_WSL_DISTRO、项目 .env、默认 DockerEngine。
 #
 # 依赖：
 #   Windows PowerShell、.venv\Scripts\python.exe、wsl.exe 及目标发行版内的 Docker Engine、
@@ -27,7 +27,7 @@
 # ============================================================================
 param(
   [Parameter(Mandatory = $true)][string]$ProjectRoot,
-  [string]$WslDistro = "DockerEngine"
+  [string]$WslDistro = ""
 )
 
 # 原生工具（python/wsl）输出中文时可能受 Windows 控制台代码页影响，这里统一为 UTF-8 输出，
@@ -43,6 +43,30 @@ $logDir = Join-Path $root "logs"
 $logPath = Join-Path $logDir "startup.log"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $script:LogPath = $logPath
+
+# 读取项目 .env 中指定键的值；文件或键不存在时返回空串。
+function Get-DotEnvValue([string]$Key) {
+  $envFile = if ($env:ADVLOOP_ENV_FILE) { $env:ADVLOOP_ENV_FILE } else { Join-Path $root ".env" }
+  if (-not (Test-Path -LiteralPath $envFile)) { return "" }
+  foreach ($line in Get-Content -LiteralPath $envFile -Encoding UTF8) {
+    if ($line -match "^\s*(?:export\s+)?$([regex]::Escape($Key))\s*=\s*(.*)$") {
+      $value = $Matches[1].Trim()
+      if ($value -match "^'(.*)'$") { return $Matches[1] }
+      if ($value -match '^"(.*)"$') { return $Matches[1] }
+      return ($value -replace "\s+#.*$", "").Trim()
+    }
+  }
+  return ""
+}
+
+# 统一 WSL 发行版配置：命令行参数 > 环境变量 ADVLOOP_WSL_DISTRO > .env > DockerEngine。
+if (-not $WslDistro) {
+  if ($env:ADVLOOP_WSL_DISTRO) { $WslDistro = $env:ADVLOOP_WSL_DISTRO }
+  else {
+    $fromEnvFile = Get-DotEnvValue "ADVLOOP_WSL_DISTRO"
+    if ($fromEnvFile) { $WslDistro = $fromEnvFile } else { $WslDistro = "DockerEngine" }
+  }
+}
 $script:WslDistro = $WslDistro
 $exitCode = 0
 $wslKeepAlivePidPath = Join-Path $root ".local\wsl-keepalive.pid"
@@ -101,7 +125,7 @@ function Start-WslKeepAlive {
       if ($existing -and $existing.Name -eq "wsl.exe" -and
           $existing.CommandLine -match [regex]::Escape($WslDistro) -and
           $existing.CommandLine -match "sleep\s+infinity") {
-        Write-Log "复用 DockerEngine WSL 保持会话（PID $savedPid）。"
+        Write-Log "复用 WSL 发行版 $($script:WslDistro) 的保持会话（PID $savedPid）。"
         return
       }
     }
@@ -120,7 +144,7 @@ function Start-WslKeepAlive {
     throw "无法保持 WSL 发行版 $WslDistro 运行。"
   }
   Set-Content -LiteralPath $wslKeepAlivePidPath -Value $keepAlive.Id -Encoding ASCII
-  Write-Log "已启动 DockerEngine WSL 保持会话（PID $($keepAlive.Id)）。"
+  Write-Log "已启动 WSL 发行版 $($script:WslDistro) 的保持会话（PID $($keepAlive.Id)）。"
 }
 
 # 启动前的控制台清理：检查 8090 端口监听者，仅当进程命令行匹配 dashboard.server 时才强制结束；
@@ -149,7 +173,7 @@ try {
   $qWslRoot = Quote-Bash $wslRoot
 
   # 保持 WSL 会话存活，避免后续 docker compose 启动的容器随 wsl 命令退出而停止。
-  Write-Log "保持 DockerEngine WSL 会话运行，防止后台容器因命令结束而停止。"
+  Write-Log "保持 WSL 发行版 $($script:WslDistro) 会话运行，防止后台容器因命令结束而停止。"
   Start-WslKeepAlive
 
   # [1/6] 启动 ARTEX：仅当 artex/.env 存在时执行 docker compose up -d，否则跳过。

@@ -6,7 +6,7 @@ REM ----------------------------------------------------------------------------
 REM 用途与流程：
 REM   1) 切换控制台代码页为 UTF-8（65001），确保中文输出正常显示；
 REM   2) 将 PROJECT_ROOT 设为批处理所在目录的绝对路径（脚本目录的父级规范路径）；
-REM   3) 选择 WSL 发行版：优先环境变量 ARTEX_WSL_DISTRO，未设置时默认 DockerEngine，
+REM   3) 选择 WSL 发行版：优先环境变量 ADVLOOP_WSL_DISTRO（可写入 .env），未设置时默认 DockerEngine，
 REM      Docker 运行在该 WSL 发行版内，而不是 Windows Docker Desktop；
 REM   4) 调用 scripts\start-all.ps1 以绕过执行策略的方式启动标题、模型服务、检测网关、
 REM      控制台以及 ARTEX，并记录返回的 ERRORLEVEL；
@@ -22,8 +22,8 @@ setlocal EnableExtensions
 title ARTEX 对抗迭代环境
 REM 计算项目根目录绝对路径，兼容从任意目录双击或快捷方式启动。
 for %%I in ("%~dp0.") do set "PROJECT_ROOT=%%~fI"
-REM WSL 发行版选择：环境变量覆盖，默认 DockerEngine。
-set "WSL_DISTRO=%ARTEX_WSL_DISTRO%"
+REM WSL 发行版选择：环境变量 ADVLOOP_WSL_DISTRO 覆盖，默认 DockerEngine。
+set "WSL_DISTRO=%ADVLOOP_WSL_DISTRO%"
 if "%WSL_DISTRO%"=="" set "WSL_DISTRO=DockerEngine"
 
 echo 正在启动 ARTEX 对抗迭代环境，请稍候...
@@ -53,7 +53,7 @@ if errorlevel 1 (
 )
 
 REM 用户确认停止：调用 stop-all.ps1 -Quiet 清理全部服务并记录退出码。
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%\scripts\stop-all.ps1" -ProjectRoot "%PROJECT_ROOT%" -WslDistro "DockerEngine" -Quiet
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%\scripts\stop-all.ps1" -ProjectRoot "%PROJECT_ROOT%" -WslDistro "%WSL_DISTRO%" -Quiet
 set "STOP_RESULT=%ERRORLEVEL%"
 REM 停止流程有失败时提示查看 logs\shutdown.log 并停留；成功则短暂延时后自动关闭。
 if not "%STOP_RESULT%"=="0" (

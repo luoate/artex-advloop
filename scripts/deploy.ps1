@@ -13,7 +13,8 @@
 #
 # 参数：
 #   -ProjectRoot       项目根目录；留空时取本脚本所在 scripts 目录的上一级。
-#   -WslDistro         运行 Docker Engine 的 WSL 发行版；留空时读取 ARTEX_WSL_DISTRO，再回退到 DockerEngine。
+#   -WslDistro         运行 Docker Engine 的 WSL 发行版；留空时读取环境变量 ADVLOOP_WSL_DISTRO，
+#                      再读取项目 .env 中的 ADVLOOP_WSL_DISTRO，最后回退到 DockerEngine。
 #   -DockerProxyPort   Docker 拉取代理端口；大于 0 时调用 setup-docker-proxy.sh 将 dockerd 指向宿主代理，
 #                      常见值为 Clash/V2Ray 的 7897；0 表示不配置。
 #   -SkipLabImages     跳过 [5/6] 靶场镜像构建（例如镜像已存在或只想准备环境）。
@@ -46,9 +47,28 @@ $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $logDir = Join-Path $root "logs"
 $logPath = Join-Path $logDir "deploy.log"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-# WSL 发行版优先级：显式参数 > 环境变量 ARTEX_WSL_DISTRO > 默认 DockerEngine。
+# 读取项目 .env 中指定键的值；文件或键不存在时返回空串（与 Python project_config 的解析保持一致）。
+function Get-DotEnvValue([string]$Key) {
+  $envFile = if ($env:ADVLOOP_ENV_FILE) { $env:ADVLOOP_ENV_FILE } else { Join-Path $root ".env" }
+  if (-not (Test-Path -LiteralPath $envFile)) { return "" }
+  foreach ($line in Get-Content -LiteralPath $envFile -Encoding UTF8) {
+    if ($line -match "^\s*(?:export\s+)?$([regex]::Escape($Key))\s*=\s*(.*)$") {
+      $value = $Matches[1].Trim()
+      if ($value -match "^'(.*)'$") { return $Matches[1] }
+      if ($value -match '^"(.*)"$') { return $Matches[1] }
+      return ($value -replace "\s+#.*$", "").Trim()
+    }
+  }
+  return ""
+}
+
+# WSL 发行版优先级：显式参数 > 环境变量 ADVLOOP_WSL_DISTRO > .env 中的 ADVLOOP_WSL_DISTRO > 默认 DockerEngine。
 if (-not $WslDistro) {
-  if ($env:ARTEX_WSL_DISTRO) { $WslDistro = $env:ARTEX_WSL_DISTRO } else { $WslDistro = "DockerEngine" }
+  if ($env:ADVLOOP_WSL_DISTRO) { $WslDistro = $env:ADVLOOP_WSL_DISTRO }
+  else {
+    $fromEnvFile = Get-DotEnvValue "ADVLOOP_WSL_DISTRO"
+    if ($fromEnvFile) { $WslDistro = $fromEnvFile } else { $WslDistro = "DockerEngine" }
+  }
 }
 $script:LogPath = $logPath
 
@@ -153,6 +173,28 @@ try {
     Write-Log "已从 .env.example 创建 .env。"
   }
 
+  # 若项目 .env 尚未配置模型路径，且相邻 webdetect 项目存在，则写入带 {root} 占位符的路径
+  # （{root} 由模型运行时按当前机器解析，不使用硬编码绝对路径）。
+  $envText = Get-Content -LiteralPath $rootEnv -Raw -Encoding UTF8
+  $parentDir = Split-Path -Parent $root
+  $externalPython = Join-Path $parentDir "webdetect\Final-project-SQL-injection-pipeline\.eval_venv\Scripts\python.exe"
+  $externalModel = Join-Path $parentDir "webdetect\Final-project-SQL-injection-pipeline\release_assets_retrained\svm\main_svm_seed42.pkl"
+  if ((Test-Path -LiteralPath $externalPython) -and (Test-Path -LiteralPath $externalModel)) {
+    $envChanged = $false
+    if ($envText -notmatch "(?m)^SQLI_SVM_PYTHON=\S+") {
+      $envText = Set-EnvValue $envText "SQLI_SVM_PYTHON" "{root}/../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe"
+      $envChanged = $true
+    }
+    if ($envText -notmatch "(?m)^SQLI_SVM_MODEL_PATH=\S+") {
+      $envText = Set-EnvValue $envText "SQLI_SVM_MODEL_PATH" "{root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl"
+      $envChanged = $true
+    }
+    if ($envChanged) {
+      Write-TextUtf8NoBom $rootEnv $envText
+      Write-Log "已在 .env 中写入 DistilBERT-SVM 模型运行时路径。"
+    }
+  }
+
   # artex/data 作为 ARTEX 的宿主机数据目录挂载点；先确保目录存在。
   $artexDir = Join-Path $root "artex"
   $artexData = Join-Path $artexDir "data"
@@ -191,8 +233,20 @@ try {
     Write-Log "已更新 artex/.env：随机密钥与 WSL 数据目录已写入。"
   }
 
+  # 配置自检：打印 .env、模型配置、目录、WSL/Docker 与端口状态；有 error 时提示但不中断部署。
+  Write-Log "运行配置自检..."
+  Push-Location $root
+  try {
+    $checkOutput = & $venvPython -X utf8 -m project_config check --root $root 2>&1
+    $checkCode = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  foreach ($line in $checkOutput) { Write-Log ([string]$line) }
+  if ($checkCode -ne 0) { Write-Log "配置自检发现错误，请检查上方输出。" }
+
   # [4/6] 检查 WSL 发行版与 Docker Engine。
-  # 先列出发行版，确认用户指定的 DockerEngine（或自定义发行版）存在；
+  # 先列出发行版，确认用户指定的 WSL 发行版（默认 DockerEngine）存在；
   # 再在 WSL 内执行 docker info，若失败尝试 sudo -n service docker start 启动一次。
   Write-Log "[4/6] 检查 WSL 与 Docker..."
   # wsl.exe -l -q 的输出可能带 UTF-16 NUL 字符和空白，这里清理后再做包含判断。
@@ -200,7 +254,7 @@ try {
   $rawDistros = & $wslExe -l -q 2>$null
   $distros = @($rawDistros | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ })
   if ($distros -notcontains $WslDistro) {
-    throw "未找到 WSL 发行版 '$WslDistro'。请先安装带 Docker Engine 的 WSL 发行版，或设置环境变量 ARTEX_WSL_DISTRO 指定已有发行版。"
+    throw "未找到 WSL 发行版 '$WslDistro'。请先安装带 Docker Engine 的 WSL 发行版，或设置环境变量 ADVLOOP_WSL_DISTRO（或写入 .env）指定已有发行版。"
   }
   # 检查阶段需要根据原生命令退出码分支，因此临时把 ErrorActionPreference 设为 Continue，
   # 避免 wsl/docker 向 stderr 输出信息时被 PowerShell 当成终止错误；结束后恢复原设置。

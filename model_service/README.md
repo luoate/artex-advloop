@@ -97,9 +97,9 @@ if __name__ == "__main__":
   "runtime": {
     "kind": "command",
     "working_dir": ".",
-    "command": ["{root}/.venv/Scripts/python.exe", "-m", "model_service.my_model"],
+    "command": ["{env:MY_MODEL_PYTHON:-{venv_python}}", "-m", "model_service.my_model"],
     "env": {
-      "MY_MODEL_PATH": "{root}/path/to/weights",
+      "MY_MODEL_PATH": "{models}/my_model/weights.pkl",
       "MY_MODEL_VERSION": "my-model-v1",
       "MY_MODEL_HOST": "127.0.0.1",
       "MY_MODEL_PORT": "8101"
@@ -111,7 +111,8 @@ if __name__ == "__main__":
 
 要点：
 
-- `command[0]` 是运行该脚本的 Python 解释器：依赖装在项目 `.venv` 就写 `{root}/.venv/Scripts/python.exe`；装在别的虚拟环境（如带 torch 的环境）就写那个环境的解释器路径。
+- `command[0]` 是运行该脚本的 Python 解释器：默认 `{venv_python}` 指向项目 `.venv`（跨平台自动选择 `Scripts/python.exe` 或 `bin/python`）；依赖装在别的虚拟环境（如带 torch 的环境）时，在 `.env` 设置 `MY_MODEL_PYTHON` 指向那个环境的解释器。模型权重放 `{models}/...`（`MODELS_DIR` 可改目录），不要写死本机绝对路径；其余占位符见 [`docs/model-profiles.md`](../docs/model-profiles.md)。
+- 模型依赖不随基础安装引入，在所用解释器中执行 `pip install -e ".[model]"`（或只装自己的依赖）。修改配置后运行 `.venv\Scripts\python.exe -m project_config check` 自检。
 - `base_url` 的端口要和 `MY_MODEL_PORT` 一致，且不能与已有 profile 重复（配置校验会拒绝重复的 `base_url`）。
 - `expected_model_version` 要和脚本 `health()` 返回的 `model_version` 完全一致；不想核对就留空。
 - `profiles` 可放任意数量的模型，各自独立进程与端口；检测器配置页下拉框选中后即可单独启动、测试、应用。

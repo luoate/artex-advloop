@@ -68,6 +68,7 @@ from gateway.detector.runtime import (
     stop_profile as stop_model_runtime,
 )
 from gateway.detector import settings as detector_settings
+from project_config import load_dotenv, wsl_distro
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
@@ -159,11 +160,13 @@ class FreezeInput(BaseModel):
 
 # 项目仓库根目录（dashboard/ 的上一级）与静态资源目录。
 ROOT = Path(__file__).resolve().parent.parent
+# 加载项目根目录 .env（不覆盖已有进程环境变量），统一配置入口。
+load_dotenv(root=ROOT)
 STATIC = Path(__file__).resolve().parent / "static"
 # 持久化的检测器配置（规则/模型、模式、阈值等），删除即表示未保存过。
 DETECTOR_CONFIG_PATH = ROOT / ".local" / "detector.json"
-# 重启网关/操作靶场时使用的 WSL 发行版。
-WSL_DISTRO = os.getenv("ADVLOOP_WSL_DISTRO", "DockerEngine")
+# 重启网关/操作靶场时使用的 WSL 发行版（统一由 ADVLOOP_WSL_DISTRO 配置）。
+WSL_DISTRO = wsl_distro()
 
 # 外部依赖服务地址与数据文件路径，均可用环境变量覆盖以便测试/部署。
 ARTEX_URL = os.getenv("ARTEX_URL", "http://127.0.0.1:8787")
@@ -187,7 +190,7 @@ LAB_ID = os.getenv("LAB_ID", "sqli-labs")
 BASELINES = os.getenv("BASELINE_SPECS", "labs/sqli-labs/baselines.json")
 PAYLOADS = os.getenv("PAYLOADS", "labs/sqli-labs/payloads.jsonl")
 # 可选的固定 ARTEX 回连地址（避免每次探测 WSL 宿主 IP）；为空则自动探测。
-ARTEX_TARGET = os.getenv("GATEWAY_ARTEX_TARGET", "")
+ARTEX_TARGET = os.getenv("ARTEX_TARGET", "")
 
 def _multi_tech_goal(scene: str) -> str:
     """生成默认的实验目标（campaign goal）：最大化 SQL 注入技术多样性，禁止编码绕过。
@@ -524,8 +527,8 @@ _session_password: str | None = os.getenv("ARTEX_PASSWORD") or _load_saved_passw
 def _wsl_host_ip() -> str:
     """获取 ARTEX 沙箱访问本机（Windows 网关）所用的 WSL 宿主机 IP。
 
-    优先使用已配置/缓存的 ARTEX_TARGET；否则在 DockerEngine 发行版里通过
-    ``ip route`` 读取默认路由网关地址（即 Windows 宿主机的虚拟网卡 IP）。
+    优先使用已配置/缓存的 ARTEX_TARGET；否则在 WSL_DISTRO（ADVLOOP_WSL_DISTRO）
+    发行版里通过 ``ip route`` 读取默认路由网关地址（即 Windows 宿主机的虚拟网卡 IP）。
     结果会缓存到全局 ARTEX_TARGET，之后不再重复调用 wsl.exe。
     超时 10 秒；任何子进程错误都被忽略并返回当前 ARTEX_TARGET（可能为空串）。
     """
@@ -534,7 +537,7 @@ def _wsl_host_ip() -> str:
         return ARTEX_TARGET
     try:
         result = subprocess.run(
-            ["wsl.exe", "-d", "DockerEngine", "-e", "bash", "-lc", "ip route | awk '/default/{print $3; exit}'"],
+            ["wsl.exe", "-d", WSL_DISTRO, "-e", "bash", "-lc", "ip route | awk '/default/{print $3; exit}'"],
             capture_output=True,
             text=True,
             encoding="utf-8",

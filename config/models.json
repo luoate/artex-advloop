@@ -14,12 +14,12 @@
         "kind": "command",
         "working_dir": ".",
         "command": [
-          "../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe",
+          "{env:SQLI_SVM_PYTHON:-{venv_python}}",
           "-m",
           "model_service.server"
         ],
         "env": {
-          "SQLI_SVM_MODEL_PATH": "{root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl",
+          "SQLI_SVM_MODEL_PATH": "{env:SQLI_SVM_MODEL_PATH}",
           "SQLI_SVM_MODEL_VERSION": "distilbert-svm-samples-black-white-seed42-v1",
           "SQLI_SVM_HOST": "127.0.0.1",
           "SQLI_SVM_PORT": "8091",

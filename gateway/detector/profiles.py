@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from gateway.detector.adapters import adapter_class, adapter_names
+from project_config import load_dotenv, models_dir, venv_python
 
 # 项目根目录：本文件位于 <root>/gateway/detector/profiles.py，向上两级即项目根目录。
 ROOT = Path(__file__).resolve().parents[2]
@@ -346,12 +348,20 @@ def select_profile(profiles: list[dict], profile_id: str = "", default_id: str =
     raise ModelProfileError("模型配置文件中没有可用模型")
 
 
+# 匹配 ``{env:NAME}`` 或 ``{env:NAME:-默认值}`` 环境变量占位符。
+_ENV_PLACEHOLDER_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
 def expand_placeholders(value: str, root: Path, working_dir: Path) -> str:
-    """将配置字符串中的路径占位符替换为当前机器上的实际目录。
+    """将配置字符串中的占位符替换为当前机器上的实际路径或环境变量值。
 
     支持的占位符：
         ``{root}``        -> 项目根目录；
-        ``{working_dir}`` -> 解析后的工作目录。
+        ``{working_dir}`` -> 解析后的工作目录；
+        ``{models}``      -> 模型权重目录（环境变量 ``MODELS_DIR``，默认 ``<root>/models``）；
+        ``{venv_python}`` -> 项目虚拟环境解释器（Windows 为 Scripts/python.exe，POSIX 为 bin/python）；
+        ``{env:NAME}``    -> 环境变量 NAME 的值，未设置时抛出 ModelProfileError；
+        ``{env:NAME:-默认值}`` -> 未设置或为空时使用默认值（默认值中可继续使用其他占位符）。
 
     参数：
         value: 可能包含占位符的原始字符串（命令参数、环境变量值、工作目录等）。
@@ -360,9 +370,35 @@ def expand_placeholders(value: str, root: Path, working_dir: Path) -> str:
 
     返回：
         替换占位符后的字符串。
+
+    异常：
+        ModelProfileError: ``{env:NAME}`` 引用的环境变量未设置且没有默认值。
     """
-    # 将配置中的路径占位符替换为当前机器上的实际目录。
-    return value.replace("{root}", str(root)).replace("{working_dir}", str(working_dir))
+    # 第一轮替换路径类占位符，使 {env:NAME:-{venv_python}} 这类默认值先变成具体路径。
+    def replace_paths(text: str) -> str:
+        return (
+            text.replace("{root}", str(root))
+            .replace("{working_dir}", str(working_dir))
+            .replace("{models}", str(models_dir(root)))
+            .replace("{venv_python}", str(venv_python(root)))
+        )
+
+    expanded = replace_paths(value)
+
+    # 展开环境变量占位符；空值视为未设置，与 shell 的 :- 语义一致。
+    def replace_env(match: re.Match) -> str:
+        name, default = match.group(1), match.group(2)
+        current = os.environ.get(name)
+        if current is None or current == "":
+            if default is None:
+                raise ModelProfileError(f"模型运行时配置引用了未设置的环境变量：{name}")
+            current = default
+        return current
+
+    if "{env:" in expanded:
+        expanded = _ENV_PLACEHOLDER_RE.sub(replace_env, expanded)
+    # 环境变量的值本身可能包含 {root}/{models} 等占位符，再做一次路径替换。
+    return replace_paths(expanded)
 
 
 def resolve_runtime(profile: dict, root: Path) -> dict:
@@ -391,6 +427,8 @@ def resolve_runtime(profile: dict, root: Path) -> dict:
     if runtime.get("kind") != "command":
         return {"kind": "external"}
     root = Path(root).resolve()
+    # 加载项目 .env（不覆盖已有进程环境变量），供 {env:NAME} 占位符读取模型路径等配置。
+    load_dotenv(root=root)
     # 工作目录可使用绝对路径，也可相对于项目根目录。
     raw_dir = expand_placeholders(runtime["working_dir"], root, root)
     working_dir = Path(raw_dir)

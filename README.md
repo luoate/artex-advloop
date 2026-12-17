@@ -17,7 +17,7 @@ artex-advloop/
 └─ docs/             # 设计文档
 ```
 
-设计说明见 [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)。
+设计说明见 [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)，跨环境部署改造方案见 [docs/deployment-roadmap.md](docs/deployment-roadmap.md)。
 
 ## 一键启动（Windows）
 
@@ -25,17 +25,18 @@ artex-advloop/
 
 启动窗口会保持打开；输入 `STOP` 并回车会停止本项目的控制台、模型服务、网关、靶场、MariaDB 与 ARTEX 容器。直接点击窗口关闭按钮时，Windows 不会可靠地运行批处理清理步骤；这种情况下请再双击 `stop-artex-advloop.bat`。启动记录写入 `logs/startup.log`。
 
-首次使用前需按下方步骤完成依赖安装、ARTEX 的 `artex/.env` 配置，以及 WSL 发行版 `DockerEngine` 初始化。DVWA 的安全等级在控制台“新建实验”中选择；启动脚本会准备 Low、Medium、High 三种会话。
+首次使用前需按下方步骤完成依赖安装、ARTEX 的 `artex/.env` 配置，以及 WSL 发行版 `DockerEngine` 初始化（可用环境变量或 `.env` 中的 `ADVLOOP_WSL_DISTRO` 指定其他发行版名）。DVWA 的安全等级在控制台“新建实验”中选择；启动脚本会准备 Low、Medium、High 三种会话。
 
 ## 新环境一键部署
 
-把项目复制/克隆到另一台 Windows 机器，先确认已安装 Python 3.11+，且 WSL 中存在带 Docker Engine 的发行版（默认名 `DockerEngine`，可用环境变量 `ARTEX_WSL_DISTRO` 指定其他名称），然后双击根目录的 `deploy-artex-advloop.bat`。脚本会自动：
+把项目复制/克隆到另一台 Windows 机器，先确认已安装 Python 3.11+，且 WSL 中存在带 Docker Engine 的发行版（默认名 `DockerEngine`，可用环境变量或 `.env` 中的 `ADVLOOP_WSL_DISTRO` 指定其他名称），然后双击根目录的 `deploy-artex-advloop.bat`。脚本会自动：
 
-1. 创建 `.venv` 并安装 `.[dev]` 依赖；
-2. 从模板生成/补全 `.env` 与 `artex/.env`（随机数据库密码与鉴权令牌，并把 `ARTEX_HOST_DATA_DIR` 写成当前路径对应的 WSL 数据目录）；
-3. 检查 WSL 发行版与 Docker Engine（未运行时尝试启动）；
-4. 构建六个靶场镜像（`-SkipLabImages` 可跳过，首次启动某个靶场时再按需构建）；
-5. 调用 `scripts/start-all.ps1` 启动 ARTEX、检测网关与控制台。
+1. 创建 `.venv` 并安装 `.[dev]` 依赖（需要 DistilBERT-SVM 本地模型时再安装 `.[model]`）；
+2. 从模板生成/补全 `.env` 与 `artex/.env`（随机数据库密码与鉴权令牌，并把 `ARTEX_HOST_DATA_DIR` 写成当前路径对应的 WSL 数据目录）；若相邻 `webdetect` 项目存在且 `.env` 未配置模型路径，会写入 `{root}` 占位符形式的 `SQLI_SVM_PYTHON` / `SQLI_SVM_MODEL_PATH`；
+3. 运行配置自检（`python -m project_config check`）；
+4. 检查 WSL 发行版与 Docker Engine（未运行时尝试启动）；
+5. 构建六个靶场镜像（`-SkipLabImages` 可跳过，首次启动某个靶场时再按需构建）；
+6. 调用 `scripts/start-all.ps1` 启动 ARTEX、检测网关与控制台。
 
 若 Docker Hub 拉取缓慢，配置代理后重跑：
 
@@ -43,7 +44,7 @@ artex-advloop/
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -DockerProxyPort 7897
 ```
 
-部署日志写入 `logs/deploy.log`。日常启动/停止仍使用 `start-artex-advloop.bat` / `stop-artex-advloop.bat`；当 WSL 发行版不是 `DockerEngine` 时设置环境变量 `ARTEX_WSL_DISTRO` 即可。
+部署日志写入 `logs/deploy.log`。日常启动/停止仍使用 `start-artex-advloop.bat` / `stop-artex-advloop.bat`；当 WSL 发行版不是 `DockerEngine` 时，在环境变量或 `.env` 中设置 `ADVLOOP_WSL_DISTRO` 即可。
 
 ## 1. 启动 ARTEX
 
@@ -146,7 +147,7 @@ GATEWAY_MODE=observe bash scripts/gateways.sh restart
 
 ### DistilBERT-SVM 检测器
 
-默认模型 `distilbert-svm-seed42` 定义在 `config/models.json`：`runtime.kind=command` 用 `../webdetect/Final-project-SQL-injection-pipeline/.eval_venv` 启动 `model_service.server`，通过 `SQLI_SVM_MODEL_PATH`、`SQLI_SVM_MODEL_VERSION`、`SQLI_SVM_PORT` 等环境变量指定权重、版本与端口，监听本机 `127.0.0.1:8091`。服务提供 `GET /health` 和 `POST /v1/detect`，检测网关通过 `http-v1` 适配器调用它；其他框架的模型在 `model_service/` 下新增推理脚本（实现 `health()` 与 `detect(body)` 并复用 `model_service.http_api.run_service`），再在 `config/models.json` 添加 profile 即可，详见 [model_service/README.md](model_service/README.md) 与[模型配置清单](docs/model-profiles.md)。模型文件只包含 SVC 分类器，推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（未缓存时 Transformers 会尝试下载）。启动时和页面接口测试都会核对配置中的 `expected_model_version`；校验失败或服务依赖不满足时会退回规则检测器。其它 JSON 服务可用 `http-json` 适配器在配置文件中接入，字段与接入步骤见[模型配置清单](docs/model-profiles.md)。
+默认模型 `distilbert-svm-seed42` 定义在 `config/models.json`：`runtime.kind=command` 使用 `{env:SQLI_SVM_PYTHON:-{venv_python}}` 启动 `model_service.server`，权重路径通过 `{env:SQLI_SVM_MODEL_PATH}` 从 `.env` 读取，并由 `SQLI_SVM_MODEL_VERSION`、`SQLI_SVM_PORT` 等环境变量指定版本与端口，监听本机 `127.0.0.1:8091`。解释器与权重不属于仓库内容，在 `.env` 中配置（模板见 `.env.example`）；缺失时该模型不可用，网关自动回退规则检测器。服务提供 `GET /health` 和 `POST /v1/detect`，检测网关通过 `http-v1` 适配器调用它；其他框架的模型在 `model_service/` 下新增推理脚本（实现 `health()` 与 `detect(body)` 并复用 `model_service.http_api.run_service`），再在 `config/models.json` 添加 profile 即可，详见 [model_service/README.md](model_service/README.md) 与[模型配置清单](docs/model-profiles.md)。模型文件只包含 SVC 分类器，推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（未缓存时 Transformers 会尝试下载）。启动时和页面接口测试都会核对配置中的 `expected_model_version`；校验失败或服务依赖不满足时会退回规则检测器。其它 JSON 服务可用 `http-json` 适配器在配置文件中接入，字段与接入步骤见[模型配置清单](docs/model-profiles.md)。
 
 推理预处理与训练脚本对齐：候选文本先 `lower().strip()`，再由 `DistilBertTokenizerFast` 截断到 128 token，取 DistilBERT 最后一层 `[CLS]` 的 768 维向量，最后调用 SVC 的 `predict_proba`。训练数据源是 `samples_black_white.csv` 转换出的 `Query`/`Label`；SVM 按 `random_state=42` 的 70/30 划分，只在训练分区拟合。
 
@@ -295,9 +296,21 @@ ARTEX 的沙箱容器要走 WSL 网关访问 Windows 上的检测网关，控制
 | `ARTEX_CREDENTIALS` | `~/.artex-advloop/credentials.json` | 自动登录凭据文件路径 |
 | `LLM_CACHE_PATH` | `~/.artex-advloop/llm.json` | ARTEX 不可达时展示的最近 LLM 配置缓存 |
 | `GATEWAY_URL` | `http://127.0.0.1:8080` | 检测网关地址 |
-| `GATEWAY_ARTEX_TARGET` | 自动探测 | 覆盖下发给 ARTEX 的目标地址 |
+| `ARTEX_TARGET` | 自动探测 | 覆盖下发给 ARTEX 的目标地址 |
 | `GT_LOG_PATH` | 按靶场读取 `labs/<lab>/gt/general.log` | 覆盖 MariaDB 靶场的真值日志路径 |
 | `CONSOLE_PORT` | `8090` | 控制台端口 |
+| `ADVLOOP_WSL_DISTRO` | `DockerEngine` | 运行 Docker 的 WSL 发行版（控制台、启动/停止脚本共用） |
+| `ADVLOOP_ENV_FILE` | `<root>/.env` | 自定义 `.env` 路径 |
+| `MODELS_DIR` | `<root>/models` | 模型权重目录，对应模型配置中的 `{models}` 占位符 |
+| `SQLI_SVM_PYTHON` | `{venv_python}` | DistilBERT-SVM 使用的 Python 解释器（默认项目 `.venv`） |
+| `SQLI_SVM_MODEL_PATH` | 无（必填） | DistilBERT-SVM 的 SVC 权重文件路径 |
+
+所有配置项都可以写在项目根目录的 `.env` 中；进程环境变量优先级高于 `.env`，代码默认值最低。控制台与检测网关启动时会自动加载 `.env`。模型配置文件 `config/models.json` 支持 `{root}`、`{working_dir}`、`{models}`、`{venv_python}`、`{env:NAME}` 与 `{env:NAME:-默认值}` 占位符，不再写死机器路径。提交或部署前可运行配置自检：
+
+```powershell
+.venv\Scripts\python.exe -m project_config check
+# 或安装项目后：artex-check check
+```
 
 ## 当前状态
 
