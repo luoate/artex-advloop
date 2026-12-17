@@ -17,6 +17,7 @@ import pytest
 
 from advloop import bootstrap as boot
 from advloop import cli as launcher_cli
+from advloop import docker as docker_module
 from advloop import services
 from advloop.docker import DockerRunner
 from advloop.process import wsl_path
@@ -147,6 +148,60 @@ def test_docker_runner_native_command(tmp_path):
     assert command == ["docker", "compose", "up", "-d"]
     assert cwd == tmp_path
     assert runner.description.startswith("原生 Docker")
+
+
+def test_detect_docker_prefers_wsl_on_windows(monkeypatch):
+    """Windows 上 WSL Docker 可用时优先走 WSL，避免原生 Compose 传入 Windows 挂载路径。"""
+    probes = []
+    monkeypatch.setattr(docker_module.os, "name", "nt")
+    monkeypatch.setattr(docker_module.shutil, "which", lambda name: {"docker": "docker.exe", "wsl.exe": "wsl.exe"}.get(name))
+    monkeypatch.setattr(docker_module, "wsl_distro", lambda: "DockerEngine")
+    monkeypatch.setattr(docker_module, "_run_probe", lambda cmd: probes.append(cmd) or cmd[:1] == ["wsl.exe"])
+    runner = docker_module.detect_docker()
+    assert runner.mode == "wsl"
+    assert runner.distro == "DockerEngine"
+    assert probes == [["wsl.exe", "-d", "DockerEngine", "-e", "docker", "info"]]
+
+
+def test_detect_docker_falls_back_to_native_on_windows(monkeypatch):
+    """WSL Docker 不可用时回退到本机 docker CLI（例如 Docker Desktop）。"""
+    probes = []
+    monkeypatch.setattr(docker_module.os, "name", "nt")
+    monkeypatch.setattr(docker_module.shutil, "which", lambda name: {"docker": "docker.exe", "wsl.exe": "wsl.exe"}.get(name))
+    monkeypatch.setattr(docker_module, "wsl_distro", lambda: "DockerEngine")
+    monkeypatch.setattr(docker_module, "_run_probe", lambda cmd: probes.append(cmd) or cmd[:1] == ["docker.exe"])
+    runner = docker_module.detect_docker()
+    assert runner.mode == "native"
+    assert runner.docker == "docker.exe"
+    assert [cmd[:1] for cmd in probes] == [["wsl.exe"], ["docker.exe"]]
+
+
+def test_windows_batch_wrappers_are_ascii_only():
+    """根目录 .bat 只保留 ASCII：cmd.exe 会在 UTF-8 中文注释/提示处错位解析并执行残余文本。"""
+    root = Path(__file__).resolve().parents[1]
+    for name in ("start-artex-advloop.bat", "stop-artex-advloop.bat", "deploy-artex-advloop.bat"):
+        data = (root / name).read_bytes()
+        data.decode("ascii")
+        assert b"\r\n" in data and b"-Interactive" in data
+
+
+def test_linux_shell_wrappers_use_lf_and_delegate():
+    """根目录 .sh 一键脚本必须为 LF 换行并委托给 scripts/*.sh 启动器包装。"""
+    root = Path(__file__).resolve().parents[1]
+    expected = {
+        "start-artex-advloop.sh": ("scripts/up.sh", "scripts/down.sh", "STOP"),
+        "stop-artex-advloop.sh": ("scripts/down.sh",),
+        "deploy-artex-advloop.sh": ("scripts/bootstrap.sh", "scripts/up.sh"),
+    }
+    for name, needles in expected.items():
+        data = (root / name).read_bytes()
+        assert data.startswith(b"#!/usr/bin/env bash")
+        assert b"\r\n" not in data, f"{name} 含 CRLF，Linux 上 bash 会解析失败"
+        text = data.decode("utf-8")
+        for needle in needles:
+            assert needle in text, f"{name} 缺少 {needle}"
+        if os.name != "nt":
+            assert os.access(root / name, os.X_OK), f"{name} 缺少执行权限"
 
 
 def test_cli_preflight_json(tmp_path, monkeypatch, capsys):

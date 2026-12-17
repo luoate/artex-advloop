@@ -8,13 +8,15 @@
 #   -ProjectRoot   必填，项目根目录（Windows 盘符路径）。
 #   -WslDistro     WSL 发行版；非空时写入环境变量 ADVLOOP_WSL_DISTRO。
 #   -Quiet         不等待按键，供批处理/自动回滚调用。
+#   -Interactive   批处理双击入口使用：输出中文结果提示并按退出码停留。
 #
 # 日志写入 logs/shutdown.log（由启动器维护）。
 # ============================================================================
 param(
   [Parameter(Mandatory = $true)][string]$ProjectRoot,
   [string]$WslDistro = "",
-  [switch]$Quiet
+  [switch]$Quiet,
+  [switch]$Interactive
 )
 
 $ErrorActionPreference = "Continue"
@@ -48,7 +50,16 @@ try {
   Pop-Location
 }
 
-if (-not $Quiet) {
+if ($Interactive) {
+  if ($code -ne 0) {
+    Write-Host "部分服务未停止，退出码 $code；请查看 logs\shutdown.log。"
+    Write-Host "窗口将在 60 秒后关闭。"
+    Start-Sleep -Seconds 60
+  } else {
+    Write-Host "所有项目服务已停止。"
+    Start-Sleep -Seconds 3
+  }
+} elseif (-not $Quiet) {
   Write-Host "按任意键关闭窗口。"
   if (-not [Console]::IsInputRedirected) { [void][Console]::ReadKey($true) }
 }

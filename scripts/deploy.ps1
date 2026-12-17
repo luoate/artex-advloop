@@ -11,6 +11,7 @@
 #   -DockerProxyPort   Docker 拉取代理端口；大于 0 时传给启动器配置 dockerd 代理。
 #   -SkipLabImages     跳过六个靶场镜像构建。
 #   -NoStart           bootstrap 完成后不启动服务。
+#   -Interactive       批处理双击入口使用：输出中文进度提示并在结束/失败后停留。
 #
 # 日志写入 logs/deploy.log（由启动器维护）。
 # ============================================================================
@@ -19,7 +20,8 @@ param(
   [string]$WslDistro = "",
   [int]$DockerProxyPort = 0,
   [switch]$SkipLabImages,
-  [switch]$NoStart
+  [switch]$NoStart,
+  [switch]$Interactive
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +46,7 @@ function Resolve-BootstrapPython {
 }
 
 $choice = Resolve-BootstrapPython
+if ($Interactive) { Write-Host "正在部署 ARTEX 对抗迭代环境，请稍候..." }
 $bootstrapArgs = @("-X", "utf8", "-m", "advloop", "bootstrap", "--root", $root)
 if ($SkipLabImages) { $bootstrapArgs += "--skip-lab-images" }
 if ($DockerProxyPort -gt 0) { $bootstrapArgs += @("--docker-proxy-port", [string]$DockerProxyPort) }
@@ -55,7 +58,15 @@ try {
 } finally {
   Pop-Location
 }
-if ($code -ne 0) { exit $code }
+if ($code -ne 0) {
+  if ($Interactive) {
+    Write-Host ""
+    Write-Host "部署失败，退出码 $code。请查看 logs\deploy.log。"
+    Write-Host "窗口将在 30 秒后关闭。"
+    Start-Sleep -Seconds 30
+  }
+  exit $code
+}
 
 if ($NoStart) { exit 0 }
 
@@ -67,5 +78,18 @@ try {
   $code = $LASTEXITCODE
 } finally {
   Pop-Location
+}
+
+if ($Interactive) {
+  if ($code -ne 0) {
+    Write-Host ""
+    Write-Host "部署失败，退出码 $code。请查看 logs\deploy.log。"
+    Write-Host "窗口将在 30 秒后关闭。"
+    Start-Sleep -Seconds 30
+  } else {
+    Write-Host ""
+    Write-Host "部署完成。控制台：http://127.0.0.1:8090"
+    Start-Sleep -Seconds 3
+  }
 }
 exit $code

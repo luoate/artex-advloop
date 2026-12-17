@@ -84,6 +84,21 @@ python -m advloop release --pull      # 构建时拉取最新基础镜像（--wi
 
 首次使用前需按下方步骤完成依赖安装、ARTEX 的 `artex/.env` 配置，以及 WSL 发行版 `DockerEngine` 初始化（可用环境变量或 `.env` 中的 `ADVLOOP_WSL_DISTRO` 指定其他发行版名）。DVWA 的安全等级在控制台“新建实验”中选择；启动脚本会准备 Low、Medium、High 三种会话。
 
+## 一键启动（Linux / macOS）
+
+项目根目录提供与 Windows 对应的三个入口脚本（均委托给 `advloop` 启动器）：
+
+```bash
+./deploy-artex-advloop.sh     # 首次部署：建 .venv、装依赖、生成 .env、自检、构建靶场镜像并启动
+./start-artex-advloop.sh      # 日常启动；就绪后输入 STOP 回车即停止全部服务
+./stop-artex-advloop.sh       # 单独停止
+```
+
+- `deploy-artex-advloop.sh` 的额外参数原样传给 `scripts/bootstrap.sh`（如 `--skip-lab-images`、`--docker-proxy-port 7897`）。
+- `start-artex-advloop.sh` 的额外参数原样传给 `scripts/up.sh`（如 `--no-artex`、`--no-dashboard`）；启动失败时停留 60 秒并返回原退出码。
+- `stop-artex-advloop.sh` 的额外参数原样传给 `scripts/down.sh`（如 `--no-labs`、`--no-artex`）。
+- 脚本使用 LF 换行（`.gitattributes` 已约束 `*.sh text eol=lf`）。如果检出后没有执行权限，先执行 `chmod +x ./*.sh scripts/*.sh`。
+
 ## 新环境一键部署
 
 把项目复制/克隆到另一台 Windows 机器，先确认已安装 Python 3.11+，且 WSL 中存在带 Docker Engine 的发行版（默认名 `DockerEngine`，可用环境变量或 `.env` 中的 `ADVLOOP_WSL_DISTRO` 指定其他名称），然后双击根目录的 `deploy-artex-advloop.bat`。脚本会自动：
@@ -95,7 +110,7 @@ python -m advloop release --pull      # 构建时拉取最新基础镜像（--wi
 5. 构建六个靶场镜像（`-SkipLabImages` 可跳过，首次启动某个靶场时再按需构建）；
 6. 调用 `python -m advloop up` 启动 ARTEX、模型服务、检测网关与控制台。
 
-`deploy-artex-advloop.bat` / `scripts/deploy.ps1`、`start-artex-advloop.bat` / `scripts/start-all.ps1` 与 `stop-artex-advloop.bat` / `scripts/stop-all.ps1` 现在都是该启动器的薄包装。
+`deploy-artex-advloop.bat` / `scripts/deploy.ps1`、`start-artex-advloop.bat` / `scripts/start-all.ps1` 与 `stop-artex-advloop.bat` / `scripts/stop-all.ps1` 现在都是该启动器的薄包装。Linux / macOS 上使用根目录的 `deploy-artex-advloop.sh`、`start-artex-advloop.sh`、`stop-artex-advloop.sh`，它们调用 `scripts/bootstrap.sh`、`scripts/up.sh`、`scripts/down.sh`。
 
 若 Docker Hub 拉取缓慢，配置代理后重跑：
 

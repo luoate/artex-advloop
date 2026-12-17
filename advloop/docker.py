@@ -47,18 +47,20 @@ def _run_probe(command: list[str], timeout: float = 8.0) -> bool:
 def detect_docker() -> "DockerRunner":
     """探测并返回可用的 DockerRunner 实例。
 
-    优先使用本机 docker CLI；在 Windows 上不可用时尝试
-    ``wsl.exe -d <ADVLOOP_WSL_DISTRO> -e docker info``。
+    Windows 上优先使用 WSL 发行版内的 Docker CLI：WSL 中的 dockerd 无法解析
+    Windows 风格的 ``C:\\...`` 绑定挂载路径，由 WSL 内执行 Compose 才能让
+    相对路径正确解析为 ``/mnt/<drive>/...``。WSL 不可用时再回退本机 docker
+    （例如仅安装了 Docker Desktop 的环境）；其他平台直接使用本机 docker CLI。
     都不可用时抛出 DockerUnavailable。
     """
-    native = shutil.which("docker")
-    if native and _run_probe([native, "info"]):
-        return DockerRunner("native", docker=native)
     if os.name == "nt":
         wsl = shutil.which("wsl.exe") or shutil.which("wsl")
         distro = wsl_distro()
         if wsl and _run_probe([wsl, "-d", distro, "-e", "docker", "info"]):
             return DockerRunner("wsl", distro=distro, wsl=wsl)
+    native = shutil.which("docker")
+    if native and _run_probe([native, "info"]):
+        return DockerRunner("native", docker=native)
     raise DockerUnavailable(
         "未找到可用的 Docker：请安装并启动 Docker Engine"
         + (f"（WSL 发行版 {wsl_distro()}）" if os.name == "nt" else "")
