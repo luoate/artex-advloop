@@ -38,9 +38,9 @@ LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
 CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
 # 旧版启用/禁用覆盖文件，仅为兼容旧 API 客户端而保留。
 OVERRIDE_PATH = Path(os.getenv("LABS_OVERRIDE", str(LABS_ROOT.parent / ".local" / "labs.json")))
-# 按需运行安装脚本需要 WSL sudo；该账户的 root 免密，若本身已是 root 可设
-# LAB_SUDO="" 关闭 sudo 前缀。
-LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n")
+# 按需运行安装脚本时是否需要 sudo 前缀：Windows/WSL 默认用免密 sudo；
+# Linux 原生环境默认不使用 sudo（若用户需要可用 LAB_SUDO 环境变量覆盖）。
+LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n" if os.name == "nt" else "")
 
 
 @dataclass(frozen=True)
@@ -75,12 +75,15 @@ class LabSpec:
 
 
 def _wsl_script(script: str) -> list[str]:
-    """构造通过 WSL 在指定发行版中以 bash 登录 shell 执行脚本的命令行参数。
+    """构造执行靶场管理脚本的命令行参数（跨平台）。
 
-    发行版名称每次调用时从 ``project_config.wsl_distro()`` 读取，统一使用
-    环境变量 ``ADVLOOP_WSL_DISTRO``（默认 DockerEngine），不再单独读取 WSL_DISTRO。
+    Windows 上通过 WSL 在指定发行版中以 bash 登录 shell 执行，发行版名称每次调用时
+    从 ``project_config.wsl_distro()`` 读取（环境变量 ``ADVLOOP_WSL_DISTRO``，默认
+    DockerEngine）；Linux/macOS 上直接调用本机 bash。
     """
-    return ["wsl", "-d", wsl_distro(), "-e", "bash", "-lc", script]
+    if os.name == "nt":
+        return ["wsl", "-d", wsl_distro(), "-e", "bash", "-lc", script]
+    return ["bash", "-lc", script]
 
 
 def _wsl_root() -> str:

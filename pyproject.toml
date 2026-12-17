@@ -22,13 +22,14 @@ model = ["numpy>=1.24", "scikit-learn>=1.3", "torch>=2.0", "transformers>=4.30"]
 artex-loop = "loop.cli:app"
 artex-console = "dashboard.server:main"
 artex-check = "project_config:main"
+advloop = "advloop.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["gateway", "gateway.detector", "groundtruth", "artex_adapter", "loop", "dashboard"]
+packages = ["advloop", "gateway", "gateway.detector", "groundtruth", "artex_adapter", "loop", "dashboard"]
 py-modules = ["project_config"]
 
 [tool.setuptools.package-data]

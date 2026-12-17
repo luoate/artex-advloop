@@ -12,8 +12,9 @@
 
 模块内大量使用线程锁/异步锁（``_campaign_start_lock``、``_review_lock``、
 ``_token_usage_lock``、``_detector_apply_lock``、``_detector_runtime_lock``）
-保护文件写入与网关重启等临界操作；涉及 WSL 中的靶场/网关操作通过
-subprocess 调用 wsl.exe 并在重启后轮询网关健康接口确认生效。
+保护文件写入与网关重启等临界操作；检测网关重启委托给跨平台启动器
+``advloop.services.restart_gateways``，ARTEX 目标地址探测在 Windows 上通过
+WSL 子进程获取宿主机 IP（Linux 下直接使用 ``ARTEX_TARGET`` 或回退本机地址）。
 
 注意：本文件中的中文错误信息直接返回给前端，不要翻译或修改。
 """
@@ -26,7 +27,6 @@ import json
 import math
 import os
 import re
-import shlex
 import subprocess
 import threading
 import time
@@ -69,6 +69,7 @@ from gateway.detector.runtime import (
 )
 from gateway.detector import settings as detector_settings
 from project_config import load_dotenv, wsl_distro
+from advloop.services import restart_gateways as restart_gateway_processes
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
@@ -745,83 +746,19 @@ def _all_gateway_states() -> dict[str, dict]:
 
 
 def _restart_gateways(settings: dict) -> dict[str, dict]:
-    """把检测器配置下发到 WSL 并重启所有靶场网关，随后轮询确认新配置已生效。
+    """按新的检测器配置重启全部检测网关并等待健康检查通过。
 
-    步骤：
-    1. 通过 ``wslpath`` 把 Windows 项目路径转换为 WSL 路径；
-    2. 拼装环境变量（GATEWAY_MODE/DETECTOR/THRESHOLD/MODEL_PROFILE）并执行
-       ``scripts/gateways.sh restart``（用 shlex.quote 防止注入）；
-    3. 在最长 30 秒内每 0.5 秒轮询全部网关健康接口，要求每个网关：
-       在线、detector/mode/threshold 与目标一致；若为 model 模式，还要求
-       model_configured 为真、model_id 一致、无 model_error、timeout 一致；
-       且至少有一个 upstream。全部满足才返回最新状态；
-    4. 超时后汇总每个网关的现状并抛出 RuntimeError（HTTP 层转 502）。
-
-    返回 ``{lab_id: health_dict}``。任何 WSL 调用失败/脚本非零退出都会抛出
-    RuntimeError，由调用方做配置回滚。
+    实际启停逻辑由跨平台启动器 ``advloop.services.restart_gateways`` 完成：
+    校验并停止旧网关进程（核对命令行标记，避免误杀其他程序）、用当前 Python
+    解释器后台启动六个 uvicorn 网关、写入 logs/gateways 日志与 PID 文件，并轮询
+    ``/__gt/health`` 直到 detector/mode/threshold/模型信息/上游映射全部一致。
+    超时或启动失败抛出 RuntimeError，由调用方（detector_config_apply）做配置回滚。
+    返回 ``{lab_id: health_dict}``。
     """
     try:
-        path_result = subprocess.run(
-            ["wsl.exe", "-d", WSL_DISTRO, "-e", "wslpath", "-a", str(ROOT)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"无法访问 WSL 发行版 {WSL_DISTRO}") from exc
-    wsl_root = path_result.stdout.strip()
-    if path_result.returncode or not wsl_root:
-        raise RuntimeError(f"无法解析项目的 WSL 路径：{path_result.stderr.strip()}")
-
-    # 非 model 模式下清空 GATEWAY_MODEL_PROFILE，避免残留旧模型配置。
-    assignments = {
-        "GATEWAY_MODE": settings["mode"],
-        "GATEWAY_DETECTOR": settings["detector"],
-        "GATEWAY_THRESHOLD": str(settings["threshold"]),
-        "GATEWAY_MODEL_PROFILE": settings.get("model_id", "") if settings["detector"] == "model" else "",
-    }
-    prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in assignments.items())
-    command = f"cd {shlex.quote(wsl_root)} && {prefix} bash scripts/gateways.sh restart"
-    try:
-        result = subprocess.run(
-            ["wsl.exe", "-d", WSL_DISTRO, "-e", "bash", "-lc", command],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=60, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("重启检测网关失败") from exc
-    if result.returncode:
-        # 失败时取 stderr/stdout 末尾 600 字符作为诊断信息返回。
-        detail = (result.stderr or result.stdout).strip()[-600:]
-        raise RuntimeError(detail or "重启检测网关失败")
-
-    # 重启脚本返回后服务可能尚未就绪，轮询健康接口确认配置真正生效。
-    deadline = time.monotonic() + 30
-    latest = {}
-    while time.monotonic() < deadline:
-        latest = _all_gateway_states()
-        if all(
-            status.get("ok")
-            and status.get("detector") == settings["detector"]
-            and status.get("mode") == settings["mode"]
-            # 浮点阈值用 1e-8 容差比较，避免 JSON 序列化精度差异导致误判。
-            and abs(float(status.get("threshold", -1)) - float(settings["threshold"])) < 1e-8
-            and (settings["detector"] != "model" or (
-                status.get("model_configured") is True
-                and status.get("model_id") == settings.get("model_id", "")
-                and not status.get("model_error")
-                and abs(float(status.get("model_timeout_s", -1)) - float(settings["model_timeout_s"])) < 1e-8
-            ))
-            and bool(status.get("upstreams"))
-            for status in latest.values()
-        ):
-            return latest
-        time.sleep(0.5)
-    summary = ", ".join(
-        f"{lab_id}={status.get('detector', 'offline')}/{status.get('mode', 'offline')}"
-        f"/model={status.get('model_configured', False)}/upstreams={bool(status.get('upstreams'))}"
-        for lab_id, status in latest.items()
-    )
-    raise RuntimeError(f"网关未全部按新配置就绪（{summary}），请查看 logs/gateways/ 日志")
+        return restart_gateway_processes(ROOT, settings, log=lambda _message: None, timeout=30)
+    except RuntimeError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def _stop_model_service(profile: dict | None) -> None:

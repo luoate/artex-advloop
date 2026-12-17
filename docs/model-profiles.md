@@ -80,7 +80,7 @@ Dashboard、检测网关与启动脚本共用两份本地配置：
 }
 ```
 
-对应的项目 `.env`（`deploy.ps1` 检测到相邻 `webdetect` 项目时会自动补全）：
+对应的项目 `.env`（`python -m advloop bootstrap` 检测到相邻 `webdetect` 项目时会自动补全；Windows 的 `deploy.ps1` 只是它的薄包装）：
 
 ```dotenv
 SQLI_SVM_PYTHON={root}/../webdetect/Final-project-SQL-injection-pipeline/.eval_venv/Scripts/python.exe
@@ -195,7 +195,7 @@ SQLI_SVM_MODEL_PATH={root}/../webdetect/Final-project-SQL-injection-pipeline/rel
 ```
 
 - `command` 运行时的日志写入 `logs/runtime/<profile_id>.out.log` 与 `.err.log`，PID 记录在 `.local/runtime/<profile_id>.pid.json`。
-- `scripts/start-all.ps1` 在模型检测器模式下调用 `runtime start`，失败（未就绪）时自动回退 Rules 并停止刚启动的进程；`scripts/stop-all.ps1` 调用 `runtime stop-all`。
+- `python -m advloop up`（Windows 启动脚本最终调用的也是它）在模型检测器模式下调用 `runtime start`，失败（未就绪）时自动回退 Rules 并停止刚启动的进程；`python -m advloop down` 调用 `runtime stop-all`。
 - 每次启动时网关进程自行读取 `.local/detector.json` 与模型配置文件；`GATEWAY_MODE` / `GATEWAY_DETECTOR` / `GATEWAY_THRESHOLD` / `GATEWAY_MODEL_PROFILE` 仅作为进程级覆盖。
 - 检测器配置页的「测试选中模型」调用所选适配器的 `probe`（健康检查 + 一次无害推理探测），通过后才允许应用；应用会写入 `.local/detector.json` 并重启网关。
 - 检测器配置页的「启动模型服务」「停止模型服务」仅对 `command` 运行时可用，分别调用 `POST /api/detector/models/<id>/runtime/start` 和 `/runtime/stop`（内部复用 `start_profile` / `stop_profile`）。启动会等待健康检查通过后返回；停止在当前实验正在使用该模型时会被拒绝。外部推理服务（`external`）不由控制台启停。

@@ -4,6 +4,7 @@
 
 ```
 artex-advloop/
+├─ advloop/          # 跨平台启动器（preflight/bootstrap/up/down/status）
 ├─ artex/            # ARTEX 攻击框架部署（Docker Compose）
 ├─ labs/             # 靶场（SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado 已接入）
 ├─ gateway/          # 检测网关（反向代理 + 归一化 + 规则/模型打分 + 录制）
@@ -18,6 +19,26 @@ artex-advloop/
 ```
 
 设计说明见 [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)，跨环境部署改造方案见 [docs/deployment-roadmap.md](docs/deployment-roadmap.md)。
+
+## 跨平台启动器（推荐）
+
+部署与启停逻辑统一由 `python -m advloop` 实现（安装项目后也可用 `advloop` 命令），Windows 与 Linux 共用同一套参数；现有 `.bat` / `.ps1` / `.sh` 脚本只是薄包装，设置路径后调用它：
+
+```bash
+python -m advloop preflight     # 启动前检查：Python/虚拟环境/磁盘/配置/Docker 传输/端口
+python -m advloop bootstrap     # 创建 .venv、安装依赖、生成 .env、自检并构建靶场镜像
+python -m advloop up            # 启动 ARTEX、模型服务、六个检测网关与控制台
+python -m advloop down          # 停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
+python -m advloop status        # 查看各服务健康状态（--json 可机读）
+```
+
+常用选项：`--root <目录>` 指定项目根目录；`bootstrap --skip-install`、`bootstrap --model`（安装 `.[model]` 本地模型依赖）、`bootstrap --skip-lab-images`、`bootstrap --docker-proxy-port 7897`；`up --open`、`up --no-artex`、`up --no-dashboard`；`down --no-labs`、`down --no-artex`；`preflight --skip-wsl --skip-ports --json`；`status --json`。
+
+- 检测网关与控制台由启动器直接用当前平台的 Python 进程拉起，日志分别在 `logs/gateways/` 与 `logs/dashboard.*.log`，不再依赖 `scripts/gateways.sh`、PowerShell 或 `wslpath`。
+- Docker 调用统一为 `docker compose`：本机 `docker` 可用时直接调用；Windows 上 Docker 位于 WSL 时自动通过 `wsl.exe -d <ADVLOOP_WSL_DISTRO> --cd <项目目录> -e docker compose ...` 转发。
+- 靶场镜像构建仍复用 `scripts/labs-docker.sh`（Windows 经 WSL bash，Linux 直接调用本机 bash）；镜像构建后靶场生命周期仍由控制台/CLI 管理。
+- Linux/macOS 快捷入口：`bash scripts/bootstrap.sh`、`bash scripts/up.sh`、`bash scripts/down.sh`、`bash scripts/status.sh`，或 `make bootstrap / up / down / status`。
+- 运行日志：`bootstrap` → `logs/deploy.log`，`up` → `logs/startup.log`，`down` → `logs/shutdown.log`。
 
 ## 一键启动（Windows）
 
@@ -36,7 +57,9 @@ artex-advloop/
 3. 运行配置自检（`python -m project_config check`）；
 4. 检查 WSL 发行版与 Docker Engine（未运行时尝试启动）；
 5. 构建六个靶场镜像（`-SkipLabImages` 可跳过，首次启动某个靶场时再按需构建）；
-6. 调用 `scripts/start-all.ps1` 启动 ARTEX、检测网关与控制台。
+6. 调用 `python -m advloop up` 启动 ARTEX、模型服务、检测网关与控制台。
+
+`deploy-artex-advloop.bat` / `scripts/deploy.ps1`、`start-artex-advloop.bat` / `scripts/start-all.ps1` 与 `stop-artex-advloop.bat` / `scripts/stop-all.ps1` 现在都是该启动器的薄包装。
 
 若 Docker Hub 拉取缓慢，配置代理后重跑：
 

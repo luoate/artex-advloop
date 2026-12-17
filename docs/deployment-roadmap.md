@@ -5,7 +5,8 @@
 实施状态：
 
 - 第一阶段（配置与平台假设收口）：**已完成**（2026-12-17）
-- 第二至第四阶段：待实施
+- 第二阶段（跨平台启动器）：**已完成**（2026-12-17）
+- 第三、第四阶段：待实施
 
 ## 现状限制
 
@@ -78,24 +79,27 @@ model（可选 profile，:8091）
 
 ---
 
-## 第二阶段：跨平台启动器
+## 第二阶段：跨平台启动器（已完成）
 
-把分散在 PowerShell / BAT / Bash 的逻辑收拢为一个 Python 启动器（Python 已是项目依赖）：
+把分散在 PowerShell / BAT / Bash 的逻辑收拢为 Python 包 `advloop`（Python 已是项目依赖）：
 
 ```bash
-python -m advloop preflight     # 检查 Python、Docker、端口、磁盘、网络
-python -m advloop bootstrap     # 生成 .env、初始化目录、构建镜像
-python -m advloop up            # docker compose up
-python -m advloop down          # docker compose down
-python -m advloop status        # 健康检查与日志摘要
+python -m advloop preflight     # 检查 Python、虚拟环境、磁盘、配置、Docker 传输与端口
+python -m advloop bootstrap     # 创建 .venv、安装依赖、生成 .env、自检、构建镜像
+python -m advloop up            # 启动 ARTEX、模型服务、六个检测网关与控制台
+python -m advloop down          # 停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
+python -m advloop status        # 汇总各服务健康状态（--json 可机读）
 ```
 
-要点：
+实现说明：
 
-- 路径使用 `pathlib`，自动区分 `.venv/Scripts/python.exe` 与 `.venv/bin/python`。
-- Docker 调用统一走 `docker compose`，不再依赖 `wsl.exe`、PowerShell、`wslpath`。
-- 现有 `.bat` / `.ps1` 保留为薄包装，只设置默认参数并调用 Python 启动器。
-- 短期仍以 Windows 为主时，可先保留 `deploy.ps1`，把通用逻辑抽到 Python，Linux 下用 `scripts/up.sh` 或 `make up` 复用。
+- 新增 `advloop/` 包：`cli.py` 参数解析与日志、`process.py` 跨平台端口/进程/WSL 保持会话、`docker.py` Docker 传输封装、`services.py` 启停与状态、`bootstrap.py` 部署准备。
+- 路径使用 `pathlib`，通过 `project_config.venv_python()` 自动区分 `.venv/Scripts/python.exe` 与 `.venv/bin/python`。
+- Docker 调用统一为 `docker compose`：优先使用本机 `docker`（Linux / Docker Desktop）；Windows 上 Docker 位于 WSL 时通过 `DockerRunner` 用 `wsl.exe -d <distro> --cd <项目目录> -e docker compose ...` 转发，业务代码不再散落调用 `wsl.exe`、PowerShell 或 `wslpath`。
+- 检测网关与控制台由启动器直接以后台 Python 进程启动（停止前按端口与命令行标记校验归属），不再依赖 `scripts/gateways.sh`；控制台的「应用检测器配置」也改为调用 `advloop.services.restart_gateways()`。
+- 靶场镜像构建与停止仍复用 `scripts/labs-docker.sh` / 各靶场 Compose 文件；`dashboard/labs.py` 在 Linux 上直接调用本机 bash，不再强制经过 WSL。
+- 现有 `.bat` / `.ps1` 保留为薄包装，只设置路径/参数并调用启动器；新增 `scripts/bootstrap.sh`、`up.sh`、`down.sh`、`status.sh` 与 `Makefile` 供 Linux/macOS 使用。
+- 日志：`bootstrap` → `logs/deploy.log`，`up` → `logs/startup.log`，`down` → `logs/shutdown.log`。
 
 ---
 
