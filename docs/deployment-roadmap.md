@@ -6,7 +6,8 @@
 
 - 第一阶段（配置与平台假设收口）：**已完成**（2026-12-17）
 - 第二阶段（跨平台启动器）：**已完成**（2026-12-17）
-- 第三、第四阶段：待实施
+- 第三阶段（统一 Compose 与网络）：**已完成**（2026-12-17）
+- 第四阶段（CI/CD 与可重复性）：待实施
 
 ## 现状限制
 
@@ -103,15 +104,18 @@ python -m advloop status        # 汇总各服务健康状态（--json 可机读
 
 ---
 
-## 第三阶段：统一 Compose 与网络
+## 第三阶段：统一 Compose 与网络（已完成）
 
-- 把 `artex/docker-compose.yml`、各 `labs/*/compose.yaml`、控制台、检测网关、模型服务合并或通过 `include` 组合。
-- 检测网关目前是 6 个独立进程（8080-8085，每个对应一个靶场）：
-  - 短期：一个 Compose 服务内启动 6 个网关进程。
-  - 长期：一个网关进程监听多个端口，或按 `Host` / 路径路由，减少进程和端口管理复杂度。
-- 数据库不通过宿主机端口暴露，容器内直连。
-- 日志统一输出到 stdout，按需挂载 volume，便于容器与排查。
-- 代理配置通过环境变量传入构建阶段，替代写死 `7897` 的说明。
+- **根 `compose.yaml`**：定义 `gateway`（8080-8085）、`dashboard`（8090）以及 `profile: model` 的可选模型服务（8091），共享网络 `advloop` 固定命名。`Dockerfile` 为控制台/网关通用镜像，支持通过 `INSTALL_MODEL=true` 构建模型镜像；`.dockerignore` 排除虚拟环境、数据目录与靶场源码。
+- **单容器六网关**：新增 `gateway/ports.py` 统一维护宿主模式与 Compose 模式（服务名上游）的网关定义；新增 `gateway/multi.py` 在单个 Compose 服务内启动并监控 8080-8085 六个 uvicorn 子进程，日志直接输出到容器 stdout/stderr。
+- **共享网络接入**：
+  - 六个靶场 `labs/*/compose.yaml` 的 ingress 加入外部网络 `advloop`，并设置与网关定义一致的别名（`sqli-labs`、`dvna`、`dvwa`、`juice-shop`、`bwapp`、`vulnado`）；
+  - `artex/docker-compose.yml` 的 `artex` 服务加入 `advloop`，容器化控制台可通过 `http://artex:8787` 访问；
+  - `advloop up`、`scripts/labs-docker.sh` 会自动确保网络存在；根 compose 声明拥有该网络。
+- **控制台容器化适配**：`dashboard` 容器通过 `GATEWAY_URL*` 指向 `http://gateway:808x`；`ARTEX_TARGET` 使用显式的 `ADVLOOP_ARTEX_TARGET_HOST`（默认 `172.30.0.1`），不再猜测 WSL 宿主机 IP；应用检测器配置时通过挂载的 Docker Socket 重启 `gateway` 容器（`advloop.docker.restart_compose_service`）。
+- **数据与日志**：仓库数据目录（`config`、`.local`、`dataset`、`reports`、`logs`、`labs`、`groundtruth`）直接挂载到容器；数据库端口仍未发布到宿主机，只在靶场内部网络可达；模型缓存使用命名卷 `model_cache`。
+- **构建代理**：根 compose 与靶场 compose 都通过 `DOCKER_BUILD_PROXY` 传入 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 构建参数；文档改为说明环境变量，代理端口不再写死在代码中。
+- **验证**：8 个 Compose 文件均通过 `docker compose config`；实际构建 `artex-advloop:local` 镜像并启动 `gateway`/`dashboard` 容器，健康检查通过；启动 SQLi-Labs 后，容器化网关经 `http://sqli-labs:8080` 成功代理到靶场（HTTP 200）；`advloop down` 可一并停止统一 Compose 栈。
 
 ---
 

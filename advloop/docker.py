@@ -13,9 +13,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import socket
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 from project_config import wsl_distro
@@ -125,3 +128,117 @@ class DockerRunner:
             compose_args.extend(["--project-name", project_name])
         compose_args.extend(args)
         return self.run(compose_args, cwd=Path(cwd), timeout=timeout, check=check, capture=capture)
+
+    def ensure_network(self, name: str) -> bool:
+        """确保指定名称的 Docker 网络存在；新建时返回 True，已存在返回 False。"""
+        probe = self.run(["network", "inspect", name], check=False, capture=True)
+        if probe.returncode == 0:
+            return False
+        self.run(["network", "create", name], check=True, capture=True)
+        return True
+
+
+def _decode_chunked(body: bytes) -> bytes:
+    """解码 HTTP chunked 响应体（Docker Engine API 对大响应可能使用分块编码）。"""
+    result = bytearray()
+    index = 0
+    while index < len(body):
+        line_end = body.find(b"\r\n", index)
+        if line_end == -1:
+            break
+        size_text = body[index:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_text, 16)
+        except ValueError:
+            break
+        if size == 0:
+            break
+        start = line_end + 2
+        result.extend(body[start:start + size])
+        index = start + size + 2
+    return bytes(result)
+
+
+def docker_api(method: str, path: str, *, socket_path: str = "/var/run/docker.sock",
+               timeout: float = 30.0) -> tuple[int, bytes]:
+    """通过 Unix Socket 调用 Docker Engine API（容器内无 docker CLI 时使用）。
+
+    参数：
+        method: HTTP 方法（GET/POST）。
+        path: API 路径（含查询字符串）。
+        socket_path: Docker Engine 的 Unix Socket 路径。
+        timeout: 读写超时秒数。
+
+    返回：
+        ``(HTTP 状态码, 响应体字节串)``；chunked 响应会自动解码。
+
+    异常：
+        RuntimeError: Socket 不存在、连接失败或响应格式非法。
+    """
+    if not Path(socket_path).exists():
+        raise RuntimeError(f"Docker Socket 不存在：{socket_path}")
+    request = (
+        f"{method} {path} HTTP/1.1\r\n"
+        "Host: docker\r\n"
+        "Connection: close\r\n"
+        "Content-Length: 0\r\n\r\n"
+    ).encode("ascii")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(socket_path)
+            client.sendall(request)
+            chunks = []
+            while True:
+                data = client.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+    except OSError as exc:
+        raise RuntimeError(f"调用 Docker Engine API 失败：{exc}") from exc
+    raw = b"".join(chunks)
+    head, separator, body = raw.partition(b"\r\n\r\n")
+    if not separator:
+        raise RuntimeError("Docker Engine API 响应格式非法")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+    try:
+        status = int(status_line.split()[1])
+    except (IndexError, ValueError) as exc:
+        raise RuntimeError(f"Docker Engine API 状态行非法：{status_line}") from exc
+    headers = head.decode("iso-8859-1", "replace").lower()
+    if "transfer-encoding: chunked" in headers:
+        body = _decode_chunked(body)
+    return status, body
+
+
+def restart_compose_service(project: str, service: str, *,
+                            socket_path: str = "/var/run/docker.sock") -> str:
+    """通过 Docker Socket 重启指定 Compose 项目中的服务容器，返回容器 ID。
+
+    供容器化控制台在「应用检测器配置」时重启 ``advloop`` 项目的 ``gateway`` 容器：
+    先按 Compose 标签查找容器，再调用 restart API（新进程会重新读取挂载的
+    ``.local/detector.json`` 与 ``config/models.json``）。
+    """
+    filters = json.dumps({
+        "label": [
+            f"com.docker.compose.project={project}",
+            f"com.docker.compose.service={service}",
+        ],
+    })
+    query = "/containers/json?filters=" + urllib.parse.quote(filters)
+    status, body = docker_api("GET", query, socket_path=socket_path)
+    if status != 200:
+        raise RuntimeError(f"查询 Compose 容器失败（HTTP {status}）")
+    try:
+        containers = json.loads(body.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise RuntimeError("Docker Engine 返回的容器列表不是合法 JSON") from exc
+    if not containers:
+        raise RuntimeError(f"未找到 Compose 容器：{project}/{service}")
+    container_id = str(containers[0].get("Id", ""))
+    if not container_id:
+        raise RuntimeError(f"Compose 容器缺少 ID：{project}/{service}")
+    status, _body = docker_api("POST", f"/containers/{container_id}/restart?t=15", socket_path=socket_path, timeout=60)
+    if status not in (200, 204):
+        raise RuntimeError(f"重启 Compose 容器失败（HTTP {status}）")
+    return container_id

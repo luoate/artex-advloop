@@ -1,0 +1,143 @@
+# ============================================================================
+# ARTEX AdvLoop 统一 Compose 栈（核心服务 + 可选模型）
+# ----------------------------------------------------------------------------
+# 用法：
+#   docker compose up -d --build          # 启动 gateway（8080-8085）与 dashboard（8090）
+#   docker compose --profile model up -d  # 额外启动本地模型服务（8091）
+#   docker compose down                   # 停止核心服务（保留数据目录）
+#
+# 网络：所有服务与六个靶场 ingress、ARTEX 容器都加入共享网络 `advloop`。
+# - gateway 容器内的 gateway.multi 为 8080-8085 各启动一个网关进程，
+#   上游直接使用靶场服务名（sqli-labs/dvna/dvwa/juice-shop/bwapp/vulnado:8080）；
+# - dashboard 容器通过 http://gateway:808x 访问网关、通过 http://artex:8787 访问 ARTEX；
+# - ARTEX 沙箱通过宿主机发布的 8080-8085 端口访问网关，目标主机由
+#   ADVLOOP_ARTEX_TARGET_HOST 指定（默认 172.30.0.1，即 artex-sandbox 网桥网关）。
+# 靶场仍由各自 labs/<lab>/compose.yaml 管理，但必须加入外部网络 advloop。
+# ============================================================================
+name: advloop
+
+x-advloop-build: &advloop-build
+  context: .
+  dockerfile: Dockerfile
+  args:
+    HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
+    HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
+    NO_PROXY: localhost,127.0.0.1,gateway,model,artex
+
+services:
+  # 检测网关：单容器内运行六个端口（8080-8085），上游为共享网络中的靶场 ingress。
+  gateway:
+    build: *advloop-build
+    image: artex-advloop:local
+    command: ["python", "-m", "gateway.multi"]
+    environment:
+      # 网关容器从挂载的 .local/detector.json 读取检测器设置；不注入 GATEWAY_* 进程覆盖，
+      # 这样控制台修改检测器配置后只需重启本容器即可生效。
+      ADVLOOP_NETWORK_MODE: compose
+      GATEWAY_RECORD: dataset/raw/requests.jsonl
+    volumes:
+      - ./config:/app/config:ro
+      - ./.local:/app/.local
+      - ./dataset:/app/dataset
+      - ./logs:/app/logs
+    ports:
+      - "8080-8085:8080-8085"
+    networks:
+      - advloop
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/__gt/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    restart: unless-stopped
+
+  # 控制台：通过共享网络访问 gateway 与 artex，数据目录直接挂载仓库目录。
+  dashboard:
+    build: *advloop-build
+    image: artex-advloop:local
+    command: ["python", "-m", "dashboard.server"]
+    environment:
+      CONSOLE_HOST: 0.0.0.0
+      CONSOLE_PORT: "8090"
+      # 标识容器化部署：应用检测器配置时通过 Docker Socket 重启 gateway 容器。
+      ADVLOOP_NETWORK_MODE: compose
+      ADVLOOP_GATEWAY_HOST: gateway
+      ARTEX_URL: ${ADVLOOP_ARTEX_URL:-http://artex:8787}
+      GATEWAY_URL: http://gateway:8080
+      GATEWAY_URL_DVNA: http://gateway:8081
+      GATEWAY_URL_DVWA: http://gateway:8082
+      GATEWAY_URL_JUICE_SHOP: http://gateway:8083
+      GATEWAY_URL_BWAPP: http://gateway:8084
+      GATEWAY_URL_VULNADO: http://gateway:8085
+      # 下发给 ARTEX 的宿主机网关地址（ARTEX 代码会自动拼 http://<host>:<port>）。
+      ARTEX_TARGET: ${ADVLOOP_ARTEX_TARGET_HOST:-172.30.0.1}
+      GATEWAY_RECORD: dataset/raw/requests.jsonl
+    volumes:
+      - ./config:/app/config:ro
+      - ./.local:/app/.local
+      - ./dataset:/app/dataset
+      - ./reports:/app/reports
+      - ./logs:/app/logs
+      - ./labs:/app/labs
+      - ./groundtruth:/app/groundtruth
+      # 供控制台重启 gateway 容器（仅挂载在 dashboard 容器中）。
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-8090}:8090"
+    networks:
+      - advloop
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/api/campaign-live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  # 可选本地模型服务（profile: model）：模型权重目录通过 MODELS_DIR 挂载到容器 /models。
+  model:
+    profiles: ["model"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
+        HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
+        NO_PROXY: localhost,127.0.0.1,gateway
+        INSTALL_MODEL: "true"
+    image: artex-advloop-model:local
+    command: ["python", "-m", "model_service.server"]
+    environment:
+      SQLI_SVM_MODEL_PATH: ${COMPOSE_SVM_MODEL_PATH:-/models/main_svm_seed42.pkl}
+      SQLI_SVM_MODEL_VERSION: ${SQLI_SVM_MODEL_VERSION:-distilbert-svm-samples-black-white-seed42-v1}
+      SQLI_SVM_HOST: 0.0.0.0
+      SQLI_SVM_PORT: "8091"
+      SQLI_SVM_TORCH_THREADS: ${SQLI_SVM_TORCH_THREADS:-4}
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - model_cache:/root/.cache
+    ports:
+      - "127.0.0.1:${MODEL_PORT:-8091}:8091"
+    networks:
+      - advloop
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+networks:
+  # 固定名称供靶场与 ARTEX 的独立 Compose 项目以 external 方式加入。
+  advloop:
+    name: advloop
+    driver: bridge
+
+volumes:
+  # Transformers 编码器缓存，避免模型容器重建后重复下载。
+  model_cache:

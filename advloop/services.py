@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 
 from project_config import ROOT, check_config, load_dotenv, wsl_distro
+from gateway.ports import GATEWAY_MARKER, HOST_GATEWAYS
 
 from .docker import DockerUnavailable, detect_docker
 from .process import (
@@ -30,18 +31,10 @@ from .process import (
     stop_wsl_keepalive,
 )
 
-# 六个检测网关的固定端口与上游映射，与 scripts/gateways.sh、README 保持一致。
-# 每项：(端口, 网关标识, GATEWAY_UPSTREAMS, GATEWAY_DEFAULT_UPSTREAM)
-GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
-    (8080, "sqli-labs", "sqli-labs=http://127.0.0.1:18080,dvna=http://127.0.0.1:18082", "http://127.0.0.1:18080"),
-    (8081, "dvna", "dvna=http://127.0.0.1:18082", "http://127.0.0.1:18082"),
-    (8082, "dvwa", "dvwa=http://127.0.0.1:18081", "http://127.0.0.1:18081"),
-    (8083, "juice-shop", "juice-shop=http://127.0.0.1:18083", "http://127.0.0.1:18083"),
-    (8084, "bwapp", "bwapp=http://127.0.0.1:18084", "http://127.0.0.1:18084"),
-    (8085, "vulnado", "vulnado=http://127.0.0.1:18085", "http://127.0.0.1:18085"),
-)
+# 宿主模式下六个检测网关的固定端口与上游映射（定义在 gateway/ports.py，
+# 与 Compose 网络模式的网关定义共用同一组端口和靶场标识）。
+GATEWAYS = HOST_GATEWAYS
 GATEWAY_PORTS = tuple(item[0] for item in GATEWAYS)
-GATEWAY_MARKER = "gateway.proxy:app"
 DASHBOARD_MARKER = "dashboard.server"
 LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado")
 
@@ -161,14 +154,24 @@ def _gateway_matches(health: dict, settings: dict) -> bool:
     return True
 
 
-def _wait_gateways(settings: dict, timeout: float = 30.0) -> dict[str, dict]:
+def _gateway_health_host() -> str:
+    """返回访问检测网关健康接口使用的主机名。
+
+    宿主模式为 127.0.0.1；统一 Compose 模式下的控制台容器通过服务名 ``gateway``
+    访问（环境变量 ``ADVLOOP_GATEWAY_HOST`` 可覆盖）。
+    """
+    return os.getenv("ADVLOOP_GATEWAY_HOST", "").strip() or "127.0.0.1"
+
+
+def _wait_gateways(settings: dict, timeout: float = 30.0, host: str | None = None) -> dict[str, dict]:
     """轮询全部网关健康接口，直到与目标配置一致或超时。"""
     deadline = time.monotonic() + timeout
+    health_host = host or _gateway_health_host()
     latest: dict[str, dict] = {}
     while True:
         latest = {}
         for port, lab, _upstreams, _default in GATEWAYS:
-            ok, health = http_json(f"http://127.0.0.1:{port}/__gt/health", timeout=1.5)
+            ok, health = http_json(f"http://{health_host}:{port}/__gt/health", timeout=1.5)
             latest[lab] = health if ok else {"ok": False}
         if all(_gateway_matches(health, settings) for health in latest.values()):
             return latest
@@ -193,6 +196,16 @@ def restart_gateways(root: Path, settings: dict | None = None, log=_log_default,
     root = Path(root).resolve()
     load_dotenv(root=root)
     settings = dict(settings or read_detector_settings(root))
+
+    # 统一 Compose 模式：网关运行在独立 gateway 容器中，通过 Docker Socket 重启容器；
+    # 新容器启动时会重新读取挂载的 .local/detector.json 与 config/models.json。
+    if os.getenv("ADVLOOP_NETWORK_MODE", "").strip().lower() == "compose":
+        from .docker import restart_compose_service
+
+        container_id = restart_compose_service("advloop", "gateway")
+        log(f"已重启统一 Compose 中的 gateway 容器（{container_id[:12]}）。")
+        return _wait_gateways(settings, timeout=timeout, host=os.getenv("ADVLOOP_GATEWAY_HOST", "").strip() or "gateway")
+
     python = project_python(root)
     log_dir = root / "logs" / "gateways"
     pid_dir = log_dir / "pids"
@@ -414,14 +427,17 @@ def up(root: Path = ROOT, *, open_browser: bool = False, with_artex: bool = True
             log(f"警告：无法启动 WSL 发行版 {wsl_distro()} 保持会话。")
 
     docker = None
-    if with_artex:
-        try:
-            docker = detect_docker()
-        except DockerUnavailable as exc:
-            if (root / "artex" / ".env").is_file():
-                raise RuntimeError(f"无法启动 ARTEX：{exc}") from exc
-            log(f"警告：{exc}；跳过 ARTEX。")
-        else:
+    try:
+        docker = detect_docker()
+    except DockerUnavailable as exc:
+        if with_artex and (root / "artex" / ".env").is_file():
+            raise RuntimeError(f"无法启动 ARTEX：{exc}") from exc
+        log(f"警告：{exc}；跳过 Docker 相关步骤。")
+    else:
+        # 共享网络 advloop 同时供 ARTEX、靶场 ingress 与统一 Compose 栈使用。
+        if docker.ensure_network("advloop"):
+            log("已创建共享 Docker 网络 advloop。")
+        if with_artex:
             start_artex(root, docker, log)
 
     started_gateways = False
@@ -459,8 +475,10 @@ def up(root: Path = ROOT, *, open_browser: bool = False, with_artex: bool = True
 
 def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
          log=_log_default) -> int:
-    """停止全部服务（控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话）。
+    """停止全部服务（控制台、网关、模型、靶场、ARTEX、统一 Compose 栈与 WSL 保持会话）。
 
+    先处理 Docker 侧（靶场、ARTEX、根目录 compose.yaml 定义的 gateway/dashboard/model 容器），
+    再停止宿主模式进程与模型服务，避免容器发布的端口被误判为非本项目进程占用。
     每一步失败只记录错误并继续清理其余服务；返回 0 表示全部成功，1 表示有失败。
     """
     root = Path(root).resolve()
@@ -468,26 +486,13 @@ def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
     log(f"开始停止 ARTEX AdvLoop 服务（根目录 {root}）。")
     errors = 0
 
-    for action, func in (
-        ("控制台", lambda: stop_dashboard(root, log)),
-        ("检测网关", lambda: stop_gateways(root, log)),
-        ("模型服务", lambda: stop_model_services(root, log)),
-    ):
-        try:
-            result = func()
-            if action == "模型服务" and result:
-                raise RuntimeError(f"runtime 退出码 {result}")
-        except Exception as exc:  # noqa: BLE001 - 单步失败继续
-            errors += 1
-            log(f"停止{action}失败：{exc}")
-
     docker = None
     try:
         docker = detect_docker()
     except DockerUnavailable as exc:
         if with_artex and (root / "artex" / ".env").is_file():
             errors += 1
-            log(f"停止 ARTEX 失败：{exc}")
+            log(f"Docker 不可用，无法停止 ARTEX：{exc}")
         else:
             log(f"跳过 Docker 相关清理：{exc}")
     if docker is not None:
@@ -506,6 +511,32 @@ def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
             except Exception as exc:  # noqa: BLE001
                 errors += 1
                 log(f"停止 ARTEX 失败：{exc}")
+        # 根目录 compose.yaml 定义的容器（Compose 部署模式）；宿主模式下不存在时为无害的空操作。
+        if (root / "compose.yaml").is_file():
+            try:
+                result = docker.compose(root, ["down", "--remove-orphans"], timeout=180, check=False)
+                for line in ((result.stdout or "") + (result.stderr or "")).splitlines():
+                    if line.strip():
+                        log(line.strip())
+                if result.returncode != 0:
+                    # 常见于外部网络仍被其他项目引用；容器通常已停止，仅记录警告。
+                    log(f"统一 Compose 栈停止返回退出码 {result.returncode}（若容器已停止可忽略）。")
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                log(f"停止统一 Compose 栈失败：{exc}")
+
+    for action, func in (
+        ("控制台", lambda: stop_dashboard(root, log)),
+        ("检测网关", lambda: stop_gateways(root, log)),
+        ("模型服务", lambda: stop_model_services(root, log)),
+    ):
+        try:
+            result = func()
+            if action == "模型服务" and result:
+                raise RuntimeError(f"runtime 退出码 {result}")
+        except Exception as exc:  # noqa: BLE001 - 单步失败继续
+            errors += 1
+            log(f"停止{action}失败：{exc}")
 
     if os.name == "nt" and stop_wsl_keepalive(root, wsl_distro()):
         log("已停止 WSL 保持会话。")

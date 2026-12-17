@@ -70,6 +70,12 @@ compose() {
   docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" "$@"
 }
 
+# 确保共享网络 advloop 存在：各靶场 ingress 以 external 方式加入该网络，
+# 供统一 Compose 栈中的网关按服务别名访问；根目录 compose.yaml / advloop up 也会创建它。
+if ! docker network inspect advloop >/dev/null 2>&1; then
+  docker network create advloop >/dev/null
+fi
+
 # 构建靶场镜像：
 # - 若存在 PROXY_URL，则给 Docker BuildKit 传入 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 构建参数，
 #   解决 BuildKit 无法自动继承 dockerd 代理的问题（NO_PROXY 包含 db/internal-site 等服务名）；

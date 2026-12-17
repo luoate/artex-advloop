@@ -115,6 +115,8 @@ services:
       # 直接接入 artex-sandbox 二层网段以消除网桥 SNAT，让抓包代理拿到真实沙箱容器源 IP（#218）。
       # 需配合 scripts/artex-sandbox-firewall.sh 仅放行沙箱网桥到本容器 :8788，并阻断 :8787 管理口。
       - artex-sandbox
+      # 接入统一 Compose 共享网络，容器化控制台可通过 http://artex:8787 访问本服务。
+      - advloop
     # 主服务已剥离重工具链，资源上限主要用于控制面进程
     mem_limit: ${ARTEX_MEMORY_LIMIT:-2g}
     memswap_limit: ${ARTEX_MEMORY_LIMIT:-2g}
@@ -158,6 +160,10 @@ services:
     restart: unless-stopped
 
 networks:
+  # 共享网络由根目录 compose.yaml（或 advloop up）创建；外部项目以 external 方式加入。
+  advloop:
+    external: true
+    name: advloop
   artex-internal:
     # 固定名称（不带 compose 项目名前缀）。容器连接多个网络时，Docker 按网络名字母顺序
     # 选择默认路由与端口发布所用的网络；若部署目录名为 ARTEX，自动生成的

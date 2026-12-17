@@ -77,8 +77,12 @@ services:
       - SETGID
       - SETUID
     networks:
-      - lab
-      - host-ingress
+      lab: {}
+      host-ingress: {}
+      # 接入共享网络 advloop，供统一 Compose 栈中的网关按服务别名访问入口。
+      advloop:
+        aliases:
+          - juice-shop
 
 # 命名卷：名称固定为 artex-juice-shop-data，并标记 external（由 labs-docker.sh 预创建和管理）。
 volumes:
@@ -92,3 +96,7 @@ networks:
     internal: true
   host-ingress:
     driver: bridge
+  # 共享网络由根目录 compose.yaml（或 advloop up）创建；独立启动本靶场前需先创建它。
+  advloop:
+    external: true
+    name: advloop

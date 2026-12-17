@@ -40,6 +40,25 @@ python -m advloop status        # 查看各服务健康状态（--json 可机读
 - Linux/macOS 快捷入口：`bash scripts/bootstrap.sh`、`bash scripts/up.sh`、`bash scripts/down.sh`、`bash scripts/status.sh`，或 `make bootstrap / up / down / status`。
 - 运行日志：`bootstrap` → `logs/deploy.log`，`up` → `logs/startup.log`，`down` → `logs/shutdown.log`。
 
+## 统一 Compose（容器化部署）
+
+根目录 `compose.yaml` 把控制台与检测网关容器化，并通过共享网络 `advloop` 与六个靶场及 ARTEX 互联：
+
+```bash
+docker compose up -d --build            # gateway（8080-8085）与 dashboard（8090）
+docker compose --profile model up -d    # 可选：额外启动本地模型服务（8091）
+docker compose down                     # 停止核心容器（保留挂载的数据目录）
+```
+
+- **gateway**：镜像内 `python -m gateway.multi` 在同一容器里启动 8080-8085 六个网关进程，上游使用靶场服务名（`sqli-labs`/`dvna`/`dvwa`/`juice-shop`/`bwapp`/`vulnado:8080`），不再依赖宿主机 `127.0.0.1:1808x`。
+- **dashboard**：容器内通过 `http://gateway:808x` 访问网关、`http://artex:8787` 访问 ARTEX；检测器配置从挂载的 `.local/detector.json` 读取，应用配置时通过 Docker Socket 重启 `gateway` 容器。`ARTEX_TARGET` 默认设为 `172.30.0.1`（`ADVLOOP_ARTEX_TARGET_HOST` 可覆盖），用于沙箱访问宿主机发布的网关端口。
+- **labs**：六个 `labs/<lab>/compose.yaml` 的 ingress 以服务别名加入外部网络 `advloop`；单独启动靶场前需先创建该网络（根 compose、`advloop up` 或 `scripts/labs-docker.sh` 会自动创建）。
+- **artex**：`artex/docker-compose.yml` 的 `artex` 服务加入外部网络 `advloop`；使用 `advloop up` 会自动创建网络并启动 ARTEX，手动启动前需先执行 `docker network create advloop`。
+- **model（可选 profile）**：需要先执行 `pip install -e ".[model]"` 对应的容器构建，并把权重放到 `${MODELS_DIR:-./models}`（容器内 `/models`，默认读取 `main_svm_seed42.pkl`）；用于容器网关的模型 profile 的 `base_url` 需写共享网络地址（如 `http://model:8091`），而不是 `127.0.0.1`。
+- 镜像构建代理通过 `DOCKER_BUILD_PROXY` 传入 BuildKit（`HTTP_PROXY`/`HTTPS_PROXY` 构建参数），不再写死代理端口。`advloop down` 也会停止该 Compose 栈。
+
+> 宿主模式（`advloop up` 直接在当前系统启动 Python 进程）与 Compose 模式共用同一份配置和数据目录，但同一端口不能同时被两种模式占用，切换前先停止另一模式。
+
 ## 一键启动（Windows）
 
 双击项目根目录的 `start-artex-advloop.bat`，启动 ARTEX、检测网关和控制台，最后打开控制台页面。所有靶场默认关闭；新建实验时选择靶场，系统会自动启动对应服务，并在实验结束或停止后关闭。项目启动脚本不会启动靶场，也不受 `.local/labs.json` 中的旧启用配置影响。脚本会重启网关，并先清理 8090 端口上旧的控制台进程，避免重复服务。若检测到相邻 `webdetect/Final-project-SQL-injection-pipeline` 项目中的 `.eval_venv` 和 SVM 产物，还会启动 DistilBERT-SVM 推理服务并接入网关；否则自动使用规则检测器。
@@ -71,9 +90,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -Dock
 
 ## 1. 启动 ARTEX
 
-Docker 引擎运行在 WSL 发行版 `DockerEngine` 中，命令需经 `wsl -d DockerEngine -e`：
+Docker 引擎运行在 WSL 发行版 `DockerEngine` 中，命令需经 `wsl -d DockerEngine -e`。ARTEX Compose 已接入共享网络 `advloop`，首次手动启动前先创建网络（`advloop up` 会自动创建）：
 
 ```powershell
+wsl -d DockerEngine -e docker network create advloop
 wsl -d DockerEngine -e bash -lc "cd /mnt/c/Users/admin/Desktop/artex-advloop/artex && docker compose up -d"
 ```
 

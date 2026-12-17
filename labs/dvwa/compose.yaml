@@ -109,8 +109,12 @@ services:
       - SETGID
       - SETUID
     networks:
-      - lab
-      - host-ingress
+      lab: {}
+      host-ingress: {}
+      # 接入共享网络 advloop，供统一 Compose 栈中的网关按服务别名访问入口。
+      advloop:
+        aliases:
+          - dvwa
 
 # 命名数据卷：固定名称 artex-dvwa-data。
 volumes:
@@ -123,3 +127,7 @@ networks:
     internal: true
   host-ingress:
     driver: bridge
+  # 共享网络由根目录 compose.yaml（或 advloop up）创建；独立启动本靶场前需先创建它。
+  advloop:
+    external: true
+    name: advloop
