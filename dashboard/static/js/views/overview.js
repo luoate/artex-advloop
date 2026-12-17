@@ -1703,9 +1703,16 @@ export function init() {
   $("campaignDialog").addEventListener("cancel", event => {
     if (startingCampaign) event.preventDefault();
   });
-  // 点击弹窗遮罩（事件目标为 dialog 本身）时关闭弹窗
+  // 点击弹窗遮罩（事件目标为 dialog 本身）时关闭弹窗。
+  // 只有按下与松开都落在遮罩本身时才关闭：从卡片内拖选文字滑出到遮罩时，click 的 target
+  // 也会是 dialog（按下与松开的最近公共祖先），若不记录按下位置会误关弹窗。
+  let campaignBackdropPressed = false;
+  $("campaignDialog").addEventListener("pointerdown", event => {
+    campaignBackdropPressed = event.target === $("campaignDialog");
+  });
   $("campaignDialog").addEventListener("click", event => {
-    if (event.target === $("campaignDialog")) $("campaignDialog").close();
+    if (event.target === $("campaignDialog") && campaignBackdropPressed) $("campaignDialog").close();
+    campaignBackdropPressed = false;
   });
   $("runLab").addEventListener("change", () => renderRunControls(stateData()));
   $("overviewNodeDetailClose").addEventListener("click", clearOverviewNode);
