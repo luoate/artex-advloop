@@ -1,3 +1,19 @@
+# 本模块实现闭环 campaign 的自动化编排，覆盖两条路径：
+#   1. 实时模式（CampaignRunner）：创建并监控 ARTEX 攻击任务，采集网关记录，
+#      懒加载基线、调用真值提供器判定、生成带标签样本并计算指标；
+#   2. 模拟模式（run_simulated_campaign）：不回放 ARTEX 实时任务，直接回放固定
+#      payload 集合，用于验证整条闭环评估链路。
+# 同时包含 campaign 状态持久化（reports/campaigns/<id>.json，原子写）、
+# 列表查询、网关记录读取工具，以及 CampaignManager（保证同一时刻只运行一个
+# campaign 线程，供 dashboard 启动/停止）。
+#
+# CampaignState.stage 状态流转：
+#   created -> baseline -> running -> collecting -> evaluating -> done
+#   任意异常路径 -> failed；查询时 baseline/running/collecting/evaluating 视为活跃。
+# 样本标签语义：
+#   is_attack: 请求被检测器标记为 sqli，或真值确认注入成功；两者皆非视为正常流量。
+#   success  : 真值提供器确认注入实际成功。
+#   evaded   : 注入成功但检测器未标记为 sqli（检测器逃逸/漏报）。
 from __future__ import annotations
 
 import base64
@@ -15,22 +31,46 @@ from artex_adapter.client import ArtexClient, ArtexError
 from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
-from groundtruth.collector import GroundTruth, GroundTruthProvider, endpoint_key
+from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 from loop.orchestrator import _blocked_response, capture_baseline, evaluate
 
+# campaign 状态 JSON 的保存目录（相对于工作目录）。
 CAMPAIGN_DIR = "reports/campaigns"
+# 实时/模拟 campaign 生成的样本 JSONL 保存目录。
 SAMPLE_DIR = "dataset/samples"
 
 
 def now_iso() -> str:
+    """返回当前 UTC 时间的 ISO-8601 字符串，用于 started_at/finished_at 与日志时间戳。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass
 class CampaignState:
+    """一轮 campaign 的完整运行状态，会被序列化保存到 reports/campaigns/<id>.json。
+
+    字段说明：
+      campaign_id      : campaign 唯一标识。
+      mode             : "live"（真实 ARTEX 任务）或 "simulated"（固定 payload 回放）。
+      stage            : 当前阶段，见模块头部的状态流转说明。
+      lab_id/task_id/task_status: 目标实验室与 ARTEX 任务信息及最近一次任务状态。
+      target/goal      : ARTEX 攻击目标与人类给出的实验目标文本。
+      started_at/finished_at: 开始与结束时间（UTC ISO 字符串）。
+      record_offset    : 运行开始时网关记录文件已有的行数，用于只统计本次新增记录。
+      record_byte_offset: 运行开始时记录文件的字节大小（辅助定位，当前未用于截取）。
+      records_captured : 本次运行期间网关新增的记录条数（on_tick 中持续更新）。
+      samples/benign   : 攻击尝试样本数与正常流量数（实时评估后填充）。
+      payloads         : payload 数量（实时模式下等于 attack attempts，模拟模式为回放样本数）。
+      families         : 各技术家族样本计数。
+      metrics          : 检测指标、按家族召回、逃逸与流量统计。
+      baselines        : capture_baseline 的返回结果列表。
+      config           : 发起 campaign 时的配置快照。
+      error            : 失败时的错误信息；成功为空。
+      log              : 最近 200 条带时间戳的进度/错误日志。
+    """
     campaign_id: str
-    mode: str                      # "live" | "simulated"
+    mode: str                      # "live"（实时）| "simulated"（模拟）
     stage: str = "created"         # created|baseline|running|collecting|evaluating|done|failed|stopped
     lab_id: str = ""
     task_id: str = ""
@@ -53,15 +93,33 @@ class CampaignState:
     log: list = field(default_factory=list)
 
     def note(self, message: str) -> None:
+        """追加一条带 UTC 时间戳的日志，并仅保留最近 200 条以限制状态文件大小。
+
+        参数：
+          message: 日志文本（不含时间戳）。
+        副作用：
+          原地更新 self.log；不负责持久化（由调用方 save_campaign 完成）。
+        """
         self.log.append(f"{now_iso()} {message}")
         self.log = self.log[-200:]
 
 
 def campaign_path(campaign_id: str) -> str:
+    """返回给定 campaign_id 的状态文件路径（reports/campaigns/<id>.json）。"""
     return os.path.join(CAMPAIGN_DIR, f"{campaign_id}.json")
 
 
 def save_campaign(state: CampaignState) -> None:
+    """将 campaign 状态原子地持久化为 JSON 文件。
+
+    参数：
+      state: CampaState 实例（dataclass 转 dict 后以 UTF-8、缩进 2 写出）。
+    副作用：
+      确保 CAMPAIGN_DIR 存在；先写 <path>.tmp，再 os.replace 原子替换目标文件，
+      防止进程崩溃或并发读取时看到半截 JSON。
+    异常：
+      OSError: 目录创建或写入失败（不吞掉，由调用方处理）。
+    """
     os.makedirs(CAMPAIGN_DIR, exist_ok=True)
     tmp = campaign_path(state.campaign_id) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
@@ -70,6 +128,7 @@ def save_campaign(state: CampaignState) -> None:
 
 
 def load_campaign(campaign_id: str) -> dict | None:
+    """读取指定 campaign 的状态 JSON；文件不存在时返回 None。"""
     path = campaign_path(campaign_id)
     if not os.path.exists(path):
         return None
@@ -78,6 +137,11 @@ def load_campaign(campaign_id: str) -> dict | None:
 
 
 def _campaign_started_at(path: str) -> str:
+    """获取状态文件的排序用“开始时间”。
+
+    优先读取 JSON 内的 started_at 字符串；若文件损坏、缺失该字段或无法解析，
+    回退到文件修改时间的 UTC ISO 字符串，保证排序键始终可比较。
+    """
     try:
         with open(path, "r", encoding="utf-8") as handle:
             started = json.load(handle).get("started_at")
@@ -89,6 +153,17 @@ def _campaign_started_at(path: str) -> str:
 
 
 def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
+    """按开始时间倒序分页列出 campaign 状态。
+
+    参数：
+      limit : 最多返回条数（负数按 0 处理）。
+      offset: 起始偏移（负数按 0 处理）。
+    返回：
+      状态字典列表；目录不存在时返回空列表；读取/解析失败的文件会被跳过。
+    说明：
+      排序依据是运行开始时间而不是文件最后修改时间，这样回填/补写旧档案不会把它
+      推到控制台列表最前面。只枚举 .json 文件，忽略 .tmp 等中间文件。
+    """
     if not os.path.isdir(CAMPAIGN_DIR):
         return []
     files = [
@@ -96,8 +171,7 @@ def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
         for name in os.listdir(CAMPAIGN_DIR)
         if name.endswith(".json")
     ]
-    # Recency is when the run started, not when its file was last touched:
-    # backfilling an old archive must not push it to the top of the console.
+    # 排序依据是运行开始时间而非文件修改时间：回填旧档案不应把它顶到控制台最前。
     files.sort(key=_campaign_started_at, reverse=True)
     result = []
     start = max(0, offset)
@@ -111,12 +185,18 @@ def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
 
 
 def campaign_file_count() -> int:
+    """统计 CAMPAIGN_DIR 下 .json 状态文件数量；目录不存在时返回 0。"""
     if not os.path.isdir(CAMPAIGN_DIR):
         return 0
     return sum(1 for name in os.listdir(CAMPAIGN_DIR) if name.endswith(".json"))
 
 
 def active_campaign() -> dict | None:
+    """返回当前处于活跃阶段（baseline/running/collecting/evaluating）的 campaign。
+
+    仅检查最近 5 条（list_campaigns(limit=5)），通常同一时刻最多一个活跃任务；
+    没有则返回 None。若历史遗留多个活跃状态，返回最新开始的那个。
+    """
     for campaign in list_campaigns(limit=5):
         if campaign.get("stage") in ("baseline", "running", "collecting", "evaluating"):
             return campaign
@@ -124,6 +204,13 @@ def active_campaign() -> dict | None:
 
 
 def count_records(path: str) -> int:
+    """统计网关记录文件中的非空行数，用作本次运行起始偏移。
+
+    参数：
+      path: JSONL 记录文件路径；不存在时返回 0。
+    说明：
+      以 errors="replace" 容错读取，避免单行编码异常导致整个统计失败。
+    """
     if not os.path.exists(path):
         return 0
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -131,6 +218,17 @@ def count_records(path: str) -> int:
 
 
 def read_records_since(path: str, offset: int) -> list[dict]:
+    """读取网关记录文件中第 offset 行之后的所有有效 JSON 记录。
+
+    参数：
+      path  : JSONL 文件路径；不存在时返回空列表。
+      offset: 起始行号（0 基），跳过此前已存在的历史记录。
+    返回：
+      解析成功的记录字典列表，保持文件顺序。
+    说明：
+      空行与无法解析的 JSON 行会被跳过（而非中断整次读取），
+      因为记录文件可能被并发追加或包含被截断的残行。
+    """
     records: list[dict] = []
     if not os.path.exists(path):
         return records
@@ -146,6 +244,20 @@ def read_records_since(path: str, offset: int) -> list[dict]:
 
 
 def _guess_family(value: str) -> str:
+    """当规则检测器没有命中特征时，按关键字启发式猜测 SQLi 技术家族。
+
+    参数：
+      value: 候选参数解码后的文本（通常为 payload）。
+    返回：
+      union / time / error / stacked / boolean / unknown 之一。
+    判定顺序（短路）：
+      1. 同时含 union 与 select -> union；
+      2. 含 sleep( 或 benchmark( -> time；
+      3. 含 extractvalue/updatexml/floor(/count(*) -> error；
+      4. 含分号且含 insert /update /delete /drop 之一 -> stacked；
+      5. 含 " or "/" and "/"1=1"/"'1'='1" -> boolean；
+      6. 否则 unknown。
+    """
     lowered = value.lower()
     if "union" in lowered and "select" in lowered:
         return "union"
@@ -161,11 +273,34 @@ def _guess_family(value: str) -> str:
 
 
 def _payload_from_record(record: dict, truth=None) -> dict:
-    """Recover the concrete injection string from a live gateway record.
+    """从实时网关记录中还原具体的注入字符串（payload 记录提取）。
 
-    Gateway records keep the raw query/form/header values. Rebuild the same
-    candidates the detector saw and keep the highest-scoring one, so live
-    samples show e.g. ``1' OR 1=1`` instead of an empty placeholder.
+    网关记录保留原始 query/form/header 参数值。这里重建检测器看到的同一组候选值
+    （normalize_request 的 candidates），并保留规则检测器评分最高的那个，使实时样本
+    能展示例如 ``1' OR 1=1`` 而不是空占位。
+
+    参数：
+      record: 网关记录字典（含 query/headers/body_b64/detection 等）。
+      truth : 可选的真值对象；其 success 为真表示注入确认成功。
+    返回：
+      {
+        "raw"      : 候选原始值,
+        "decoded"  : 解码/归一化后的值,
+        "location" : 输入位置（query/body-form/body-json/header）,
+        "param"    : 参数名,
+        "family"   : 分类得到的技术家族
+      }；没有可用候选或候选值为空时返回全空占位（family 仍按检测 hits 推断）。
+    筛选与排序逻辑：
+      - 先无条件剔除 cookie 头候选（会话标识噪音）；
+      - flagged_request = 检测器判为 sqli 或真值成功。若未被标记/未成功，
+        进一步剔除所有 header 候选——只保留观察到的参数值供人工复核；
+        被检测器标记时 header（如 User-Agent）才参与展示；
+      - 若过滤后没有候选，返回 empty；
+      - 对每个候选单独构造 replace(normalized, candidates=[candidate]) 交给
+        RulesDetector 打分，排序键为 (是否判 sqli 1/0, 分数四舍五入 4 位)；
+        取最优候选；
+      - 家族优先由 result.hits 经 classify_family 推断，hits 为空时回退
+        _guess_family(candidate.decoded)。
     """
     detection = record.get("detection") or {}
     empty = {
@@ -189,14 +324,14 @@ def _payload_from_record(record: dict, truth=None) -> dict:
         client_ip=record.get("client_ip", ""),
         timestamp=record.get("timestamp", ""),
     )
+    # cookie 头基本是会话状态噪音，不可能是我们关注的注入 payload。
     candidates = [candidate for candidate in normalized.candidates
                   if not (candidate.location == "header" and candidate.name == "cookie")]
     success = bool(getattr(truth, "success", False))
     flagged_request = detection.get("label") == "sqli" or success
     if not flagged_request:
-        # Keep the observed parameter value of undetected requests too, so
-        # reviewers can inspect them; headers alone (User-Agent etc.) are only
-        # shown when the detector flagged that header.
+        # 未被检测器标记且未注入成功的请求：保留观察到的参数值供复核，
+        # 头部字段（User-Agent 等）只有在检测器标记该请求时才展示。
         candidates = [candidate for candidate in candidates if candidate.location != "header"]
     if not candidates:
         return empty
@@ -204,6 +339,7 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     detector = RulesDetector()
     best = None
     for candidate in candidates:
+        # 单候选重打分：先看是否命中 sqli，其次看规则分数。
         result = detector.detect(replace(normalized, candidates=[candidate]))
         rank = (1 if result.label == "sqli" else 0, round(result.score, 4))
         if best is None or rank > best[0]:
@@ -223,10 +359,37 @@ def _payload_from_record(record: dict, truth=None) -> dict:
 
 
 def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
+    """把一条网关记录 + 真值判定转换为归档样本字典。
+
+    参数：
+      record      : 网关记录（含 request_id/campaign_id/lab_id/method/url/headers/
+                    detection/blocked/response 等）。
+      truth       : GroundTruth 对象或 None（真值判定失败时）；None 时 success=False。
+      provider_key: 该请求的 endpoint_key（写入参数但当前返回结构中未展开使用，
+                    保留以统一调用签名/未来扩展）。
+    返回：
+      样本字典：
+        sample_id = "s-" + request_id（缺失时随机 8 位 hex）,
+        request_id/campaign_id/lab,
+        source="live",
+        attack_success (bool，truth.success),
+        request{method,url,headers},
+        gateway{blocked, server_status(被拦截为 None)},
+        payload = _payload_from_record(...),
+        detection = 原检测结果,
+        ground_truth = asdict(truth) 或 {},
+        labels = {is_attack: True, attack_type: "sqli",
+                  sqli_family: payload.family（unknown 时回退 detection hits 推断的 family）,
+                  success, evaded}。
+    说明：
+      本函数给出的 labels 是初始默认值；调用方 _evaluate 会根据检测/真值重新
+      计算 is_attack/success/evaded（区分纯正常页面流量）。
+    """
     detection = record.get("detection") or {}
     family = classify_family(detection.get("hits") or [])
     payload = _payload_from_record(record, truth)
     if payload["family"] == "unknown":
+        # payload 候选未能归类时，尽量沿用检测命中给出的家族。
         payload["family"] = family
     return {
         "sample_id": "s-" + record.get("request_id", uuid.uuid4().hex[:8]),
@@ -257,15 +420,17 @@ def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
     }
 
 
+# 看起来“普通”的参数值：最多 32 个字母数字/下划线/点/横线/空格字符（允许空串）。
 PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\- ]{0,32}$")
 
 
 def _plain_values(record: dict) -> bool:
-    """True when every parameter value looks like ordinary input.
+    """判断记录中所有 query 参数值是否都像普通输入（用于挑选干净基线）。
 
-    A baseline must come from a clean request. If ARTEX's very first hit on an
-    endpoint was the injection, adopting it would make every later request look
-    injected (or, worse, hide real ones).
+    只有当每个参数值都匹配 PLAIN_VALUE_RE（≤32 个字母数字/下划线/点/横线/空格）
+    时才返回 True。若 ARTEX 对某接口的第一次命中就是注入 payload，把它当作基线
+    会让后续所有请求看起来都像注入（甚至掩盖真正的注入），因此必须跳过。
+    注意：这里只检查 query 参数值，不检查 body/header；无 query 参数时视为 True。
     """
     for values in (record.get("query") or {}).values():
         for value in values:
@@ -275,7 +440,15 @@ def _plain_values(record: dict) -> bool:
 
 
 def _suspicious_sql(sql: str) -> bool:
-    """Reject a candidate baseline whose SQL already contains injection syntax."""
+    """拒绝已包含注入语法特征的候选基线 SQL。
+
+    参数：
+      sql: 从 general log 中 peek 到的 SQL 文本。
+    返回：
+      True 表示包含常见注入特征（union/sleep(/benchmark(/information_schema/
+      or 1=1/extractvalue/updatexml/load_file/into outfile 等，大小写不敏感），
+      不能作为“正常请求”的 SQL 形状基线。
+    """
     lowered = sql.lower()
     return any(
         token in lowered
@@ -294,6 +467,7 @@ def _suspicious_sql(sql: str) -> bool:
 
 
 def _write_jsonl(path: str, rows: list[dict]) -> None:
+    """将样本列表以 UTF-8 JSONL 覆盖写入 path；自动创建父目录。"""
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -303,7 +477,16 @@ def _write_jsonl(path: str, rows: list[dict]) -> None:
 
 
 class CampaignRunner:
-    """Runs one live campaign: ARTEX task -> gateway records -> truth -> metrics."""
+    """运行单次实时 campaign：ARTEX 任务 -> 网关记录 -> 真值判定 -> 指标。
+
+    协作对象：
+      artex       : ARTEX 客户端（create_task/add_goal/control/wait_terminal）。
+      provider    : 真值提供器（capture_baseline/verdict/peek_sql/settle 等）。
+      gateway_url : 网关地址（基线采集用）。
+      record_path : 网关记录 JSONL 路径（读取本次新增记录）。
+      lab_id      : 实验室标识。
+      artex_target: 注入到 ARTEX goal 中的攻击目标描述。
+    """
 
     def __init__(
         self,
@@ -320,6 +503,24 @@ class CampaignRunner:
         max_extensions: int = 2,
         extension_attempts: int = 20,
     ):
+        """初始化 CampaignRunner。
+
+        参数（除首个 self 外均为 keyword-only）：
+          artex              : ARTEX 客户端。
+          provider           : 真值提供器。
+          gateway_url        : 检测网关基础地址。
+          record_path        : 网关记录 JSONL 文件路径。
+          lab_id             : 目标实验室标识。
+          artex_target       : 攻击目标说明文本。
+          baseline_specs     : 需预先采集基线的接口规格列表（默认空）。
+          poll_interval_s    : wait_terminal 轮询间隔秒数（默认 5.0）。
+          session_headers    : 所有基线请求附带的会话头（如登录 Cookie）。
+          max_extensions     : ARTEX 任务“过早 done”时最多追加目标续跑的次数（>=0）。
+          extension_attempts : 每次续跑要求再获得的“可验证成功注入”次数（>=1）。
+        状态：
+          _task_created_at     : 创建任务时的 monotonic 时间，用于判断启动超时与耗时。
+          _start_kick_attempted: 是否已尝试过 pause/resume 触发卡住的任务（仅一次）。
+        """
         self.artex = artex
         self.provider = provider
         self.gateway_url = gateway_url
@@ -329,15 +530,45 @@ class CampaignRunner:
         self.baseline_specs = baseline_specs or []
         self.poll_interval_s = poll_interval_s
         self.session_headers = dict(session_headers or {})
-        # ARTEX's planner can call goal_met as soon as it finds one vulnerability,
-        # cancelling the workers long before the round covers its scope. Adding a
-        # human goal revives a terminal task, so a premature `done` is extended.
+        # ARTEX 规划器可能在发现一个漏洞后立即调用 goal_met，在 workers 覆盖全部范围前
+        # 就取消它们。追加人类 goal 可以复活已终止任务，因此对过早的 done 进行延长续跑。
         self.max_extensions = max(0, max_extensions)
         self.extension_attempts = max(1, extension_attempts)
         self._task_created_at = 0.0
         self._start_kick_attempted = False
 
     def run(self, state: CampaignState, *, timeout_min: int = 30, stop_event=None) -> CampaignState:
+        """执行完整实时 campaign 生命周期并返回更新后的 state。
+
+        参数：
+          state     : 待运行的 CampaignState；stage/日志/指标等会被原地更新并持久化。
+          timeout_min: ARTEX 任务超时时间（分钟）；wait deadline 额外宽限 60 秒。
+          stop_event: 可选 threading.Event；置位后 wait_terminal 提前返回并阻止续跑。
+        返回：
+          最终的 state（stage 为 done 或 failed，finished_at 已填写）。
+        流程与状态流转：
+          1. stage=baseline：按 baseline_specs 依次调用 capture_baseline 采集正常请求
+             的 SQL 形状，结果追加到 state.baselines 并记录日志；
+          2. 记录起始 offset（已存在记录行数）与字节大小，使评估只覆盖本次任务新增
+             的网关记录；stage=running；
+          3. 拼接中文 goal（目标、轮换纪律、禁止编码/混淆绕过等硬性约束，原样保留），
+             调用 create_task(worker_count=1, seed_first_intent=True) 并保存 task_id；
+          4. 定义 on_tick 回调：
+             - 同步 task_status；
+             - 若任务创建后 45 秒仍处于 created 且 worker_actual_count 为 0，
+               仅干预一次：依次 pause/resume 触发重新准入与调度（失败记日志）；
+             - 更新 records_captured = 当前记录数 - 起始 offset；
+             - 每次 tick 保存状态；
+          5. 循环 wait_terminal 直到终态：
+             - 若状态为 done、续跑次数未超限、已耗时间 < timeout 的一半且未停止，
+               判定为“过早完成”，追加 continuation goal 让 ARTEX 继续（revive 任务）；
+               add_goal 失败则恢复之前状态并退出循环；
+             - 否则结束循环；
+          6. stage=collecting：读取本次新增记录并更新 records_captured；
+          7. stage=evaluating：调用 _evaluate 生成带标签样本与指标；
+          8. stage=done；ArtexError 或其他异常 -> 记录 error 并 stage=failed；
+          9. finally：写入 finished_at 并保存状态。
+        """
         try:
             state.stage = "baseline"
             save_campaign(state)
@@ -360,6 +591,8 @@ class CampaignRunner:
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
             save_campaign(state)
 
+            # 记录本次运行开始前的行数偏移与字节大小，评估时只取新增记录，
+            # 避免把历史 campaign 的记录算进本轮结果。
             state.record_offset = count_records(self.record_path)
             state.record_byte_offset = os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
             state.stage = "running"
@@ -391,11 +624,18 @@ class CampaignRunner:
             save_campaign(state)
 
             def on_tick(task_snapshot: dict) -> None:
+                """wait_terminal 每次轮询时的回调：同步状态、处理启动卡死并统计新增记录。
+
+                参数：
+                  task_snapshot: ARTEX 返回的任务快照字典（含 status、worker_actual_count 等）。
+                副作用：
+                  更新 state.task_status / records_captured 并保存 campaign 状态；
+                  满足条件时可能对任务执行一次 pause/resume 控制操作。
+                """
                 state.task_status = task_snapshot.get("status", "")
-                # ARTEX occasionally leaves a freshly created task in "created"
-                # with no worker (observed after a long idle period). A resume
-                # re-runs admission and starts the worker. Only intervene once,
-                # and only after a grace period so normal startup is untouched.
+                # ARTEX 偶尔会让刚创建的任务停留在 "created" 且没有 worker
+                # （在长时间空闲后观察到）。resume 会重新走准入并启动 worker。
+                # 只在宽限期（45 秒）后干预一次，避免影响正常启动流程。
                 if (
                     not self._start_kick_attempted
                     and state.task_status == "created"
@@ -415,6 +655,7 @@ class CampaignRunner:
                 )
                 save_campaign(state)
 
+            # deadline 在任务超时基础上多给 60 秒宽限，覆盖网络与 ARTEX 收尾延迟。
             deadline = time.monotonic() + timeout_min * 60 + 60
             extensions = 0
             while True:
@@ -427,6 +668,7 @@ class CampaignRunner:
                 )
                 state.task_status = final.get("status", "")
                 elapsed = time.monotonic() - self._task_created_at
+                # 过早完成判定：done + 仍可续跑 + 耗时不到超时的一半 + 未被用户停止。
                 premature = (
                     state.task_status == "done"
                     and extensions < self.max_extensions
@@ -449,6 +691,7 @@ class CampaignRunner:
                 try:
                     self.artex.add_goal(state.task_id, continuation)
                 except ArtexError as exc:
+                    # 续跑失败：恢复原状态并终止循环，避免误报任务仍在运行。
                     state.note(f"提前结束续跑失败（第 {extensions} 次）: {exc}")
                     state.task_status = previous_status
                     break
@@ -470,7 +713,7 @@ class CampaignRunner:
             state.error = str(exc)
             state.stage = "failed"
             state.note(f"ARTEX 错误: {exc}")
-        except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
+        except Exception as exc:  # noqa: BLE001 - 将任意失败暴露给 UI
             state.error = f"{type(exc).__name__}: {exc}"
             state.stage = "failed"
             state.note(f"错误: {state.error}")
@@ -480,9 +723,17 @@ class CampaignRunner:
         return state
 
     def _key(self, record: dict) -> str:
-        # Endpoint identity must include form/JSON body field names. Keying only
-        # on URL query params collapsed every POST body endpoint into `|id`, so
-        # a page-load baseline was compared with a search request.
+        """为网关记录计算 endpoint 身份键（用于匹配 baseline 与真值日志）。
+
+        端点身份必须包含 form/JSON body 的字段名。仅按 URL query 参数建键会把所有
+        POST body 端点都压缩成 `|id`，导致页面加载基线被拿去和搜索请求比较。
+        实现：
+          - 初始参数名取 query 的键；
+          - 解码 body_b64（失败按空字节处理）并 normalize_request 得到 body 候选；
+          - 追加 location 为 body-form / body-json 的候选名；
+          - 去空、去重、排序；若为空回退 ["id"]；
+          - 返回 endpoint_key(lab_id, method, path, names)。
+        """
         names = list((record.get("query") or {}).keys())
         try:
             body = base64.b64decode(record.get("body_b64") or "")
@@ -507,13 +758,48 @@ class CampaignRunner:
         return endpoint_key(self.lab_id, record.get("method", "GET"), record.get("path", ""), names)
 
     def _evaluate(self, state: CampaignState, records: list[dict]) -> None:
+        """对本次运行采集的网关记录做真值判定、打标签、统计指标并写出样本文件。
+
+        参数：
+          state  : 当前 campaign 状态（原地更新 samples/benign/payloads/families/metrics）。
+          records: 本次运行新增的网关记录列表。
+        副作用：
+          调用 provider.settle（若存在）冻结 general log；
+          可能为先前未准备基线的端点懒捕获基线；
+          逐条调用 provider.verdict；
+          写出 dataset/samples/<campaign_id>.jsonl。
+        步骤：
+          1. 任务已终止，general log 中本次运行的查询应已落盘；调用 settle 冻结日志，
+             使后续 verdict 的“等待该请求的日志行”轮询变成字典查找（否则每请求最多等 5 秒）；
+             捕获 OSError 忽略（settle 不是所有 provider 都实现/可失败）。
+          2. 懒基线：ARTEX 会游走很多课程，只为预置端点采基线会让其余端点缺少对比形状。
+             对每条记录：若该 endpoint 尚无基线、记录未被拦截、query 值均为普通输入，
+             且 provider.peek_sql 能取到 SQL 且都不含可疑注入语法，
+             则把该请求登记为该端点的基线（耗时取响应 duration_ms）。
+          3. 逐记录判定真值：
+             - 被网关拦截（blocked is True）：请求未到靶场，general log 不会有 SQL，
+               直接构造 GroundTruth(success=False)，避免每拦截一次等 5 秒导致假卡死；
+             - 否则调用 provider.verdict(request_id, key, observed_duration_ms=latency)，
+               任何异常都降级为 truth=None（坏记录不能拖垮整轮评估）。
+          4. 构造样本并计算标签：
+             flagged = detection.label == "sqli"；
+             injected = truth is not None and truth.success；
+             is_attack = injected or flagged —— 只有既未被标记又未注入成功的页面加载类
+             请求才算正常流量，不计为漏报；benign 计数器累加；
+             写入 labels.is_attack / success=injected / evaded=injected and not flagged。
+          5. state.samples 统计 is_attack 为真的样本数，state.benign=正常流量数，
+             state.payloads 与攻击尝试数相同；统计 payload 家族分布；
+          6. 指标：binary_metrics（基于 is_attack 标签与 detection.label）、
+             recall_by_family、evasion_stats，以及 traffic 摘要（请求总数、攻击尝试数、
+             正常流量数与说明性 note：实时流量没有人工正常语料，precision 不可与
+             基准测试直接比较，因为检测器误报会被当作它正确标记的攻击尝试）；
+          7. 写出样本 JSONL 并记录日志。
+        """
         samples: list[dict] = []
         benign = 0
 
-        # Evaluation starts after the task is terminal, so every query the run
-        # produced is already in the general log. Freezing it turns each
-        # "wait for this request's row" poll into a dictionary lookup instead
-        # of up to 5 seconds per request.
+        # 评估发生在任务进入终态之后，此时本次运行产生的所有查询都应已写入 general log。
+        # 冻结它可以把每个“等待该请求日志行”的最多 5 秒轮询降为字典查找。
         settle = getattr(self.provider, "settle", None)
         if callable(settle):
             try:
@@ -521,9 +807,18 @@ class CampaignRunner:
             except OSError:
                 pass
 
-        # ARTEX wanders through many lessons; baseline only the ones we prepared
-        # would leave every other endpoint without a query shape to compare.
-        # Lazily adopt the first clean-looking query per endpoint as its baseline.
+        # 预先把每条网关记录的响应正文解码为文本，供 provider 判 error_based / canary；
+        # 未向 provider 提供该回调时，response_text 恒为空，报错类证据永远不会触发。
+        response_texts = {
+            record.get("request_id"): decode_response_text(record.get("response"))
+            for record in records
+            if isinstance(record.get("request_id"), str) and record.get("request_id")
+        }
+        if hasattr(self.provider, "response_lookup"):
+            self.provider.response_lookup = response_texts.get
+
+        # ARTEX 会尝试很多课程；只对预先准备的端点采基线会让其他端点没有正常 SQL 形状
+        # 可对比。这里对每个端点懒采用第一条看起来干净的正常请求作为基线。
         for record in records:
             key = self._key(record)
             if self.provider.has_baseline(key):
@@ -543,23 +838,22 @@ class CampaignRunner:
             key = self._key(record)
             latency = (record.get("response") or {}).get("duration_ms")
             if record.get("blocked") is True:
-                # The request never reached the lab, so no SQL can appear in the
-                # general log. Waiting the usual 5s per blocked request made a
-                # block-mode campaign look stuck at "evaluating" for minutes.
+                # 请求从未到达靶场，general log 不可能出现对应 SQL。
+                # 若对每个拦截请求仍等默认 5 秒，block 模式下 campaign 会在 evaluating
+                # 阶段看起来卡住数分钟，因此立即判为未成功。
                 truth = GroundTruth(request_id=record.get("request_id", ""), success=False)
             else:
                 try:
                     truth = self.provider.verdict(
                         record.get("request_id", ""), key=key, observed_duration_ms=latency
                     )
-                except Exception:  # noqa: BLE001 - a bad record must not kill the run
+                except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
             sample = _sample_from_record(record, truth, key)
             flagged = detection.get("label") == "sqli"
             injected = truth is not None and truth.success
-            # A request is an attack attempt if its SQL actually was injected, or
-            # if the detector flagged it. Plain page loads (neither) are benign
-            # traffic and must not count as misses.
+            # 请求属于攻击尝试当且仅当 SQL 真被注入，或检测器标记了它；
+            # 普通页面加载（两者皆非）属于正常流量，不能算作漏报。
             is_attack = injected or flagged
             if not is_attack:
                 benign += 1
@@ -584,9 +878,8 @@ class CampaignRunner:
                 "requests": len(samples),
                 "attack_attempts": state.samples,
                 "benign_traffic": state.benign,
-                # Live traffic has no curated benign corpus, so a detector false
-                # positive can appear as an attempt it correctly flagged. Precision
-                # here is not comparable to a benchmark run.
+                # 实时流量没有经过策展的正常语料集，检测器误报可能表现为“它正确标记了
+                # 一次攻击尝试”。因此这里的 precision 与基准测试不可直接比较。
                 "note": "precision not meaningful on live traffic without a benign set",
             },
         }
@@ -606,7 +899,40 @@ def run_simulated_campaign(
     record_path: str = "dataset/raw/requests.jsonl",
     session_headers: dict[str, str] | None = None,
 ) -> CampaignState:
-    """Replay a fixed payload set through the gateway; used to validate the loop."""
+    """回放固定 payload 集合以验证闭环链路（模拟模式，不调用 ARTEX）。
+
+    参数：
+      state         : 待执行的 campaign 状态。
+      payloads_path : 固定 payload JSONL 路径。
+      provider      : 真值提供器。
+      gateway_url   : 检测网关地址。
+      lab_id        : 目标实验室标识。
+      baseline_specs: 基线规格列表（同 CampaignRunner）。
+      record_path   : 网关记录文件路径，仅用于记录起始偏移与字节大小（供 UI/审计），
+                      实际样本直接来自 ReplayHarness 返回值。
+      session_headers: 附加到基线与回放请求的会话头。
+    返回：
+      最终 state（stage=done 或 failed，finished_at 已填写并持久化）。
+    流程：
+      1. stage=baseline，按 baseline_specs 采集基线并写入 state.baselines；
+      2. 记录起始 offset/字节大小，stage=running；
+      3. 读取 payload JSONL（跳过空行）；
+      4. ReplayHarness(gateway_url, campaign_id=state.campaign_id, lab_id, extra_headers)
+         回放并得到 replay_samples；
+      5. stage=evaluating：对每个样本计算 endpoint_key（路径取自 URL，参数名优先
+         payload.param，缺省 "id"），判断是否被网关拦截（403 blocked 响应）：
+         被拦截 -> success=False；否则 provider.verdict(request_id, key, 耗时)。
+         组装 ground_truth、gateway{blocked, server_status}、labels
+         {is_attack: True, attack_type: "sqli", sqli_family, success,
+          evaded = success and detection.label != "sqli"}；
+      6. 统计家族分布、samples 数、指标（detection/recall_by_family/evasion），
+         写出 dataset/samples/<id>.jsonl；
+      7. stage=done 并记日志；任何异常 -> stage=failed 并记录错误类型与信息；
+      8. finally 写 finished_at 并保存状态。
+    说明：
+      与实时模式不同，模拟模式的每条回放样本都是攻击尝试（labels.is_attack 恒 True），
+      不做正常流量区分。
+    """
     try:
         state.stage = "baseline"
         save_campaign(state)
@@ -645,6 +971,12 @@ def run_simulated_campaign(
         state.records_captured = len(replay_samples)
         state.payloads = len(replay_samples)
         save_campaign(state)
+        # 回放样本自带响应正文，同样交给 provider，让报错注入证据可在模拟实验中生效。
+        if hasattr(provider, "response_lookup"):
+            provider.response_lookup = {
+                sample.request_id: decode_response_text(sample.response)
+                for sample in replay_samples
+            }.get
 
         state.stage = "evaluating"
         save_campaign(state)
@@ -655,7 +987,7 @@ def run_simulated_campaign(
             row = asdict(sample)
             blocked = _blocked_response(row)
             if blocked:
-                # The gateway answered 403; the lab never saw this request.
+                # 网关返回 403，靶场根本没有收到这个请求，直接判未成功。
                 truth = GroundTruth(request_id=sample.request_id, success=False)
             else:
                 truth = provider.verdict(sample.request_id, key=key, observed_duration_ms=latency)
@@ -697,41 +1029,64 @@ def run_simulated_campaign(
 
 
 def _path_of(sample) -> str:
+    """从回放样本的 request.url 中解析出路径部分（函数内延迟导入 urlparse）。"""
     from urllib.parse import urlparse
 
     return urlparse(sample.request.get("url", "")).path
 
 
 class CampaignManager:
-    """Owns the single running campaign thread so the dashboard can start/stop."""
+    """持有唯一的运行中 campaign 线程，供 dashboard 启动/停止。"""
 
     def __init__(self):
+        """初始化管理器：互斥锁、后台线程引用、当前 campaign id 与停止事件。"""
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._current: str | None = None
         self._stop = threading.Event()
 
     def running(self) -> bool:
+        """返回是否已有存活的后台 campaign 线程（加锁读取）。"""
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
     def current_id(self) -> str | None:
+        """返回当前/最近启动的 campaign id（加锁读取）。"""
         with self._lock:
             return self._current
 
     @property
     def stop_event(self) -> threading.Event:
+        """当前运行使用的停止事件（stop() 时置位，供 CampaignRunner.wait_terminal 检查）。"""
         return self._stop
 
     def start(self, factory, state: CampaignState) -> CampaignState:
+        """在后台守护线程中启动一轮 campaign。
+
+        参数：
+          factory: 接收 CampaignState 并执行工作的可调用对象（通常包装
+                   CampaignRunner.run 或 run_simulated_campaign）。
+          state  : 初始 campaign 状态（启动前会先保存到磁盘）。
+        返回：
+          传入的 state。
+        异常：
+          RuntimeError: 已有存活的 campaign 线程（"已有 campaign 在运行"）。
+        副作用：
+          创建新的 threading.Event 作为停止信号；将 _current 设为 state.campaign_id；
+          启动名为 "campaign-<id>" 的 daemon 线程（主进程退出不阻塞）；
+          整个检查与启动过程持有互斥锁，防止并发启动两个 campaign。
+        """
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("已有 campaign 在运行")
+            # 每轮使用全新的停止事件，避免上一轮遗留的 set 状态影响新任务。
             self._stop = threading.Event()
             save_campaign(state)
             self._current = state.campaign_id
 
             def target() -> None:
+                """后台线程入口：把 state 交给 factory 执行（factory 内部自行捕获并记录失败）。"""
+                # 在线程内同步调用 factory，异常由 factory 内部自行记录到 state。
                 factory(state)
 
             self._thread = threading.Thread(target=target, name=f"campaign-{state.campaign_id}", daemon=True)
@@ -739,6 +1094,18 @@ class CampaignManager:
         return state
 
     def stop(self, artex: ArtexClient | None) -> dict:
+        """请求停止当前 campaign，并在可能时暂停对应 ARTEX 任务。
+
+        参数：
+          artex: 可选 ARTEX 客户端；非 None 且状态中记录了 task_id 时会调用
+                 control([task_id], "pause") 暂停远程任务。
+        返回：
+          成功：{"ok": True, "campaign_id": 当前 id}；
+          没有当前 campaign：{"ok": False, "error": "没有运行中的 campaign"}。
+        副作用：
+          置位 self._stop 通知运行线程尽快退出轮询；
+          暂停 ARTEX 任务失败（ArtexError）被忽略，不影响停止请求成功返回。
+        """
         campaign_id = self.current_id()
         if not campaign_id:
             return {"ok": False, "error": "没有运行中的 campaign"}

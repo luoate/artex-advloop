@@ -1,20 +1,36 @@
+# ============================================================================
+# SQLi-Labs 旧版/独立 Docker Compose 文件（单容器 + 宿主日志挂载）
+# ----------------------------------------------------------------------------
+# 说明：早期版本把 sqli-labs 与内置 MySQL 打包在同一容器中，构建镜像
+# lab-sqli-labs:gt，并将容器内 /var/log/mysql-gt 挂载到宿主 ./gt 以收集
+# general log。当前项目主流程使用同目录 compose.yaml（独立 MariaDB + app + ingress，
+# 由 labs-docker.sh 以 artex-sqli-labs 项目名管理）；本文件保留用于对照/手动调试。
+# 入口：宿主 18080 -> 容器 80；容器名 lab-sqli-labs；时区 Asia/Shanghai。
+# 网络：名为 labs 的 bridge 网络；restart: unless-stopped。
+# ============================================================================
 services:
+  # 单容器 SQLi-Labs 服务。
   sqli-labs:
     build:
+      # 使用本目录 Dockerfile 构建（依赖本目录下的源码与 gt-patch.pl/gt-general.cnf）。
       context: .
       dockerfile: Dockerfile
     image: lab-sqli-labs:gt
     container_name: lab-sqli-labs
     ports:
+      # 宿主 18080 映射到容器 80，暴露 Labs 页面。
       - "18080:80"
     volumes:
+      # 宿主 ./gt 挂载到容器 /var/log/mysql-gt，用于接收 MySQL general log 真值日志。
       - ./gt:/var/log/mysql-gt
     environment:
+      # 设置容器时区。
       TZ: Asia/Shanghai
     restart: unless-stopped
     networks:
       - labs
 
+# 自定义 bridge 网络，固定名称 labs。
 networks:
   labs:
     name: labs

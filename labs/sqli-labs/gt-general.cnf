@@ -1,4 +1,14 @@
+# ============================================================================
+# MariaDB general log 配置片段（旧版单容器 SQLi-Labs 镜像使用）
+# ----------------------------------------------------------------------------
+# 用途：开启 MySQL/MariaDB general log，将所有收到的 SQL 语句写入
+# /var/log/mysql-gt/general.log（容器内路径，由 compose 挂载到宿主 ./gt），
+# 作为请求级真值数据源。log_output=FILE 表示写文件而非表。
+# ============================================================================
 [mysqld]
+# 开启 general log（记录所有连接与 SQL，不仅限于慢查询）。
 general_log = 1
+# general log 输出文件路径；旧版编排将其所在目录挂载到宿主 gt 便于读取。
 general_log_file = /var/log/mysql-gt/general.log
+# 日志输出目标为文件（不使用 mysql.general_log 表）。
 log_output = FILE

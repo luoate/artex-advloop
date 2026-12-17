@@ -1,14 +1,54 @@
 #!/usr/bin/env bash
+# ============================================================================
+# 靶场 Docker Compose 生命周期管理脚本（在 WSL 内运行）
+# ----------------------------------------------------------------------------
+# 用途：
+#   统一构建、启动、停止、重置、查看状态和日志六个 Docker 化靶场：
+#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado。
+#   每个靶场位于 labs/<lab-id>/compose.yaml，Compose 项目名固定为 artex-<lab-id>，
+#   宿主端口统一绑定 127.0.0.1，通过 nginx ingress 暴露给检测网关：
+#     sqli-labs -> 18080（路径 /Less-1/?id=1）
+#     dvwa      -> 18081（/login.php）
+#     dvna      -> 18082（/login）
+#     juice-shop-> 18083（/rest/products/search?q=apple）
+#     bwapp     -> 18084（/login.php）
+#     vulnado   -> 18085（/client/login.html）
+#
+# 用法：
+#   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
+#
+# 执行环境与依赖：
+#   - WSL 发行版 DockerEngine 中的 Docker Engine + Compose v2（docker compose）；
+#   - 可选代理：环境变量 DOCKER_BUILD_PROXY，或读取 docker info 的 HTTPProxy；
+#     用于 BuildKit 构建时传入 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 构建参数；
+#   - curl、sed、awk、sha256sum、mktemp、docker volume 等常用工具；
+#   - 控制台/CLI 通过 labs/<lab>/session*.json 使用已登录会话 Cookie。
+#
+# 副作用：
+#   - 构建镜像并加载 labs 目录中的 Compose 定义；
+#   - 创建/复用命名数据卷（artex-sqli-labs-data、artex-dvna-data、artex-dvwa-data、
+#     artex-bwapp-data、artex-juice-shop-data、vulnado 内置卷）；
+#   - 将 .local/migrations 中的旧版原生数据库快照导入全新数据卷（仅一次）；
+#   - 写入各靶场 gt/ 日志目录与 session*.json 会话文件；
+#   - 启动前会清理旧的通用日志目录权限（chmod 777 gt）以便容器内 MySQL/应用写入。
+#   失败时由于 set -euo pipefail 立即退出；reset 会彻底删除数据卷后重建。
+# ============================================================================
 set -euo pipefail
 
+# 定位项目根目录。
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 第一个参数：靶场 ID；第二个参数：动作，默认 status。
 LAB_ID="${1:-}"
 ACTION="${2:-status}"
 COMPOSE_FILE="$ROOT/labs/$LAB_ID/compose.yaml"
+# Compose 项目名与容器/网络隔离前缀。
 PROJECT="artex-$LAB_ID"
+# 从旧版 WSL 原生部署迁移过来的数据库快照与迁移标记目录。
 MIGRATIONS="$ROOT/.local/migrations"
+# 构建代理地址：优先 DOCKER_BUILD_PROXY，否则读取当前 Docker 守护进程配置的 HTTPProxy。
 PROXY_URL="${DOCKER_BUILD_PROXY:-$(docker info --format '{{.HTTPProxy}}' 2>/dev/null || true)}"
 
+# 根据靶场 ID 设置数据库快照路径与就绪探测路径；未知靶场直接报用法错误。
 case "$LAB_ID" in
   sqli-labs) MYSQL_DUMP="$MIGRATIONS/sqli-labs-security-pre-docker.sql"; READY_PATH="/Less-1/?id=1" ;;
   dvna) MYSQL_DUMP="$MIGRATIONS/dvna-pre-docker.sql"; READY_PATH="/login" ;;
@@ -19,20 +59,30 @@ case "$LAB_ID" in
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
 
+# 确认 Compose 文件存在，否则无法继续。
 if [[ ! -f "$COMPOSE_FILE" ]]; then
   echo "missing Compose file: $COMPOSE_FILE" >&2
   exit 1
 fi
 
+# 统一的 docker compose 调用封装，固定项目名和 Compose 文件，避免污染默认项目。
 compose() {
   docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" "$@"
 }
 
+# 构建靶场镜像：
+# - 若存在 PROXY_URL，则给 Docker BuildKit 传入 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 构建参数，
+#   解决 BuildKit 无法自动继承 dockerd 代理的问题（NO_PROXY 包含 db/internal-site 等服务名）；
+# - vulnado：直接 Docker BuildKit 构建名为 vulnado 的服务；
+# - 其他靶场（sqli-labs/dvna/dvwa/bwapp 使用 ../php-labs/Dockerfile；juice-shop 使用本地源）：
+#   构建 app 服务。
 build_app() {
+  # 构造通用服务（app/vulnado）的代理构建参数。
   local proxy_args=()
   if [[ -n "$PROXY_URL" ]]; then
     proxy_args=(--build-arg "HTTP_PROXY=$PROXY_URL" --build-arg "HTTPS_PROXY=$PROXY_URL" --build-arg "NO_PROXY=localhost,127.0.0.1,db,internal-site")
   fi
+  # vulnado 使用独立 Dockerfile（Spring Boot + Maven 构建），只需构建其自身服务。
   if [[ "$LAB_ID" == vulnado ]]; then
     DOCKER_BUILDKIT=1 compose build "${proxy_args[@]}" vulnado
     return
@@ -40,17 +90,22 @@ build_app() {
 
   local base_args=()
   local build_status=0
+  # Juice Shop 特殊处理：需要预先准备官方 Linux release 包（用于 node_modules）和固定 Node 基础镜像。
   if [[ "$LAB_ID" == juice-shop ]]; then
     local archive_name="juice-shop-17.3.0_node18_linux_x64.tgz"
+    # 归档缓存目录与 Docker 构建上下文目录；缓存文件来自 /opt 原生目录或 GitHub 下载。
     local cache_archive="$MIGRATIONS/$archive_name"
     local context_archive="$ROOT/labs/juice-shop/docker/$archive_name"
+    # 固定 SHA-256，确保下载的官方包未被篡改/损坏。
     local archive_hash="acc8c4289763d7bd6d9554ccbfbd8513b2bc93b0f61d3db2e0c0a708dd932469"
     mkdir -p "$MIGRATIONS" "$ROOT/labs/juice-shop/docker"
     if [[ ! -s "$cache_archive" ]]; then
+      # 优先复用 WSL 原生部署时已下载到 /opt/artex-labs/downloads 的安装包，避免重复下载。
       local native_archive="/opt/artex-labs/downloads/$archive_name"
       if [[ -s "$native_archive" ]]; then
         cp "$native_archive" "$cache_archive"
       else
+        # 否则从 GitHub Release 下载；如配置了 PROXY_URL 则通过 curl --proxy 走代理。
         local curl_proxy=()
         if [[ -n "$PROXY_URL" ]]; then curl_proxy=(--proxy "$PROXY_URL"); fi
         curl -fL --retry 3 --max-time 600 "${curl_proxy[@]}" \
@@ -58,9 +113,14 @@ build_app() {
           -o "$cache_archive"
       fi
     fi
+    # 校验归档哈希；不匹配时 sha256sum -c 会失败并终止脚本。
     echo "$archive_hash  $cache_archive" | sha256sum -c - >/dev/null
+    # 复制到 Docker 构建上下文供 Dockerfile COPY，构建完成后会删除该临时副本。
     cp "$cache_archive" "$context_archive"
 
+    # 固定基础镜像 digest（node:18.20.4-bookworm-slim），缺失时拉取；
+    # 再打上本地别名 artex-local/node-base:18.20.4，并通过 NODE_BASE 构建参数传给 Dockerfile，
+    # 使离线/代理环境下的构建尽量复用本地镜像，避免 Dockerfile 内重复拉取。
     local source_image="node:18.20.4-bookworm-slim@sha256:f6c7e369acbef53d868ea2bda4a6e3bf4c2cdeda683f12a989211d0fbec7f8c4"
     local local_base="artex-local/node-base:18.20.4"
     if ! docker image inspect "$source_image" >/dev/null 2>&1; then
@@ -72,10 +132,13 @@ build_app() {
     base_args+=(--build-arg "NODE_BASE=$local_base")
   fi
 
+  # 最终构建 app 服务；app_proxy_args 与上面的 proxy_args 相同但 NO_PROXY 只列 db。
   local app_proxy_args=()
   if [[ -n "$PROXY_URL" ]]; then
     app_proxy_args=(--build-arg "HTTP_PROXY=$PROXY_URL" --build-arg "HTTPS_PROXY=$PROXY_URL" --build-arg "NO_PROXY=localhost,127.0.0.1,db")
   fi
+  # 先记录构建返回码再清理 Juice Shop 临时构建上下文，保证清理动作必定执行，
+  # 最后把原始构建状态返回给调用方。
   DOCKER_BUILDKIT=1 compose build \
     "${app_proxy_args[@]}" \
     "${base_args[@]}" \
@@ -87,11 +150,18 @@ build_app() {
   return "$build_status"
 }
 
+# 准备 ground-truth 日志挂载目录 labs/<lab>/gt：
+# 容器内 MySQL/应用可能以非 root 用户写日志，这里尽量放开权限；chmod 失败不阻塞流程。
 prepare_gt_directory() {
   mkdir -p "$ROOT/labs/$LAB_ID/gt"
   chmod 777 "$ROOT/labs/$LAB_ID/gt" 2>/dev/null || true
 }
 
+# 首次启动 MySQL 类靶场时导入旧版 WSL 原生部署的数据库快照：
+# - 每个靶场用 .local/migrations/.<lab>-docker-migrated 标记文件记录是否已处理，确保只导入一次，
+#   避免多次 start/reset 时重复导入或覆盖新产生的数据；
+# - 若存在非空 MYSQL_DUMP（sqli-labs/dvna/dvwa/bwapp），通过 compose exec 将 SQL 喂给 db 容器内的 mariadb root；
+# - 没有快照则保留标记并让靶场首次启动自行建库/初始化。
 restore_mysql_snapshot_once() {
   local marker="$MIGRATIONS/.${LAB_ID}-docker-migrated"
   mkdir -p "$MIGRATIONS"
@@ -109,6 +179,10 @@ restore_mysql_snapshot_once() {
   date -Is > "$marker"
 }
 
+# SQLi-Labs 首次启动时初始化两套数据库：
+# - security（Less-1..）通过 sql-connections/setup-db.php 创建；
+# - challenges 通过 setup-db-challenge.php 创建；
+# 通过分别探测 security.users / challenges.users 是否存在判断是否需要补种，重复启动不覆盖已有数据。
 seed_sqli_labs_if_needed() {
   if ! compose exec -T db sh -c 'mariadb -usqli -psqli -Nse "SELECT 1 FROM security.users LIMIT 1"' >/dev/null 2>&1; then
     echo "Creating the SQLi-Labs security database seed."
@@ -120,6 +194,12 @@ seed_sqli_labs_if_needed() {
   fi
 }
 
+# 准备 Juice Shop 的 SQLite 数据卷：
+# - 命名卷 artex-juice-shop-data 挂载到容器内 /juice-shop/persistent；
+# - 先创建卷（若不存在），再用临时容器以 root 将卷内文件所有者改为 node:node，
+#   因为应用容器以非 root 的 node 用户运行，SQLite 需要写权限；
+# - 首次迁移时把旧版原生 SQLite 快照复制到卷内 /data/juiceshop.sqlite（只读挂载源文件）；
+# - 使用 .local/migrations/.juice-shop-docker-migrated 标记确保迁移仅执行一次。
 prepare_juice_data_once() {
   local volume="artex-juice-shop-data"
   local marker="$MIGRATIONS/.juice-shop-docker-migrated"
@@ -129,6 +209,7 @@ prepare_juice_data_once() {
     docker volume create "$volume" >/dev/null
   fi
 
+  # 修正数据卷权限；--network none 表示一次性容器不需要网络。
   docker run --rm --network none --user 0:0 \
     -v "$volume:/data" \
     --entrypoint /bin/sh \
@@ -137,6 +218,7 @@ prepare_juice_data_once() {
 
   if [[ ! -f "$marker" && -s "$SQLITE_DUMP" ]]; then
     echo "Importing the pre-Docker Juice Shop SQLite database."
+    # 从 SQLITE_DUMP 复制到卷内，并再次确保文件属主为 node，避免应用启动时无法写入。
     docker run --rm --network none --user 0:0 \
       -v "$volume:/data" \
       -v "$SQLITE_DUMP:/migration/juiceshop.sqlite:ro" \
@@ -147,6 +229,9 @@ prepare_juice_data_once() {
   if [[ ! -f "$marker" ]]; then date -Is > "$marker"; fi
 }
 
+# 轮询靶场入口直到返回 HTTP 200（最多 120 次、每次间隔 1 秒，单次 curl 超时 3 秒）。
+# 超时后输出 HTTP 状态码、compose ps 与最近 60 行日志到标准错误并返回 1，便于排查启动失败。
+# 端口优先使用调用 start_services 时设置的 PORT 变量（18080-18085），缺省回退 18080。
 wait_ready() {
   local code=000
   for _ in $(seq 1 120); do
@@ -163,6 +248,9 @@ wait_ready() {
   return 1
 }
 
+# 登录 DVNA 的演示账号 admin@example.com/admin123，提取 connect.sid Cookie 并写入
+# labs/dvna/session.json（headers.Cookie 格式）。控制台与 CLI 发送认证基线/重放请求时会读取该文件。
+# 使用临时 cookie jar，避免污染用户环境；登录失败未返回 Cookie 时返回 1。
 refresh_dvna_session() {
   local jar sid
   jar="$(mktemp)"
@@ -175,10 +263,17 @@ refresh_dvna_session() {
   printf '{"headers": {"Cookie": "connect.sid=%s"}}\n' "$sid" > "$ROOT/labs/dvna/session.json"
 }
 
+# 从 DVWA 页面 HTML 中提取 CSRF 隐藏字段 user_token；
+# DVWA 不同页面可能使用单引号或双引号属性，正则同时兼容两种引号。
 dvwa_token() {
   sed -nE "s/.*name=[\"']user_token[\"'] value=[\"']([A-Za-z0-9]+)[\"'].*/\1/p" | head -1
 }
 
+# 初始化/刷新 DVWA 会话与安全级别：
+# - 若 dvwa.users 表不存在（首次启动），先 GET setup.php 取 token，再 POST 创建/重置数据库；
+# - 随后 GET login.php 取 token 并 POST 登录 admin/password；
+# - 提取 PHPSESSID，分别为 low/medium/high 写入 session-<level>.json，
+#   Cookie 同时携带 security=<level>，供不同难度的实验目标复用同一个 DVWA 服务。
 refresh_dvwa_sessions() {
   local jar token sid
   jar="$(mktemp)"
@@ -201,6 +296,10 @@ refresh_dvwa_sessions() {
   done
 }
 
+# 初始化/刷新 bWAPP 会话：
+# - 若 bWAPP.users 不存在（首次启动），调用 install.php?install=yes 让应用自行建表；
+# - 以 bee/bug、security_level=0（low）登录，提取 PHPSESSID 写入 labs/bwapp/session.json，
+#   Cookie 同时包含 security_level=0。
 refresh_bwapp_session() {
   local jar sid
   if ! compose exec -T db sh -c 'mariadb -ubwapp -p"$MARIADB_PASSWORD" -Nse "SELECT 1 FROM bWAPP.users LIMIT 1"' >/dev/null 2>&1; then
@@ -216,8 +315,19 @@ refresh_bwapp_session() {
     > "$ROOT/labs/bwapp/session.json"
 }
 
+# 启动靶场完整流程：
+# 1) 根据靶场设置宿主端口 PORT；
+# 2) 准备 gt 日志目录并构建 app 镜像；
+# 3) vulnado 走独立分支：直接 compose up --wait（含 db/internal-site/vulnado/ingress），再探测就绪；
+# 4) 其他靶场：
+#    - Juice Shop 准备 SQLite 数据卷；其余先启动 db 并等待健康检查通过，
+#      再按需导入旧数据库快照；SQLi-Labs 额外补种 security/challenges 数据库；
+#    - 启动 app 与 ingress 并等待服务健康（最长 180 秒）；
+#    - DVNA/DVWA/bWAPP 额外刷新登录会话，供控制台与网关认证调用；
+# 5) 通过入口 URL 轮询确认 HTTP 200。
 start_services() {
   local port
+  # 各靶场在宿主机 127.0.0.1 上的入口端口，与 ingress 服务端口映射一致。
   case "$LAB_ID" in
     sqli-labs) PORT=18080 ;;
     dvna) PORT=18082 ;;
@@ -228,11 +338,15 @@ start_services() {
   esac
   prepare_gt_directory
   build_app
+  # Vulnado 由 db、internal-site、vulnado、vulnado-ingress 四个服务组成，
+  # compose up --wait 会等待健康检查通过（超时 150 秒），随后再做 HTTP 就绪探测。
   if [[ "$LAB_ID" == vulnado ]]; then
     compose up -d --wait --wait-timeout 150
     wait_ready
     return
   fi
+  # MySQL 类靶场先单独拉起 db（等待 90 秒健康检查），完成快照恢复/建库后再启动 app 和 ingress，
+  # 避免应用容器在数据库尚未初始化时启动失败。
   if [[ "$LAB_ID" == juice-shop ]]; then
     prepare_juice_data_once
   else
@@ -240,6 +354,7 @@ start_services() {
     restore_mysql_snapshot_once
     if [[ "$LAB_ID" == sqli-labs ]]; then seed_sqli_labs_if_needed; fi
   fi
+  # app 与 ingress 需要等待健康检查（最多 180 秒），随后按需刷新需要认证的靶场会话。
   compose up -d --wait --wait-timeout 180 app ingress
   case "$LAB_ID" in
     dvna) refresh_dvna_session ;;
@@ -249,6 +364,14 @@ start_services() {
   wait_ready
 }
 
+# 动作分发：
+# - build：仅构建镜像；
+# - start：构建并启动服务，准备会话；
+# - stop：优雅停止容器（15 秒超时），保留数据卷；
+# - reset：删除容器与数据卷后重新启动（Juice Shop 因命名卷为 external，单独 down 并删除 artex-juice-shop-data）；
+# - status：显示 compose 服务状态；
+# - logs [行数]：显示最近日志，默认 80 行；
+# 未知动作或靶场 ID 输出 usage 并以 2 退出。
 case "$ACTION" in
   build)
     build_app

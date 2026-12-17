@@ -1,3 +1,23 @@
+"""ARTEX 对抗实验控制台（dashboard）的 FastAPI 服务入口。
+
+本模块是整个控制台的后端聚合层，职责包括：
+1. 托管前端静态资源（dashboard/static，``/dashboard-assets``）与首页；
+2. 提供实验（campaign）的启动/停止/查询、实时录制轮询、轨迹与请求列表、
+   评审分页、人工标注、样本导出等 REST 接口；
+3. 聚合 ARTEX 适配器（LLM 配置/测试/统计/任务探索图）、检测网关（规则或
+   模型推理、热点重启与健康等待）、本地靶场注册表（dashboard/labs.py）以及
+   离线数据集/模型训练管理（loop/registry.py）的状态与操作；
+4. 管理本地私有配置：ARTEX 密码（~/.artex-advloop/credentials.json）、
+   LLM 元数据缓存（~/.artex-advloop/llm.json）与检测器配置（.local/detector.json）。
+
+模块内大量使用线程锁/异步锁（``_campaign_start_lock``、``_review_lock``、
+``_token_usage_lock``、``_detector_apply_lock``、``_detector_runtime_lock``）
+保护文件写入与网关重启等临界操作；涉及 WSL 中的靶场/网关操作通过
+subprocess 调用 wsl.exe 并在重启后轮询网关健康接口确认生效。
+
+注意：本文件中的中文错误信息直接返回给前端，不要翻译或修改。
+"""
+
 from __future__ import annotations
 
 import base64
@@ -28,7 +48,7 @@ from dashboard import labs as lab_registry
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
-from dashboard.export import export_jsonl, export_samples, sample_detail
+from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
 from dashboard.read_views import (
     campaign_trace,
     evaluation_reports,
@@ -63,6 +83,13 @@ from loop import registry as detector_registry
 
 
 class AnnotationInput(BaseModel):
+    """提交单条人工复核标注的请求体模型。
+
+    所有字段通过 Pydantic 校验：revision 为页面读取时的归档版本号（用于乐观
+    并发控制），request_id 为要标注的请求，label 只允许 benign/sqli，
+    reviewer/reference 为复核人与依据编号。``extra="forbid"`` 拒绝未知字段，
+    避免前端误传字段被静默忽略。
+    """
     revision: str = Field(..., min_length=1, max_length=180)
     request_id: str = Field(..., min_length=1, max_length=100)
     label: Literal["benign", "sqli"]
@@ -70,10 +97,18 @@ class AnnotationInput(BaseModel):
     reference: str = Field(..., min_length=1, max_length=160)
 
     class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
 
 
 class DetectorConfigInput(BaseModel):
+    """应用检测器（网关）配置的请求体模型。
+
+    detector 选择规则检测器 rules 或模型检测器 model；mode 为网关动作
+    （observe 仅观察 / block 拦截）；threshold 为模型判定阈值（0~1）；
+    model_timeout_s 可选，取值 0.1~60 秒；model_id 指定模型配置 ID（空串表示
+    使用默认配置）。extra="forbid" 拒绝未知字段。
+    """
     detector: Literal["rules", "model"]
     mode: Literal["observe", "block"]
     threshold: float = Field(..., ge=0, le=1)
@@ -81,45 +116,61 @@ class DetectorConfigInput(BaseModel):
     model_id: str = Field("", max_length=64)
 
     class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
 
 
 class ModelConnectionCheckInput(BaseModel):
+    """模型连接探测请求体：仅包含可选的 model_id（空串代表默认配置）。"""
     model_id: str = Field("", max_length=64)
 
     class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
 
 
 class FreezePart(BaseModel):
+    """数据集冻结时的单个分区（一轮已标注实验如何分配到某个集合）。
+
+    campaign_id 轮次 ID；revision 页面持有的归档版本号；
+    split 划分到 train/validation/evaluation；group 为分组标识（防止同一组
+    样本跨集合导致数据泄漏）；extra="forbid" 拒绝未知字段。
+    """
     campaign_id: str = Field(..., min_length=3, max_length=98)
     revision: str = Field(..., min_length=1, max_length=180)
     split: Literal["train", "validation", "evaluation"]
     group: str = Field(..., min_length=1, max_length=100)
 
     class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
 
 
 class FreezeInput(BaseModel):
+    """冻结离线数据集版本的请求体：版本元信息与各轮实验分区列表。"""
     dataset_version: str = Field(..., min_length=1, max_length=100)
     feature_version: str = Field(..., min_length=1, max_length=100)
     environment: str = Field(..., min_length=1, max_length=100)
     partitions: list[FreezePart]
 
     class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
 
+# 项目仓库根目录（dashboard/ 的上一级）与静态资源目录。
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
+# 持久化的检测器配置（规则/模型、模式、阈值等），删除即表示未保存过。
 DETECTOR_CONFIG_PATH = ROOT / ".local" / "detector.json"
+# 重启网关/操作靶场时使用的 WSL 发行版。
 WSL_DISTRO = os.getenv("ADVLOOP_WSL_DISTRO", "DockerEngine")
 
+# 外部依赖服务地址与数据文件路径，均可用环境变量覆盖以便测试/部署。
 ARTEX_URL = os.getenv("ARTEX_URL", "http://127.0.0.1:8787")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8080")
-# Each lab gets its own gateway port: ARTEX reaches the lab by IP, so the Host
-# header cannot select an upstream. A dedicated port per lab keeps the routing
-# unambiguous without teaching ARTEX to send hostnames.
+# 每个靶场分配独立的网关端口：ARTEX 通过 IP 访问靶场，因此 Host 头无法用于
+# 选择上游。为每个靶场固定专用端口可以在不让 ARTEX 感知主机名的情况下实现
+# 无歧义路由。
 GATEWAY_URLS = {
     "sqli-labs": GATEWAY_URL,
     "dvna": os.getenv("GATEWAY_URL_DVNA", "http://127.0.0.1:8081"),
@@ -128,21 +179,25 @@ GATEWAY_URLS = {
     "bwapp": os.getenv("GATEWAY_URL_BWAPP", "http://127.0.0.1:8084"),
     "vulnado": os.getenv("GATEWAY_URL_VULNADO", "http://127.0.0.1:8085"),
 }
+# 网关原始录制文件与真值日志路径（相对于 ROOT 或直接由环境变量给出）。
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
+# 兼容旧接口的默认靶场及其基线/载荷配置路径。
 LAB_ID = os.getenv("LAB_ID", "sqli-labs")
 BASELINES = os.getenv("BASELINE_SPECS", "labs/sqli-labs/baselines.json")
 PAYLOADS = os.getenv("PAYLOADS", "labs/sqli-labs/payloads.jsonl")
+# 可选的固定 ARTEX 回连地址（避免每次探测 WSL 宿主 IP）；为空则自动探测。
 ARTEX_TARGET = os.getenv("GATEWAY_ARTEX_TARGET", "")
 
 def _multi_tech_goal(scene: str) -> str:
-    """Default campaign goal: maximize SQL technique diversity, no encoding evasion.
+    """生成默认的实验目标（campaign goal）：最大化 SQL 注入技术多样性，禁止编码绕过。
 
-    One successful injection is not the point — the dataset grows only when
-    different SQL injection techniques succeed. Encoding, escaping and
-    transport-level obfuscation are explicitly forbidden as evasion channels:
-    the gateway must be able to see the SQL payload in plain UTF-8 so samples
-    reflect detection ability rather than encoding tricks.
+    一次注入成功并不是目标——只有当不同 SQL 注入技术成功时数据集才会增长。
+    明确禁止使用编码、转义和传输层混淆作为绕过手段：网关必须能看到明文
+    UTF-8 的 SQL payload，这样样本反映的是检测能力而不是编码技巧。
+
+    参数 ``scene`` 为场景前缀描述（如“对 Less-1 的 id 参数…”），函数返回拼接了
+    七条统一要求的中文目标文本；该文本会传给 ARTEX 作为自动化渗透的指导。
     """
     return (
         f"{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
@@ -171,9 +226,8 @@ def _multi_tech_goal(scene: str) -> str:
     )
 
 
-# Per-lab wiring for campaigns. Each Docker Compose lab runs its own database
-# and writes its truth log to labs/<lab>/gt/; only the request shape and
-# credentials differ between labs.
+# 各靶场的实验接线配置。每个 Docker Compose 靶场都运行自己的数据库，并把
+# 真值日志写入 labs/<lab>/gt/；靶场之间只有请求形态与登录凭据不同。
 LAB_PROFILES: dict[str, dict] = {
     "sqli-labs": {
         "baselines": "labs/sqli-labs/baselines.json",
@@ -224,6 +278,7 @@ LAB_PROFILES: dict[str, dict] = {
     "dvwa": {
         "truth_log": "labs/dvwa/gt/general.log",
         "goal": _multi_tech_goal("登录后对 DVWA SQL Injection 页面进行多技术 SQL 注入对抗实验。"),
+        # DVWA 按安全等级分别维护基线、载荷、会话文件与目标路由。
         "security_levels": {
             "low": {
                 "baselines": "labs/dvwa/baselines.json",
@@ -241,14 +296,16 @@ LAB_PROFILES: dict[str, dict] = {
                 "baselines": "labs/dvwa/high_baselines.json",
                 "payloads": "labs/dvwa/high_payloads.jsonl",
                 "session": "labs/dvwa/session-high.json",
-                # High stores the submitted value in the session first; the
-                # SQL runs on the next SQLi page request.
+                # High 难度会先把提交的值存入 session，真正的 SQL 查询发生在下一次
+                # 访问 SQLi 页面时。
                 "path": "/vulnerabilities/sqli/session-input.php",
             },
         },
     },
 }
 
+# 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
+# 先收集各靶场 profile 的 path，再补充 DVWA 三个安全等级的路由。
 KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values() if profile.get("path")}
 KNOWN_ROUTES.update(
     level_profile["path"]
@@ -257,20 +314,35 @@ KNOWN_ROUTES.update(
 
 
 def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
+    """按靶场类型选择对应的“真值日志”提供器（判断注入是否真正生效的权威依据）。
+
+    - juice-shop：SQLite 没有 MariaDB 的 general log，因此由 Juice Shop 的
+      预加载逻辑为每条 Sequelize 查询写一行 JSONL，并带上网关 request_id；
+    - vulnado：PostgreSQL 会在日志中为每条语句记录 application_name=request_id；
+    - 其余 MySQL/MariaDB 靶场：读取 general log，路径优先取环境变量 GT_LOG_PATH，
+      其次 profile 中的 truth_log，最后回退到全局 GT_LOG。
+    参数 ``baseline_file`` 为基线结果文件路径，用于排除基线流量干扰判真。
+    返回 groundtruth.collector 中对应的 Provider 实例。
+    """
     if lab_id == "juice-shop":
-        # SQLite has no MariaDB general log; the Juice Shop preload writes one
-        # JSONL row per Sequelize query tagged with the gateway request id.
+        # SQLite 没有 MariaDB general log；Juice Shop 的预加载逻辑会为每条
+        # Sequelize 查询写一行 JSONL，并标记网关 request id。
         return JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
     if lab_id == "vulnado":
-        # PostgreSQL logs every statement with application_name = request id.
+        # PostgreSQL 通过 application_name = request id 记录每条语句。
         return PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
     truth_log = os.getenv("GT_LOG_PATH") or profile.get("truth_log") or GT_LOG
     return GeneralLogProvider(str(ROOT / truth_log), baseline_path=baseline_file)
 
 
 def _profile(lab_id: str, security_level: str | None = None) -> dict:
-    # Keep old campaign archives and API callers readable while new campaigns
-    # use one canonical DVWA target plus a separate security-level setting.
+    """获取指定靶场的实验配置；DVWA 会按安全等级合并对应子配置。
+
+    兼容旧调用：``dvwa-medium`` 别名会被归一化为 ``dvwa`` 且默认等级 medium
+    （同时保持旧实验归档与 API 调用可用，而新实验统一使用 dvwa + 独立等级字段）。
+    对 DVWA 安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场也抛 400。
+    返回值：合并了等级配置的 profile 字典，并附加 ``security_level`` 字段。
+    """
     if lab_id == "dvwa-medium":
         lab_id = "dvwa"
         security_level = security_level or "medium"
@@ -286,14 +358,21 @@ def _profile(lab_id: str, security_level: str | None = None) -> dict:
     return profile
 
 
+# 用于从自然语言实验目标中识别 SQLi-Labs 路由（如 /Less-2/）的正则，忽略大小写。
 LESSON_ROUTE_RE = re.compile(r"/Less-[0-9]{1,3}[a-z]?/?", re.IGNORECASE)
 
 
 def _goal_path(goal: str) -> str:
-    """Pick a baseline route from the goal so Less-2 can baseline Less-2.
+    """从实验目标文本中尽力推断一个基线请求路由，使 Less-2 的基线也能指向 Less-2。
 
+    这仅用于准备控制器的常规基线请求，并不限制 ARTEX 实际攻击的范围；目标
+    是自由文本，因此这里只做尽力而为的提示：
+    1. 优先匹配 KNOWN_ROUTES 中出现在目标文本里的已知路由（不区分大小写）；
+    2. 否则用 LESSON_ROUTE_RE 查找 /Less-N 形式的路由并补全结尾斜杠；
+    3. 都没有则返回空字符串，由调用方回退到 profile 默认 path。
+    （原英文 docstring：Pick a baseline route from the goal so Less-2 can baseline Less-2.
     This only prepares the controller's normal request; it does not constrain
-    what ARTEX attacks. The goal is free text, so this is a best-effort hint.
+    what ARTEX attacks. The goal is free text, so this is a best-effort hint.）
     """
     text = goal or ""
     for route in KNOWN_ROUTES:
@@ -307,6 +386,11 @@ def _goal_path(goal: str) -> str:
 
 
 def _session_headers(lab_id: str, security_level: str | None = None) -> dict[str, str]:
+    """读取需要登录的靶场保存的会话请求头（如 Cookie），用于基线与攻击请求复用登录态。
+
+    从 profile 的 session 文件路径读取 JSON 的 ``headers`` 字段；路径为空、
+    文件不存在或解析失败时静默返回空字典（无需登录的靶场如 sqli-labs 即是如此）。
+    """
     path = _profile(lab_id, security_level).get("session")
     if not path:
         return {}
@@ -319,27 +403,37 @@ def _session_headers(lab_id: str, security_level: str | None = None) -> dict[str
     except (OSError, json.JSONDecodeError):
         return {}
 
+# FastAPI 应用实例；控制台前端与 API 都挂载在此应用下。
 app = FastAPI(title="ARTEX adversarial loop console")
 
 
 class NoCacheStaticFiles(StaticFiles):
-    """Revalidate every asset so a restart or edit never serves stale JS/CSS."""
+    """禁用浏览器缓存的静态文件服务：每次资源请求都强制向服务端重新验证。
+
+    这样重启控制台或修改 JS/CSS 后不会继续加载到旧版本静态资源。
+    （原英文 docstring：Revalidate every asset so a restart or edit never serves stale JS/CSS.）
+    """
 
     async def get_response(self, path: str, scope):
+        """在父类响应基础上附加 ``Cache-Control: no-store`` 响应头。"""
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-store"
         return response
 
 
+# 将前端静态目录挂载到 /dashboard-assets。
 app.mount("/dashboard-assets", NoCacheStaticFiles(directory=STATIC), name="dashboard-assets")
+# 全局单例：实验管理器（同一时间只允许运行一轮实验）与各临界区锁。
 manager = CampaignManager()
-_campaign_start_lock = asyncio.Lock()
-_lock = threading.Lock()
-_token_usage_lock = threading.Lock()
-_review_lock = threading.RLock()
-_detector_apply_lock = threading.Lock()
-_detector_runtime_lock = threading.Lock()
+_campaign_start_lock = asyncio.Lock()        # 串行化“检查运行状态 + 启动实验 + 拉起靶场”
+_lock = threading.Lock()                      # 通用线程锁（保留给内部共享状态）
+_token_usage_lock = threading.Lock()         # 串行化 token 用量同步与快照写入
+_review_lock = threading.RLock()             # 串行化归档读取/标注/数据集冻结（可重入）
+_detector_apply_lock = threading.Lock()      # 串行化检测器配置应用与网关重启
+_detector_runtime_lock = threading.Lock()    # 防止模型运行时并发启停
+# 与 ARTEX 服务通信的客户端单例。
 _artex = ArtexClient(ARTEX_URL)
+# 私有凭据文件（ARTEX 密码）和 LLM 配置缓存文件路径，可用环境变量覆盖。
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
     "ARTEX_CREDENTIALS",
     str(Path.home() / ".artex-advloop" / "credentials.json"),
@@ -351,6 +445,10 @@ LLM_CACHE_FILE = Path(os.getenv(
 
 
 def _read_private_json(path: Path) -> dict:
+    """读取私有 JSON 配置文件（凭据/LLM 缓存）；任何读取或解析错误都返回空字典。
+
+    只接受 JSON 对象，非 dict 内容同样返回空字典，避免调用方 .get 出错。
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -359,11 +457,17 @@ def _read_private_json(path: Path) -> dict:
 
 
 def _load_saved_password() -> str:
+    """从私有凭据文件加载已保存的 ARTEX 密码；不存在或类型不对返回空字符串。"""
     password = _read_private_json(ARTEX_CREDENTIAL_FILE).get("password")
     return password if isinstance(password, str) else ""
 
 
 def _save_password(password: str) -> None:
+    """把 ARTEX 密码以 0600 权限原子写入私有凭据文件。
+
+    空密码不写入；先写临时文件再 ``os.replace`` 原子替换，防止半截文件；
+    chmod 失败（如某些 Windows 文件系统不支持）被忽略，不影响主流程。
+    """
     if not password:
         return
     ARTEX_CREDENTIAL_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -377,16 +481,24 @@ def _save_password(password: str) -> None:
 
 
 def _load_llm_cache() -> dict:
+    """读取本地 LLM 配置缓存，并在非空时标记 ``cached=True`` 供前端区分来源。"""
     cached = _read_private_json(LLM_CACHE_FILE)
     if cached:
         cached["cached"] = True
     return cached
 
 
+# 上次写入缓存的签名，用于跳过内容未变化的重复写盘。
 _llm_cache_sig = ""
 
 
 def _save_llm_cache(state: dict) -> None:
+    """缓存 ARTEX 的 LLM 配置元数据（不含 API Key），用于 ARTEX 不可达时展示。
+
+    只保留 provider/model/base_url/reasoning_effort/thinking_type/configured/
+    key_set 等公开字段；state 未配置或非 dict 时不写。通过签名比较避免每次
+    轮询都重复写盘；写入采用 临时文件 + ``os.replace`` 原子替换。
+    """
     global _llm_cache_sig
     if not isinstance(state, dict) or not state.get("configured"):
         return
@@ -405,10 +517,18 @@ def _save_llm_cache(state: dict) -> None:
     _llm_cache_sig = signature
 
 
+# 当前会话持有的 ARTEX 密码：环境变量 > 已保存凭据 > None。
 _session_password: str | None = os.getenv("ARTEX_PASSWORD") or _load_saved_password() or None
 
 
 def _wsl_host_ip() -> str:
+    """获取 ARTEX 沙箱访问本机（Windows 网关）所用的 WSL 宿主机 IP。
+
+    优先使用已配置/缓存的 ARTEX_TARGET；否则在 DockerEngine 发行版里通过
+    ``ip route`` 读取默认路由网关地址（即 Windows 宿主机的虚拟网卡 IP）。
+    结果会缓存到全局 ARTEX_TARGET，之后不再重复调用 wsl.exe。
+    超时 10 秒；任何子进程错误都被忽略并返回当前 ARTEX_TARGET（可能为空串）。
+    """
     global ARTEX_TARGET
     if ARTEX_TARGET:
         return ARTEX_TARGET
@@ -430,7 +550,12 @@ def _wsl_host_ip() -> str:
 
 
 def _artex_target(lab_id: str = "sqli-labs") -> str:
-    """Address ARTEX sandboxes use to reach this lab's gateway (WSL -> Windows)."""
+    """返回 ARTEX 沙箱访问指定靶场网关的地址（WSL → Windows 方向）。
+
+    从该靶场的网关 URL 中取出端口，替换主机为 WSL 宿主 IP；若无法获取宿主 IP
+    则退回原网关 URL。不同靶场端口不同（见 GATEWAY_URLS）。
+    （原英文 docstring：Address ARTEX sandboxes use to reach this lab's gateway (WSL -> Windows).）
+    """
     gateway = GATEWAY_URLS.get(lab_id, GATEWAY_URL)
     port = gateway.rsplit(":", 1)[-1]
     host = _wsl_host_ip()
@@ -438,6 +563,11 @@ def _artex_target(lab_id: str = "sqli-labs") -> str:
 
 
 def _baseline_specs(lab_id: str | None = None, security_level: str | None = None) -> list[dict]:
+    """读取指定靶场（或默认配置）的基线请求规格列表。
+
+    未指定 lab_id 时使用环境变量 BASELINES 路径；指定时取 profile（含 DVWA
+    安全等级）中的 baselines 相对路径。文件不存在返回空列表。
+    """
     rel = (_profile(lab_id, security_level)["baselines"] if lab_id else BASELINES)
     path = ROOT / rel
     if not path.exists():
@@ -447,6 +577,10 @@ def _baseline_specs(lab_id: str | None = None, security_level: str | None = None
 
 
 def _ensure_session() -> None:
+    """若 ARTEX 尚未连接且持有会话密码，则尝试自动登录（失败静默忽略）。
+
+    该函数在多个接口入口调用，保证重启后第一次访问即可自动恢复会话。
+    """
     if _artex.connected or not _session_password:
         return
     try:
@@ -456,6 +590,11 @@ def _ensure_session() -> None:
 
 
 def _llm_state() -> dict:
+    """获取当前 LLM 配置状态：优先实时查询 ARTEX 并刷新本地缓存。
+
+    当 ARTEX 不可达（ArtexError / httpx.HTTPError）时返回上次缓存的结果，
+    这样在服务离线时仍能展示最后已知的模型，而不是误报为“从未配置”。
+    """
     try:
         state = _artex.get_llm()
         if isinstance(state, dict):
@@ -463,12 +602,16 @@ def _llm_state() -> dict:
             return state
         return _load_llm_cache()
     except (ArtexError, httpx.HTTPError):
-        # Show the last known model while ARTEX is unreachable instead of
-        # pretending the LLM was never configured.
+        # ARTEX 不可达时展示上次已知的模型，而不是假装 LLM 从未配置过。
         return _load_llm_cache()
 
 
 def _gateway_state(url: str = GATEWAY_URL) -> dict:
+    """探测指定网关的健康与运行配置（GET <url>/__gt/health）。
+
+    超时 3 秒且 ``trust_env=False`` 绕过系统代理；仅当 HTTP 200 且响应为
+    JSON 时返回其内容，否则返回 ``{"ok": False}``。
+    """
     try:
         with httpx.Client(timeout=3.0, trust_env=False) as client:
             response = client.get(url + "/__gt/health")
@@ -478,6 +621,11 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
 
 
 def _model_catalog() -> tuple[list[dict], str, Path]:
+    """加载模型配置目录；目录缺失或损坏时抛 HTTP 503。
+
+    返回 ``(profiles, default_id, source_path)``，由 gateway.detector.profiles
+    提供解析逻辑。
+    """
     try:
         return load_catalog(profiles_path())
     except ModelProfileError as exc:
@@ -485,6 +633,7 @@ def _model_catalog() -> tuple[list[dict], str, Path]:
 
 
 def _resolve_model_profile(model_id: str = "", profiles=None, default_id: str = "") -> dict:
+    """解析选定的模型配置（未指定或为空时取默认配置）；解析失败抛 HTTP 422。"""
     if profiles is None:
         profiles, default_id, _source = _model_catalog()
     try:
@@ -494,11 +643,17 @@ def _resolve_model_profile(model_id: str = "", profiles=None, default_id: str = 
 
 
 def _model_service_state(profile: dict | None) -> dict:
+    """探测模型推理服务的健康状态，供检测器配置页展示。
+
+    无有效 profile 时返回未就绪中文提示；探测异常时返回错误信息（异常被捕获，
+    因为健康面板需要如实报告故障而非让接口 500）；成功时合并 probe 的 ready、
+    url、stage、message、health 字段及可选 inference 信息。
+    """
     if not profile:
         return {"ready": False, "url": "", "message": "未选择有效的模型配置。"}
     try:
         probe = probe_profile(profile)
-    except Exception as exc:  # noqa: BLE001 - health panel reports the failure
+    except Exception as exc:  # noqa: BLE001 - 健康面板需要把失败原因展示出来
         return {"ready": False, "url": profile.get("base_url", ""), "message": str(exc)}
     state = {
         "ready": bool(probe.get("ready")),
@@ -513,10 +668,21 @@ def _model_service_state(profile: dict | None) -> dict:
 
 
 def _effective_settings(source: dict | None, profiles: list[dict], default_id: str) -> tuple[dict, dict | None]:
+    """把来源配置（已保存配置或网关健康信息）规范化为有效的检测器设置，并解析对应模型。
+
+    规范化规则：
+    - detector 仅接受 rules/model，否则回退 rules；mode 仅接受 observe/block，
+      否则回退 block；threshold 须为非 bool 数字，否则 0.5；
+    - model_id 为空时使用 default_id 作为选择目标；能解析到 profile 时用其
+      规范 id，解析不到保留请求值（profile=None）；
+    - model_timeout_s 非法时回退该 profile 的 timeout_s 或 3.0 秒。
+    返回 ``(settings_dict, profile_or_None)``。
+    """
     source = source or {}
     detector = source.get("detector") if source.get("detector") in ("rules", "model") else "rules"
     mode = source.get("mode") if source.get("mode") in ("observe", "block") else "block"
     threshold = source.get("threshold")
+    # bool 是 int 子类，必须显式排除，避免 True 被当作 1.0。
     threshold = float(threshold) if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else 0.5
     requested_id = source.get("model_id") if isinstance(source.get("model_id"), str) else ""
     selected_id = requested_id or default_id
@@ -539,6 +705,11 @@ def _effective_settings(source: dict | None, profiles: list[dict], default_id: s
 
 
 def _detector_settings_from_health(health: dict) -> dict:
+    """把网关 /__gt/health 返回的运行参数反向规范化为设置字典（用于页面回填）。
+
+    与 ``_effective_settings`` 相同的枚举/类型归一化；不同之处是这里把
+    model_timeout_s 缺失规范化为 None（而不是回退默认值），以便区分“未设置”。
+    """
     threshold = health.get("threshold")
     timeout = health.get("model_timeout_s")
     return {
@@ -551,10 +722,12 @@ def _detector_settings_from_health(health: dict) -> dict:
 
 
 def _load_detector_settings() -> dict | None:
+    """读取本地保存的检测器配置；未保存过时返回 None。"""
     return detector_settings.load_settings(DETECTOR_CONFIG_PATH)
 
 
 def _write_detector_settings(settings: dict | None) -> None:
+    """写入（或删除）本地检测器配置文件：settings 为 None 表示删除配置。"""
     if settings is None:
         DETECTOR_CONFIG_PATH.unlink(missing_ok=True)
         return
@@ -562,12 +735,28 @@ def _write_detector_settings(settings: dict | None) -> None:
 
 
 def _all_gateway_states() -> dict[str, dict]:
+    """并行探测所有靶场网关的健康状态，返回 ``{lab_id: health_dict}``。"""
     with ThreadPoolExecutor(max_workers=len(GATEWAY_URLS)) as pool:
         results = pool.map(_gateway_state, GATEWAY_URLS.values())
         return dict(zip(GATEWAY_URLS, results))
 
 
 def _restart_gateways(settings: dict) -> dict[str, dict]:
+    """把检测器配置下发到 WSL 并重启所有靶场网关，随后轮询确认新配置已生效。
+
+    步骤：
+    1. 通过 ``wslpath`` 把 Windows 项目路径转换为 WSL 路径；
+    2. 拼装环境变量（GATEWAY_MODE/DETECTOR/THRESHOLD/MODEL_PROFILE）并执行
+       ``scripts/gateways.sh restart``（用 shlex.quote 防止注入）；
+    3. 在最长 30 秒内每 0.5 秒轮询全部网关健康接口，要求每个网关：
+       在线、detector/mode/threshold 与目标一致；若为 model 模式，还要求
+       model_configured 为真、model_id 一致、无 model_error、timeout 一致；
+       且至少有一个 upstream。全部满足才返回最新状态；
+    4. 超时后汇总每个网关的现状并抛出 RuntimeError（HTTP 层转 502）。
+
+    返回 ``{lab_id: health_dict}``。任何 WSL 调用失败/脚本非零退出都会抛出
+    RuntimeError，由调用方做配置回滚。
+    """
     try:
         path_result = subprocess.run(
             ["wsl.exe", "-d", WSL_DISTRO, "-e", "wslpath", "-a", str(ROOT)],
@@ -580,6 +769,7 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
     if path_result.returncode or not wsl_root:
         raise RuntimeError(f"无法解析项目的 WSL 路径：{path_result.stderr.strip()}")
 
+    # 非 model 模式下清空 GATEWAY_MODEL_PROFILE，避免残留旧模型配置。
     assignments = {
         "GATEWAY_MODE": settings["mode"],
         "GATEWAY_DETECTOR": settings["detector"],
@@ -597,9 +787,11 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError("重启检测网关失败") from exc
     if result.returncode:
+        # 失败时取 stderr/stdout 末尾 600 字符作为诊断信息返回。
         detail = (result.stderr or result.stdout).strip()[-600:]
         raise RuntimeError(detail or "重启检测网关失败")
 
+    # 重启脚本返回后服务可能尚未就绪，轮询健康接口确认配置真正生效。
     deadline = time.monotonic() + 30
     latest = {}
     while time.monotonic() < deadline:
@@ -608,6 +800,7 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
             status.get("ok")
             and status.get("detector") == settings["detector"]
             and status.get("mode") == settings["mode"]
+            # 浮点阈值用 1e-8 容差比较，避免 JSON 序列化精度差异导致误判。
             and abs(float(status.get("threshold", -1)) - float(settings["threshold"])) < 1e-8
             and (settings["detector"] != "model" or (
                 status.get("model_configured") is True
@@ -629,17 +822,26 @@ def _restart_gateways(settings: dict) -> dict[str, dict]:
 
 
 def _stop_model_service(profile: dict | None) -> None:
+    """在切换检测器/模型后尝试停掉旧模型服务；无 profile 或失败时忽略错误。
+
+    清理失败不影响规则网关继续可用，因此异常被主动吞掉。
+    """
     if not profile:
         return
     try:
         stop_model_runtime(profile, ROOT)
-    except Exception:  # noqa: BLE001 - a rules-only gateway remains usable if cleanup fails
+    except Exception:  # noqa: BLE001 - 即使清理失败，仅规则模式的网关仍可用
         pass
 
 
 def _lab_state() -> dict:
-    """Health of the console's default lab (kept for older clients)."""
-    # A manually started lab is online regardless of the legacy enabled flag.
+    """返回控制台默认靶场（LAB_ID）的健康状态（为旧版客户端保留）。
+
+    手动启动的靶场即使旧版 enabled 标志为假也算在线，因此这里直接查 CATALOG
+    并在运行状态未知时通过 health 探测。
+    （原英文 docstring：Health of the console's default lab (kept for older clients).）
+    """
+    # 手动启动的靶场无论旧版 enabled 标志如何都视为在线。
     spec = lab_registry.CATALOG.get(LAB_ID)
     if spec is None:
         return {"ok": False, "status": 0}
@@ -647,10 +849,16 @@ def _lab_state() -> dict:
 
 
 def normalize_base_url(provider: str, base_url: str) -> str:
-    """ARTEX appends the endpoint path itself; OpenAI-compatible servers need /v1.
+    """规范化用户填写的 LLM 接口 Base URL。
 
+    ARTEX 会自行拼接具体端点路径，而 OpenAI 兼容服务通常需要 ``/v1`` 前缀；
+    为了避免用户困惑：当 provider 为 openai/openai-responses 时，先去掉用户
+    可能粘贴进来的 ``/chat/completions`` 或 ``/responses`` 后缀，若 URL 的协议
+    后没有路径部分则自动补上 ``/v1``；已带路径的 URL 保持原样。其他 provider
+    仅去除首尾空白和末尾斜杠（空串返回空串）。
+    （原英文 docstring：ARTEX appends the endpoint path itself; OpenAI-compatible servers need /v1.
     Keep it out of the user's way: if provider is openai-ish and the URL has no
-    path, add /v1. A URL that already carries a path is used as given.
+    path, add /v1. A URL that already carries a path is used as given.）
     """
     url = (base_url or "").strip().rstrip("/")
     if not url:
@@ -658,6 +866,7 @@ def normalize_base_url(provider: str, base_url: str) -> str:
     if provider in ("openai", "openai-responses"):
         trimmed = re.sub(r"/(chat/completions|responses)$", "", url)
         scheme, _, rest = trimmed.partition("://")
+        # 仅当存在协议头且协议后的部分不含 "/"（即没有路径）时才补 /v1。
         if scheme and rest and "/" not in rest:
             return trimmed + "/v1"
         return trimmed
@@ -665,6 +874,10 @@ def normalize_base_url(provider: str, base_url: str) -> str:
 
 
 def _samples_for(campaign_id: str, limit: int = 60) -> list[dict]:
+    """读取指定轮次归档的最新样本；campaign_id 不合法时返回空列表。
+
+    用正则限制 campaign_id 字符集和长度，防止路径穿越拼接任意文件。
+    """
     if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
         return []
     return recent_samples(ROOT / "dataset/samples" / f"{campaign_id}.jsonl", limit=limit)
@@ -672,15 +885,22 @@ def _samples_for(campaign_id: str, limit: int = 60) -> list[dict]:
 
 @app.get("/")
 def index() -> FileResponse:
+    """控制台首页：返回前端单页应用 index.html，并禁止缓存。"""
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/evaluation-reports")
 def reports_view() -> list[dict]:
+    """返回离线评估报告列表（读取/校验逻辑见 read_views.evaluation_reports）。"""
     return evaluation_reports(ROOT / "dataset/samples")
 
 
 def _archived_campaign(campaign_id: str) -> dict:
+    """按 ID 加载已归档的实验记录；ID 非法或不存在时抛 HTTP 404。
+
+    先做格式白名单校验（防止用任意路径读取文件），再调用 load_campaign 并
+    核对返回的 campaign_id 字段，确保不会误读其他记录。
+    """
     if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
         raise HTTPException(404, "找不到该轮实验")
     campaign = load_campaign(campaign_id)
@@ -690,6 +910,7 @@ def _archived_campaign(campaign_id: str) -> dict:
 
 
 def _review_path(campaign_id: str) -> Path:
+    """返回某轮实验对应的样本归档 JSONL 文件路径。"""
     return ROOT / "dataset/samples" / f"{campaign_id}.jsonl"
 
 
@@ -697,6 +918,13 @@ def _review_path(campaign_id: str) -> Path:
 def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str = "", q: str = "",
                 category: Literal["all", "undetected", "success", "detected"] = "all",
                 request_id: str = "", payload_only: bool = False, status: str = "") -> dict:
+    """评审页分页查询接口：返回某轮归档的筛选/分页结果与汇总统计。
+
+    参数：offset/limit 为分页位置（offset 是请求的分页偏移，会按 limit 对齐），
+    route 按路由筛选，q 为关键词，category 为分类标签，request_id 用于定位
+    特定请求所在页，payload_only 只看含 payload 的样本，status 按 HTTP 状态码筛选。
+    错误映射：指定 request_id 找不到或重复 → 404；归档读取/版本异常 → 503。
+    """
     _archived_campaign(campaign_id)
     try:
         return review_page(_review_path(campaign_id), campaign_id, KNOWN_ROUTES, offset=offset,
@@ -712,11 +940,16 @@ def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str =
 def campaign_export(campaign_id: str, route: str = "", q: str = "",
                     category: Literal["all", "undetected", "success", "detected"] = "all",
                     payload_only: bool = False, status: str = "") -> Response:
-    """Download exactly the samples the review view currently selects.
+    """下载评审视图当前筛选出的样本（JSONL 附件）。
 
+    筛选参数与 ``/review`` 保持一致：category、route、搜索词 q、响应状态码
+    status 与 payload_only；每一行 JSONL 都包含完整的请求/响应报文以及攻击
+    成功标记。响应头 X-Export-Count 给出导出条数，Content-Disposition 指定
+    下载文件名 ``<campaign_id>-<category>-samples.jsonl``。
+    （原英文 docstring：Download exactly the samples the review view currently selects.
     The filters mirror ``/review``: ``category``, route, search query,
     response status code and ``payload_only``. Each JSONL row carries the
-    request/response messages and the attack-success flag.
+    request/response messages and the attack-success flag.）
     """
     campaign = _archived_campaign(campaign_id)
     samples_path = _review_path(campaign_id)
@@ -729,6 +962,7 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
     config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
+    # 按评审选中顺序导出，并与网关原始录制文件做连接以补全请求/响应正文。
     rows = export_samples(
         samples_path,
         ROOT / GATEWAY_RECORD,
@@ -749,19 +983,32 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
 
 @app.get("/api/campaigns/{campaign_id}/samples/{request_id}")
 def sample_detail_view(campaign_id: str, request_id: str) -> dict:
-    """Request/response messages and success flag for one sample."""
+    """返回单条样本的请求/响应报文与攻击成功标记（供 UI 详情面板使用）。
+
+    归档不存在或找不到该 request_id 时返回 404。
+    （原英文 docstring：Request/response messages and success flag for one sample.）
+    """
     campaign = _archived_campaign(campaign_id)
     samples_path = _review_path(campaign_id)
-    if not samples_path.is_file():
-        raise HTTPException(404, "该轮实验还没有样本归档")
     config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
-    detail = sample_detail(
-        samples_path,
-        ROOT / GATEWAY_RECORD,
-        campaign_id,
-        request_id,
-        lab_id=str(campaign.get("lab_id") or config.get("lab_id") or ""),
-    )
+    lab_id = str(campaign.get("lab_id") or config.get("lab_id") or "")
+    detail = None
+    if samples_path.is_file():
+        detail = sample_detail(
+            samples_path,
+            ROOT / GATEWAY_RECORD,
+            campaign_id,
+            request_id,
+            lab_id=lab_id,
+        )
+    # 运行中的轮次还没有样本归档：回退到网关原始录制，保证实时列表也能查看报文。
+    if detail is None:
+        detail = live_sample_detail(
+            ROOT / GATEWAY_RECORD,
+            campaign_id,
+            request_id,
+            lab_id=lab_id,
+        )
     if detail is None:
         raise HTTPException(404, "找不到该请求的样本记录")
     return detail
@@ -769,6 +1016,15 @@ def sample_detail_view(campaign_id: str, request_id: str) -> dict:
 
 @app.post("/api/campaigns/{campaign_id}/annotations")
 def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
+    """提交一条人工复核标注（追加写入标注日志）。
+
+    在 ``_review_lock``（可重入锁）保护下执行：
+    1. 按客户端携带的 revision 重新读取归档投影（版本过期会被拒绝）；
+    2. 查找 request_id 对应行，要求存在且 identifiable（ID 唯一），否则 404；
+    3. 校验 reviewer/reference 去除空白后非空，否则 422；
+    4. 调用 ``append_decision`` 追加记录，返回新序号、时间与最新 revision。
+    错误映射：版本冲突/业务冲突/值错误 → 409；归档写入失败 → 500。
+    """
     _archived_campaign(campaign_id)
     path = _review_path(campaign_id)
     try:
@@ -794,6 +1050,12 @@ def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
 
 @app.get("/api/review-campaigns")
 def review_campaigns() -> list[dict]:
+    """列出最近 50 轮实验的评审概览（供评审列表页选择轮次）。
+
+    逐个读取归档汇总；任一轮归档损坏则整体返回 503（避免展示不完整列表）。
+    返回字段：campaign_id、lab_id、started_at、mode、stage、total（样本总数）、
+    labeled（已有人工标签数 = total - pending）、revision。
+    """
     output = []
     for campaign in list_campaigns(50):
         campaign_id = campaign.get("campaign_id")
@@ -818,6 +1080,11 @@ def review_campaigns() -> list[dict]:
 
 @app.get("/api/campaign-history")
 def campaign_history(offset: int = 0, limit: int = 10) -> dict:
+    """分页返回历史实验记录，并为每轮附加评审归档版本号 review_revision。
+
+    offset 下限 0，limit 限制在 1~50；每轮如果归档不可读，review_revision
+    置为 "unavailable" 而不是让整个接口失败。
+    """
     offset = max(0, offset)
     limit = max(1, min(50, limit))
     items = list_campaigns(limit=limit, offset=offset)
@@ -833,6 +1100,7 @@ def campaign_history(offset: int = 0, limit: int = 10) -> dict:
 
 @app.get("/api/datasets")
 def datasets_list() -> list[dict]:
+    """列出所有已登记离线数据集版本的详情；读取失败（磁盘/格式）返回 503。"""
     try:
         return _dataset_list()
     except (OSError, ValueError, LookupError) as exc:
@@ -840,12 +1108,17 @@ def datasets_list() -> list[dict]:
 
 
 def _dataset_list() -> list[dict]:
+    """内部辅助：枚举所有数据集版本并逐个读取详情（调用 loop.registry）。"""
     return [detector_registry.dataset_detail(ROOT, meta["dataset_version"])
             for meta in detector_registry.list_datasets(ROOT)]
 
 
 @app.post("/api/datasets/bootstrap")
 def datasets_bootstrap() -> list[dict]:
+    """把仓库中已有的离线基准/实验登记为初始数据集版本，并返回最新数据集列表。
+
+    登记过程中的业务/格式错误返回 409。
+    """
     try:
         detector_registry.bootstrap_baselines(ROOT)
         return _dataset_list()
@@ -855,6 +1128,18 @@ def datasets_bootstrap() -> list[dict]:
 
 @app.post("/api/datasets/freeze")
 def datasets_freeze(payload: FreezeInput) -> dict:
+    """冻结一个新的离线数据集版本：把若干轮已标注实验按划分/分组锁定。
+
+    校验与流程：
+    - 分区数必须在 3~50 之间（需覆盖训练/验证/评估集合，且避免过大请求）；
+    - 在 ``_review_lock`` 下逐个处理分区：同一 campaign 只能出现一次；
+      实验必须已结束（stage 为 done/failed/stopped），否则 409；
+      按客户端携带的 revision 读取评审行（版本过期会抛 LookupError/ValueError）；
+    - 汇总每个分区的行数据后交给 ``detector_registry.freeze_reviews`` 生成/保存
+      不可变的数据集版本。
+    错误映射：HTTPException 原样抛出；LookupError → 404；OSError/ValueError/
+    VersionConflict → 409。
+    """
     if not 3 <= len(payload.partitions) <= 50:
         raise HTTPException(422, "请选择 3 到 50 轮已标注实验，覆盖训练、验证与评估集合")
     with _review_lock:
@@ -890,6 +1175,7 @@ def datasets_freeze(payload: FreezeInput) -> dict:
 
 @app.get("/api/datasets/{version}")
 def dataset_detail(version: str) -> dict:
+    """返回指定版本离线数据集的元数据与统计详情（不存在 404，其他错误 409）。"""
     try:
         return detector_registry.dataset_detail(ROOT, version)
     except LookupError as exc:
@@ -900,6 +1186,10 @@ def dataset_detail(version: str) -> dict:
 
 @app.get("/api/datasets/{version}/training-manifest")
 def dataset_training_manifest(version: str, config_ref: str) -> dict:
+    """按指定的训练配置引用生成/返回该数据集版本的训练输入清单（manifest）。
+
+    config_ref 标识特征/模型配置；版本或配置不存在时 404，配置错误 409。
+    """
     try:
         return detector_registry.training_input(ROOT, version, config_ref)
     except LookupError as exc:
@@ -910,6 +1200,7 @@ def dataset_training_manifest(version: str, config_ref: str) -> dict:
 
 @app.get("/api/datasets/{version}/prediction-template")
 def dataset_prediction_template(version: str) -> dict:
+    """返回该数据集版本的推理/预测结果提交模板（供外部模型服务产出预测时参考）。"""
     try:
         return detector_registry.prediction_template(ROOT, version)
     except LookupError as exc:
@@ -920,6 +1211,11 @@ def dataset_prediction_template(version: str) -> dict:
 
 @app.post("/api/datasets/{version}/runs")
 async def dataset_record_run(version: str, request: Request) -> dict:
+    """记录一次外部模型在指定数据集版本上的预测运行结果（异步读取请求体）。
+
+    错误映射：版本不存在 → 404；版本冲突（数据集被冻结/变化）→ 409；
+    请求体格式或类型错误 → 422。
+    """
     try:
         return detector_registry.record_predictions(ROOT, version, await request.json())
     except LookupError as exc:
@@ -932,6 +1228,7 @@ async def dataset_record_run(version: str, request: Request) -> dict:
 
 @app.get("/api/datasets/{version}/runs")
 def dataset_runs(version: str) -> list[dict]:
+    """列出指定数据集版本上已记录的全部预测运行历史；版本不存在返回 404。"""
     try:
         detector_registry.dataset_detail(ROOT, version)
         return detector_registry.history(ROOT, version)
@@ -941,6 +1238,10 @@ def dataset_runs(version: str) -> list[dict]:
 
 @app.get("/api/datasets/{version}/compare")
 def dataset_compare(version: str, left: int, right: int) -> dict:
+    """对比同一数据集版本上两次运行（left/right 运行序号）的总体指标。
+
+    版本/运行不存在 → 404；请求不合法 → 409。
+    """
     try:
         return detector_registry.compare(ROOT, version, left, right)
     except LookupError as exc:
@@ -952,6 +1253,10 @@ def dataset_compare(version: str, left: int, right: int) -> dict:
 @app.get("/api/datasets/{version}/compare-rows")
 def dataset_compare_rows(version: str, left: int, right: int,
                          offset: int = 0, limit: int = 50, changes_only: bool = True) -> dict:
+    """分页返回两次运行之间的逐行预测差异（默认只返回判定发生变化的行）。
+
+    参数 offset/limit 控制分页，changes_only=True 时过滤掉两次预测一致的行。
+    """
     try:
         return detector_registry.comparison_rows(ROOT, version, left, right, offset=offset,
                                                  limit=limit, changes_only=changes_only)
@@ -963,6 +1268,11 @@ def dataset_compare_rows(version: str, left: int, right: int,
 
 @app.get("/api/campaigns/{campaign_id}/trace")
 def trace_view(campaign_id: str, route: str = "") -> dict:
+    """返回某轮实验的请求轨迹视图（支持按 route 过滤），并附带可选路由列表。
+
+    先查询样本归档得到最近样本与路由，再通过 campaign_trace 与网关原始录制
+    记录关联补全网关动作与 payload 摘要。
+    """
     campaign = _archived_campaign(campaign_id)
     samples, routes = trace_samples(ROOT / "dataset/samples" / f"{campaign_id}.jsonl", KNOWN_ROUTES, route)
     return {
@@ -972,6 +1282,19 @@ def trace_view(campaign_id: str, route: str = "") -> dict:
 
 
 def _live_request_view(record: dict) -> dict:
+    """把一条网关原始录制记录转换为实时面板的请求视图。
+
+    处理步骤：
+    1. 解码请求体并调用 gateway.normalize.normalize_request 切分出所有候选
+       输入位置（query/form/json/header 等；header 中的 cookie 不展示）；
+    2. 选择“最可能被检测/注入”的候选：优先模型证据 distilbert_svm 指定的
+       candidate_index（且该候选可展示），否则按检测证据中的 name/location
+       匹配，再否则取第一个非 header 候选；只有检测器判为 sqli 时才展示纯
+       header 候选（否则每个正常页面加载都会把 User-Agent 当成注入参数）；
+    3. 归一化路由（优先 URL path，回退 record.path）、状态码、耗时等，并对
+       所有字符串截断（request_id 100、timestamp 40、route 240、payload 2000）。
+    容错：base64 解码失败时 body 视为空字节；detection 非 dict 视为空。
+    """
     detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
     body = b""
     try:
@@ -993,6 +1316,7 @@ def _live_request_view(record: dict) -> dict:
         client_ip="",
         timestamp=str(record.get("timestamp") or ""),
     ).candidates
+    # Cookie 不属于可展示的输入参数，先从展示候选中排除，再按是否 header 分组。
     display_candidates = [candidate for candidate in candidates
                           if not (candidate.location == "header" and candidate.name == "cookie")]
     input_candidates = [candidate for candidate in display_candidates
@@ -1002,12 +1326,14 @@ def _live_request_view(record: dict) -> dict:
 
     evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
     chosen = None
+    # 第一优先级：模型证据明确指向的候选索引（须在合法范围内且可展示）。
     model_evidence = evidence.get("distilbert_svm")
     candidate_index = model_evidence.get("candidate_index") if isinstance(model_evidence, dict) else None
     if type(candidate_index) is int and 0 <= candidate_index < len(candidates):
         candidate = candidates[candidate_index]
         if candidate in display_candidates:
             chosen = candidate
+    # 第二优先级：按各检测证据记录的参数名与位置反向匹配候选参数。
     if chosen is None:
         for key, value in evidence.items():
             if not isinstance(value, dict):
@@ -1017,12 +1343,12 @@ def _live_request_view(record: dict) -> dict:
                            if candidate.name == name and candidate.location == location), None)
             if chosen:
                 break
+    # 第三优先级：第一个非 header 输入候选；最后才考虑 header 候选。
     if chosen is None and input_candidates:
         chosen = input_candidates[0]
     if chosen is None and detection.get("label") == "sqli" and header_candidates:
-        # Header-only requests are only shown when the detector flagged them;
-        # otherwise every benign browser/curl page load would display the
-        # client's User-Agent as if it were an injected parameter.
+        # 只有当检测器标记为 sqli 时才展示纯 header 请求，否则每个正常的
+        # 浏览器/curl 页面加载都会把客户端 User-Agent 显示成注入参数。
         chosen = header_candidates[0]
 
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
@@ -1032,9 +1358,8 @@ def _live_request_view(record: dict) -> dict:
         route = urlsplit(str(record.get("url") or "")).path or str(record.get("path") or "")
     except ValueError:
         route = str(record.get("path") or "")
-    # The live panel shows the observed input value even when the detector says
-    # benign. That makes missed requests visible while keeping the UI explicit
-    # that an input value alone is not proof of an attack.
+    # 实时面板会展示观测到的输入值（即使检测器判为 benign），让漏报可见；同时
+    # UI 也明确提示“仅凭输入值本身不足以证明是攻击”。
     show_payload = chosen is not None
     return {
         "request_id": str(record.get("request_id") or "")[:100],
@@ -1053,6 +1378,7 @@ def _live_request_view(record: dict) -> dict:
             "detector_name": str(detection.get("detector_name") or "")[:100],
             "detector_version": str(detection.get("detector_version") or "")[:100],
         },
+        # 动作：被拦截 → blocked；有后端响应状态 → forwarded；否则 pending。
         "gateway_action": "blocked" if blocked else "forwarded" if server_status is not None else "pending",
         "server_status": None if blocked else server_status,
         "latency_ms": response.get("duration_ms") if isinstance(response.get("duration_ms"), (int, float)) else None,
@@ -1061,6 +1387,20 @@ def _live_request_view(record: dict) -> dict:
 
 @app.get("/api/campaigns/{campaign_id}/live-requests")
 def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> dict:
+    """增量轮询当前实验在网关录制文件中的新增请求（基于字节游标 cursor）。
+
+    游标协议：``cursor=-1`` 表示首次打开，从本轮起点 ``record_byte_offset``
+    与文件末尾前 2MB 两者较大值开始读取（避免全量扫描大日志，并标记 reset）；
+    若 cursor 落在本轮范围外（小于 offset 或大于文件大小），重置到同样位置
+    并标记 reset。读取最多 512KB，且只处理以换行结尾的完整行（尾部不完整行
+    留待下次），返回新游标 next_cursor 与是否已追平 caught_up。
+
+    边界处理：
+    - campaign 缺少合法的 record_byte_offset、文件不存在 → available=False；
+    - record_offset 大于当前文件大小（日志被截断/轮转）→ available=False 且 reset=True；
+    - 从日志中部开始读时先丢弃残行（align），确保不会解析半行 JSON。
+    每行解析失败或非 dict、campaign_id 属于其他轮次的行都会被跳过。
+    """
     campaign = _archived_campaign(campaign_id)
     record_offset = campaign.get("record_byte_offset")
     path = ROOT / GATEWAY_RECORD
@@ -1069,12 +1409,13 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
 
     size = path.stat().st_size
     if record_offset > size:
+        # 录制文件被截断或轮转，本轮偏移已失效。
         return {"campaign_id": campaign_id, "available": False, "items": [], "cursor": size,
                 "caught_up": True, "reset": True}
     reset = False
     align = False
     if cursor < 0:
-        # A late page open needs recent traffic, not a rescan of the entire log.
+        # 页面较晚打开时需要近期流量，而不是重新扫描整个日志文件。
         position = max(record_offset, size - 2 * 1024 * 1024)
         reset = position > record_offset
         align = reset
@@ -1089,6 +1430,7 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
     with path.open("rb") as handle:
         handle.seek(position)
         if align:
+            # 跳过可能从行中间开始的第一段，直到下一个换行之后。
             handle.readline()
             position = handle.tell()
         chunk = handle.read(max_bytes)
@@ -1104,6 +1446,7 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
         if not isinstance(row, dict):
             continue
         row_campaign = row.get("campaign_id")
+        # 无 campaign_id 的继承样本保留；其他轮次的录制行过滤掉。
         if row_campaign and row_campaign != campaign_id:
             continue
         items.append(_live_request_view(row))
@@ -1111,6 +1454,7 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
     return {
         "campaign_id": campaign_id,
         "available": True,
+        # 只返回最新 limit 条（文件顺序即时间顺序）。
         "items": items[-limit:],
         "cursor": next_cursor,
         "caught_up": next_cursor >= size,
@@ -1118,16 +1462,25 @@ def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> d
     }
 
 
+# 实时面板支持的分类筛选键（与 review 的分类保持一致）。
 LIVE_REVIEW_CATEGORIES = ("all", "undetected", "success", "detected")
+# 实时评审行缓存：key=(路径, campaign_id, 起始字节偏移)，value=(文件大小, 行列表)。
+# 仅当文件大小未变时命中；最多保留 8 个条目，超出时整体清空。
 _live_rows_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
 
 
 def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
-    """Every request this round sent, read straight from the gateway log.
+    """从网关原始日志读取本轮发出的全部请求，构造实时评审行列表。
 
+    在实验归档之前还没有真值（ground truth）；对于 benign 判定仍然展示观测到
+    的参数值，以便检查检测器的漏报——判定本身并不能证明攻击是否成功。
+    返回 None 表示偏移非法或日志不可读（调用方视为不可用）；否则返回行列表。
+    简单缓存：以 (路径, campaign_id, 起始偏移) 为键，文件大小不变即复用，
+    大小变化时重新扫描并更新缓存（最多 8 个键，超出清空）。
+    （原英文 docstring：Every request this round sent, read straight from the gateway log.
     Before a round is archived there is no ground truth yet. The observed
     parameter value is still shown for benign verdicts so detector misses can
-    be inspected; the verdict alone does not prove whether an attack succeeded.
+    be inspected; the verdict alone does not prove whether an attack succeeded.）
     """
     offset = campaign.get("record_byte_offset")
     path = ROOT / GATEWAY_RECORD
@@ -1157,23 +1510,42 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
                 view = _live_request_view(record)
                 label = view["detection"]["label"]
                 payload_present = bool(view["payload"]["raw"] or view["payload"]["decoded"])
+                action = view["gateway_action"]
+                if action not in ("blocked", "forwarded", "forward_error"):
+                    action = "unknown"
                 rows.append({
                     "request_id": view["request_id"],
+                    # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
+                    "campaign_id": campaign_id,
+                    "inherited": False,
                     "identifiable": bool(view["request_id"]),
                     "method": view["method"],
                     "route": view["route"],
                     "timestamp": view["timestamp"],
-                    "payload": view["payload"],
+                    "payload": {
+                        **view["payload"],
+                        "family": "",
+                    },
                     "payload_present": payload_present,
+                    "truth_success": False,
+                    "undetected": label == "benign",
+                    "request_label": "unknown",
+                    "label_source": None,
+                    "label_version": None,
                     "prediction": {
                         "label": label,
                         "score": view["detection"]["score"],
                     },
-                    "gateway_action": view["gateway_action"],
+                    "gateway_action": action,
                     "status": view["server_status"],
                     "server_status": view["server_status"],
-                    "undetected": label == "benign",
-                    "truth_success": False,
+                    "server_outcome": "not_observed" if action == "blocked" else "unknown",
+                    "evidence": [],
+                    "has_evidence": False,
+                    "legacy_positive": False,
+                    "eligible": False,
+                    "decision_seq": 0,
+                    "decisions": [],
                 })
     except OSError:
         return None
@@ -1183,41 +1555,73 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
     return rows
 
 
+def _live_status_key(row: dict) -> str:
+    """实时行状态码筛选键：无状态码记为 ``"none"``。"""
+    return str(row["status"]) if row["status"] is not None else "none"
+
+
+def _live_matches_status(row: dict, status: str) -> bool:
+    """判断实时行是否满足状态码筛选，语义与 review._matches_status 一致。"""
+    if not status or status == "all":
+        return True
+    if status == "none":
+        return row["status"] is None
+    try:
+        wanted = int(status)
+    except ValueError:
+        return False
+    return row["status"] == wanted
+
+
 @app.get("/api/campaigns/{campaign_id}/live-review")
 def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
-                     category: str = "all", q: str = "", route: str = "",
-                     payload_only: bool = False) -> dict:
-    """The live panel's paged request view.
+                     category: str = "all", q: str = "", route: str = "", status: str = "",
+                     request_id: str = "", payload_only: bool = False) -> dict:
+    """实时/归档统一的请求复核分页接口（嵌入总览页的请求复核面板使用）。
 
-    Finished rounds delegate to the review projection; a running round falls
-    back to the raw gateway records. Every request is kept, including normal
-    samples, so they can be labelled after the round.
+    已结束（已归档）的轮次直接返回 ``review_page`` 的完整评审投影（含 revision、
+    summary、routes、statuses 与全部筛选能力）；运行中的轮次则回退到网关原始
+    录制记录（``_live_review_rows``），并用相同的筛选语义组装成同形状响应。
+    所有请求（包括正常样本）都会保留，默认不启用 payload_only，保证实时流量
+    可见；前端按需传 payload_only=1。
     """
     campaign = _archived_campaign(campaign_id)
     archive = _review_path(campaign_id)
     if archive.is_file():
+        # 已归档模式：直接复用评审投影的完整响应，补充来源标记供前端区分实时/归档。
         chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
-        data = review_page(archive, campaign_id, KNOWN_ROUTES, offset=offset, limit=limit,
-                           route=route, query=q, category=chosen, payload_only=payload_only)
-        return {
-            "campaign_id": campaign_id, "available": True, "source": "archive",
-            "scope_total": data["scope_total"],
-            "counts": {key: data["counts"].get(key, 0) for key in LIVE_REVIEW_CATEGORIES},
-            "matched": data["matched"], "offset": data["offset"], "limit": data["limit"],
-            "items": [{**item, "timestamp": "", "server_status": item.get("status")}
-                      for item in data["items"]],
-        }
+        try:
+            data = review_page(
+                archive, campaign_id, KNOWN_ROUTES, offset=offset, limit=limit,
+                route=route, query=q, category=chosen, request_id=request_id,
+                payload_only=payload_only, status=status,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
+        return {**data, "available": True, "source": "archive"}
 
     rows = _live_review_rows(campaign_id, campaign)
+    empty_response = {
+        "campaign_id": campaign_id, "available": False, "source": "live",
+        "revision": None, "summary": {"present": True, "total": 0},
+        "routes": [], "statuses": [], "scope_total": 0,
+        "counts": {key: 0 for key in LIVE_REVIEW_CATEGORIES},
+        "matched": 0, "offset": 0, "limit": max(1, min(100, limit)), "items": [],
+    }
     if rows is None:
-        return {"campaign_id": campaign_id, "available": False, "source": "live",
-                "scope_total": 0, "counts": {key: 0 for key in LIVE_REVIEW_CATEGORIES},
-                "matched": 0, "offset": 0, "limit": limit, "items": []}
+        return empty_response
+
+    # 实时模式下的筛选逻辑与 review._select_rows 保持一致（route/状态码/关键词/payload_only）。
     needle = q.strip().casefold()
     visible = [row for row in rows if row["payload_present"]] if payload_only else rows
     routes = sorted({row["route"] or "unavailable" for row in visible})
+    statuses = sorted({_live_status_key(row) for row in visible},
+                      key=lambda value: (value == "none", int(value) if value.isdigit() else 0))
     scoped = [row for row in visible
               if (not route or (row["route"] or "unavailable") == route)
+              and _live_matches_status(row, status)
               and (not needle
                    or needle in row["request_id"].casefold()
                    or needle in (row["route"] or "").casefold()
@@ -1235,13 +1639,31 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     }
     chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
     selected = [row for row in scoped if tests[chosen](row)]
-    limit = max(1, min(200, limit))
+    limit = max(1, min(100, limit))
+    # 与 review_page 相同的分页对齐策略：offset 按 limit 取整并夹在有效页内。
     last = max(0, len(selected) - 1) // limit
     page = min(last, max(0, offset) // limit)
+    if request_id:
+        index = next((n for n, row in enumerate(selected) if row["request_id"] == request_id), None)
+        if index is None:
+            raise HTTPException(404, "本轮请求中找不到指定请求")
+        if not selected[index]["identifiable"]:
+            raise HTTPException(404, "该请求 ID 重复，无法唯一定位")
+        page = index // limit
     start = page * limit
+    unique_total = sum(1 for row in rows if row["identifiable"])
     return {
         "campaign_id": campaign_id, "available": True, "source": "live",
-        "scope_total": len(visible), "routes": routes,
+        "revision": None,
+        "summary": {
+            "present": True, "total": len(rows), "conflicts": 0,
+            "ambiguous": len(rows) - unique_total, "inherited": 0,
+            "legacy_positive": 0, "evidence": 0,
+            "pending": sum(1 for row in rows if row["request_label"] == "unknown"),
+            "detection": {},
+        },
+        "routes": routes, "statuses": statuses,
+        "scope_total": len(visible),
         "counts": {key: sum(test(row) for row in scoped) for key, test in tests.items()},
         "matched": len(selected), "offset": start, "limit": limit,
         "items": selected[start:start + limit],
@@ -1250,7 +1672,13 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
 
 @app.get("/api/campaigns/{campaign_id}/requests")
 def requests_view(campaign_id: str, filter: str = "all", q: str = "", offset: int = 0, limit: int = 200) -> dict:
-    """All archived requests for one campaign, newest first, with counts for filters."""
+    """返回某轮实验归档的全部请求摘要（最新在前），并附带各筛选分类的计数。
+
+    ``filter`` 为分类（见 read_views.filter_sample_rows），``q`` 为关键词；
+    offset 下限 0，limit 限制在 1~1000。返回 counts 为未应用关键词前的全量
+    分类计数，matched 为最终命中数，items 为当前页。
+    （原英文 docstring：All archived requests for one campaign, newest first, with counts for filters.）
+    """
     _archived_campaign(campaign_id)
     path = ROOT / "dataset/samples" / f"{campaign_id}.jsonl"
     rows = [sample_summary(sample, KNOWN_ROUTES) for sample in sample_records(path)]
@@ -1270,12 +1698,19 @@ def requests_view(campaign_id: str, filter: str = "all", q: str = "", offset: in
 
 
 def _usage_path(campaign_id: str) -> Path:
+    """返回某轮实验的 token 用量快照文件路径（reports/token-usage/<id>.json）。"""
     return ROOT / "reports/token-usage" / f"{campaign_id}.json"
 
 
 @app.get("/api/campaigns/{campaign_id}/graph")
 def graph_view(campaign_id: str) -> dict:
-    """The ARTEX exploration DAG for this campaign's task (nodes + edges)."""
+    """返回本轮实验关联的 ARTEX 探索 DAG（节点与边）。
+
+    流程：加载归档 → 提取并校验 task_id（无则 409）→ 确保 ARTEX 已连接
+    （未连接 401）→ 调用 ARTEX 探索图接口。ARTEX 返回 401/403 映射为 401
+    （会话失效需重连），404 映射为 404（任务不存在），其余错误/网络异常映射为 502。
+    （原英文 docstring：The ARTEX exploration DAG for this campaign's task (nodes + edges).）
+    """
     campaign = _archived_campaign(campaign_id)
     task_id = task_id_for(campaign)
     if not task_id:
@@ -1298,13 +1733,18 @@ def graph_view(campaign_id: str) -> dict:
 
 @app.get("/api/campaigns/{campaign_id}/overview")
 def overview_view(campaign_id: str) -> dict:
+    """返回单轮实验的概览视图（阶段、计数、token 用量与归档请求总数）。
+
+    ``archived`` 字段是请求归档的条目数（不是攻击样本数：攻击样本数已在
+    overview.samples 中给出，当本轮录入了正常流量时两者会不同）；归档读取
+    失败时 archived 置为 None 而不影响其他概览信息。
+    """
     campaign = _archived_campaign(campaign_id)
     lab_id = campaign.get("lab_id")
     lab = lab_id if isinstance(lab_id, str) and lab_id in LAB_PROFILES else None
     result = campaign_overview(campaign, lab, _usage_path(campaign_id))
-    # `archived` is the request archive size, not the attack-sample count:
-    # that number is already `samples` in the overview, and the two differ
-    # whenever the round recorded benign traffic too.
+    # `archived` 表示请求归档大小，而不是攻击样本数：后者已经在概览的
+    # `samples` 中给出，如果本轮也录制了正常流量，两者会不同。
     try:
         summary = review_summary(_review_path(campaign_id), campaign_id, KNOWN_ROUTES)
         result["archived"] = summary["total"] if summary["present"] else None
@@ -1315,6 +1755,14 @@ def overview_view(campaign_id: str) -> dict:
 
 @app.post("/api/campaigns/{campaign_id}/token-usage")
 def sync_token_usage(campaign_id: str) -> dict:
+    """从 ARTEX 同步本轮任务的 token 用量，并原子保存为本地快照后返回。
+
+    安全校验：上游用量接口对不存在的任务会返回全 0，因此在接受任何总量前
+    必须核对任务记录的 id 与名称/描述是否对应本轮（advloop-<campaign_id>），
+    不匹配返回 409，避免把别的任务用量错记到本轮。
+    在 ``_token_usage_lock`` 下串行执行。错误映射：ARTEX 401/403 → 401 会话
+    失效；404 → 404 无用量；其他 ARTEX/网络/解析错误 → 502；写盘失败 → 500。
+    """
     campaign = _archived_campaign(campaign_id)
     task_id = task_id_for(campaign)
     if not task_id:
@@ -1325,8 +1773,8 @@ def sync_token_usage(campaign_id: str) -> dict:
     with _token_usage_lock:
         try:
             task = _artex.get_task(task_id)
-            # The upstream usage endpoint returns zeros for an absent task.
-            # Verify the record's identity before accepting any totals.
+            # 上游用量接口对不存在的任务会返回全零；在采信任何总量前先核实
+            # 任务记录的身份（id 与名称或描述必须匹配本轮）。
             if str(task.get("id")) != task_id or (
                 task.get("name") != f"advloop-{campaign_id}"
                 and task.get("description") != f"[advloop] {campaign_id}"
@@ -1347,6 +1795,13 @@ def sync_token_usage(campaign_id: str) -> dict:
 
 
 def _campaign_index() -> tuple[dict, list[dict]]:
+    """返回当前活动实验与最近 50 轮历史实验，并为每条记录附加 review_revision。
+
+    当前实验优先取 manager.current_id() 对应的记录；没有正在运行的实验时
+    回退到历史列表第一条，列表也为空时返回空字典。归档版本读取失败时置为
+    "unavailable"。"当前实验"对象与 campaigns 列表可能引用同一 dict，会一并
+    注入 review_revision。
+    """
     current = manager.current_id()
     campaigns = list_campaigns(50)
     campaign = (load_campaign(current) if current else None) or (campaigns or [{}])[0]
@@ -1362,13 +1817,19 @@ def _campaign_index() -> tuple[dict, list[dict]]:
 
 @app.get("/api/review-index")
 def review_index() -> dict:
-    """Local summary only. No dependency on a running gateway, lab, or ARTEX."""
+    """返回本地评审入口所需的精简索引（仅本地数据，不依赖运行中的网关、靶场或 ARTEX）。
+
+    从当前/历史实验中只投影前端需要的白名单字段，避免把大段日志/配置
+    传给页面。返回 ``{campaign, campaigns}``。
+    （原英文 docstring：Local summary only. No dependency on a running gateway, lab, or ARTEX.）
+    """
     current, campaigns = _campaign_index()
     fields = ("campaign_id", "stage", "mode", "lab_id", "task_id", "task_status", "target",
               "started_at", "finished_at", "records_captured", "record_byte_offset",
               "samples", "review_revision")
 
     def project(record: dict) -> dict:
+        """只保留白名单中的字段，过滤掉实验记录里其余大体积/敏感内容。"""
         return {key: record[key] for key in fields if key in record}
 
     return {"campaign": project(current), "campaigns": [project(record) for record in campaigns]}
@@ -1376,6 +1837,14 @@ def review_index() -> dict:
 
 @app.get("/api/state")
 def state(include_samples: bool = True) -> dict:
+    """控制台主状态聚合接口：返回 ARTEX、靶场、网关、实验与样本的当前快照。
+
+    会先尝试自动登录 ARTEX；ARTEX 不可达时 auth 中带 error 并标记 reachable=False；
+    LLM 状态在已连接时实时拉取并刷新缓存，否则直接返回本地缓存。
+    include_samples=True 时附带当前实验最新最多 60 条样本摘要。
+    同时返回目标地址映射（各靶场网关与 ARTEX 可达地址、profile 路径），供前端
+    展示与表单默认值使用。
+    """
     _ensure_session()
     auth = {}
     try:
@@ -1392,6 +1861,7 @@ def state(include_samples: bool = True) -> dict:
             "reachable": not auth.get("error"),
             "initialized": bool(auth.get("initialized")),
             "connected": _artex.connected,
+            # 已连接时实时获取 LLM 配置（并写缓存），否则读缓存。
             "llm": _llm_state() if _artex.connected else _load_llm_cache(),
             "error": auth.get("error", ""),
         },
@@ -1409,10 +1879,12 @@ def state(include_samples: bool = True) -> dict:
             "gateway": GATEWAY_URL,
             "artex_target": _artex_target("sqli-labs"),
             "lab_id": LAB_ID,
+            # 每个靶场各自的网关地址与 ARTEX 可达目标地址。
             "by_lab": {
                 lab_id: {"gateway": url, "artex_target": _artex_target(lab_id)}
                 for lab_id, url in GATEWAY_URLS.items()
             },
+            # 各靶场默认路由（DVWA 取 low 等级的路由）。
             "profiles": {
                 lab_id: p.get("path") or p["security_levels"]["low"]["path"]
                 for lab_id, p in LAB_PROFILES.items()
@@ -1423,7 +1895,12 @@ def state(include_samples: bool = True) -> dict:
 
 @app.get("/api/campaign-live")
 def campaign_live() -> dict:
-    """Fast local poll for the active campaign; deliberately skips all health probes."""
+    """用于运行中实验的快速本地轮询接口；刻意跳过所有健康探测以降低延迟。
+
+    返回当前实验的白名单字段、最近 40 条日志、精简后的配置（lab/gateway/llm
+    的关键字段）、评审版本号以及 manager.running() 状态。无活动实验时 campaign 为 None。
+    （原英文 docstring：Fast local poll for the active campaign; deliberately skips all health probes.）
+    """
     campaign_id = manager.current_id()
     campaign = load_campaign(campaign_id) if campaign_id else None
     if campaign:
@@ -1431,6 +1908,7 @@ def campaign_live() -> dict:
         source_config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
         source_gateway = source_config.get("gateway") if isinstance(source_config.get("gateway"), dict) else {}
         source_llm = source_config.get("llm") if isinstance(source_config.get("llm"), dict) else {}
+        # 只返回轮询 UI 需要的顶层字段，避免传输大体积 config/baselines 等。
         campaign = {
             key: campaign[key]
             for key in (
@@ -1462,6 +1940,12 @@ def campaign_live() -> dict:
 
 @app.get("/api/detector/config")
 def detector_config_view() -> dict:
+    """返回检测器配置页所需的完整状态快照。
+
+    包含：期望设置（已保存配置优先，否则回退到当前网关实际参数）、当前活跃
+    设置（取第一个在线网关的健康信息）、各网关健康状态、所选模型服务状态、
+    模型配置列表（含运行时状态）、配置来源路径与默认模型 ID、是否已保存过。
+    """
     profiles, default_id, source = _model_catalog()
     gateways = _all_gateway_states()
     live = next((item for item in gateways.values() if item.get("ok")), {})
@@ -1482,11 +1966,13 @@ def detector_config_view() -> dict:
 
 
 def _profiles_with_runtime(profiles: list[dict]) -> list[dict]:
+    """为每个模型配置附加运行时状态（runtime_state，用于展示进程是否已启动）。"""
     return [{**profile, "runtime_state": model_runtime_status(profile, ROOT)} for profile in profiles]
 
 
 @app.get("/api/detector/models")
 def detector_models_view() -> dict:
+    """返回模型配置列表及其运行时状态、来源文件、默认与当前选中的模型 ID。"""
     profiles, default_id, source = _model_catalog()
     settings, _profile = _effective_settings(_load_detector_settings(), profiles, default_id)
     return {
@@ -1499,6 +1985,12 @@ def detector_models_view() -> dict:
 
 
 def _model_in_use(model_id: str) -> bool:
+    """判断指定模型当前是否正被运行中的实验使用。
+
+    实验未在运行时直接返回 False；否则当已保存的检测器设置为 model 模式且
+    指向该模型，或默认网关健康信息显示 detector=model 且 model_id 匹配时
+    视为使用中（用于禁止在实验中途停止模型服务）。
+    """
     if not manager.running():
         return False
     settings = _load_detector_settings() or {}
@@ -1509,12 +2001,24 @@ def _model_in_use(model_id: str) -> bool:
 
 
 def _require_command_runtime(profile: dict) -> None:
+    """校验该模型配置的运行时类型为 command（由控制台负责启停）。
+
+    外部推理服务（runtime.kind != "command"）不由控制台启停，调用启停接口会
+    返回 409 中文提示。
+    """
     if (profile.get("runtime") or {}).get("kind") != "command":
         raise HTTPException(409, "该模型是外部推理服务，不由控制台启停；请直接管理对应服务进程")
 
 
 @app.post("/api/detector/models/{model_id}/runtime/start")
 def detector_model_start(model_id: str) -> dict:
+    """按指定模型配置启动本地模型推理服务运行时。
+
+    流程：加载并解析模型配置 → 校验为可控的 command 运行时 → 非阻塞获取
+    ``_detector_runtime_lock``（已有其他启停操作进行中则返回 409，避免并发
+    启动/停止导致状态混乱）→ 使用当前有效阈值启动运行时 → 返回启动结果、
+    最新运行时状态与模型服务健康状态。无论成功失败都会在 finally 释放锁。
+    """
     profiles, default_id, _source = _model_catalog()
     profile = _resolve_model_profile(model_id, profiles, default_id)
     _require_command_runtime(profile)
@@ -1534,6 +2038,12 @@ def detector_model_start(model_id: str) -> dict:
 
 @app.post("/api/detector/models/{model_id}/runtime/stop")
 def detector_model_stop(model_id: str) -> dict:
+    """停止指定模型的本地推理服务运行时。
+
+    安全校验：若当前实验正在使用该模型（``_model_in_use``），停止会导致检测
+    失败，返回 409 要求等待本轮结束；并发启停同样用非阻塞锁保护返回 409。
+    返回停止结果、最新运行时状态与模型服务状态。
+    """
     profiles, default_id, _source = _model_catalog()
     profile = _resolve_model_profile(model_id, profiles, default_id)
     _require_command_runtime(profile)
@@ -1553,9 +2063,14 @@ def detector_model_stop(model_id: str) -> dict:
 
 
 def _check_model_connection(profile: dict, *, threshold: float = 0.5, timeout_s: float | None = None) -> dict:
+    """探测模型推理服务是否可用，返回探测结果并附带该配置的摘要信息。
+
+    探测异常不向外抛出，而是封装为 ready=False、stage="adapter" 的中文错误，
+    因为该结果直接展示在配置页面的“测试连接”面板中。
+    """
     try:
         result = probe_profile(profile, threshold=threshold, timeout_s=timeout_s)
-    except Exception as exc:  # noqa: BLE001 - surfaced to the config page
+    except Exception as exc:  # noqa: BLE001 - 把失败原因展示到配置页面
         result = {"ready": False, "stage": "adapter", "url": profile.get("base_url", ""),
                   "message": f"模型适配器探测失败：{exc}"}
     result["profile"] = {key: profile.get(key) for key in ("id", "name", "adapter")}
@@ -1564,6 +2079,7 @@ def _check_model_connection(profile: dict, *, threshold: float = 0.5, timeout_s:
 
 @app.post("/api/detector/config/check")
 def detector_config_check(payload: ModelConnectionCheckInput) -> dict:
+    """测试指定模型配置（默认或 model_id 指定）的连接可用性。"""
     profiles, default_id, _source = _model_catalog()
     profile = _resolve_model_profile(payload.model_id, profiles, default_id)
     return _check_model_connection(profile)
@@ -1571,6 +2087,21 @@ def detector_config_check(payload: ModelConnectionCheckInput) -> dict:
 
 @app.post("/api/detector/config")
 def detector_config_apply(payload: DetectorConfigInput) -> dict:
+    """应用新的检测器配置：校验、写盘、重启全部网关并在失败时回滚。
+
+    前置校验：
+    - 实验运行期间禁止重启网关（返回 409），避免中途更换检测行为影响实验；
+    - 解析模型配置并规范化设置；若为 model 模式，先探测模型连接与阈值，
+      未就绪则返回 409（不写盘不重启）。
+    在 ``_detector_apply_lock`` 保护下执行，保证同一时间只有一个应用操作：
+    1. 备份旧配置文件原始字节；
+    2. 记录当前网关实际参数作为“上一版配置”（用于失败回滚）；
+    3. 写入新配置并重启全部网关并等待就绪；
+    4. 若上一版是 model 模式且本次切到 rules 或换了模型，尝试停止旧的模型服务；
+    5. 任一步骤抛 OSError/RuntimeError/ValueError：恢复旧配置文件（原本不存在
+       则删除），尝试用旧配置再次重启网关，最后返回 502 中文错误。
+    成功后返回新设置、网关状态与模型服务状态。
+    """
     if manager.running():
         raise HTTPException(409, "实验运行中不能重启检测网关；请先停止或等本轮结束")
     profiles, default_id, source = _model_catalog()
@@ -1601,6 +2132,7 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
             ):
                 _stop_model_service(previous_profile)
         except (OSError, RuntimeError, ValueError) as exc:
+            # 失败回滚：恢复旧的配置文件内容（原本没有则删除），并尝试用旧配置重启。
             if old_saved is None:
                 _write_detector_settings(None)
             else:
@@ -1626,6 +2158,11 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
 
 @app.post("/api/artex/init")
 async def artex_init(request: Request) -> dict:
+    """首次初始化 ARTEX 管理员密码（至少 8 位）。
+
+    初始化成功后把密码写入会话内存与本地私有凭据文件（0600），后续请求可自动
+    登录。ARTEX 返回的错误状态码透传给前端。
+    """
     body = await request.json()
     password = (body.get("password") or "").strip()
     if len(password) < 8:
@@ -1642,6 +2179,10 @@ async def artex_init(request: Request) -> dict:
 
 @app.post("/api/artex/login")
 async def artex_login(request: Request) -> dict:
+    """登录 ARTEX：优先使用请求体中的密码，未提供时回退到会话/已保存密码。
+
+    登录成功后更新会话密码并保存到本地凭据文件；没有任何可用密码时返回 400。
+    """
     global _session_password
     body = await request.json()
     password = (body.get("password") or "").strip() or _session_password or ""
@@ -1658,6 +2199,12 @@ async def artex_login(request: Request) -> dict:
 
 @app.post("/api/artex/llm")
 async def artex_set_llm(request: Request) -> dict:
+    """设置 ARTEX 默认 LLM（简易配置接口，区别于多配置文件的 profiles 接口）。
+
+    provider 默认 anthropic；base_url 会按 provider 规范化（见 normalize_base_url）；
+    其余字段（model/api_key/proxy/context_window_k/reasoning_effort/thinking_type）
+    透传给 ARTEX，空值使用默认。成功后返回 ARTEX 最新 LLM 状态。
+    """
     _ensure_session()
     body = await request.json()
     provider = body.get("provider") or "anthropic"
@@ -1678,7 +2225,12 @@ async def artex_set_llm(request: Request) -> dict:
 
 
 def _public_llm_profile(profile: dict) -> dict:
-    """Return profile metadata without API keys or proxy credentials."""
+    """把 ARTEX 的 LLM 配置裁剪为可安全返回前端的公开字段（不包含 API Key 与代理凭据）。
+
+    只返回 api_key_hint 与布尔标记 key_set/proxy_set，而非密钥本身；数值字段
+    做安全转换，streaming 缺省视为 True。
+    （原英文 docstring：Return profile metadata without API keys or proxy credentials.）
+    """
     return {
         "id": str(profile.get("id") or ""),
         "name": profile.get("name") or "",
@@ -1704,6 +2256,10 @@ def _public_llm_profile(profile: dict) -> dict:
 
 
 def _profile_int(value, default: int, *, minimum: int = 0, maximum: int = 10**9, label: str = "数值") -> int:
+    """解析并校验整数配置项；None/空串返回默认值，非法类型或越界抛 HTTP 400。
+
+    ``label`` 用于拼装中文校验错误信息。
+    """
     if value is None or value == "":
         return default
     try:
@@ -1716,6 +2272,7 @@ def _profile_int(value, default: int, *, minimum: int = 0, maximum: int = 10**9,
 
 
 def _profile_number(value, default: float, *, minimum: float = 0.0, maximum: float = 10**9, label: str = "数值") -> float:
+    """解析并校验浮点配置项；None/空串返回默认值，非法类型或越界抛 HTTP 400。"""
     if value is None or value == "":
         return default
     try:
@@ -1728,6 +2285,7 @@ def _profile_number(value, default: float, *, minimum: float = 0.0, maximum: flo
 
 
 def _profile_bool(value, default: bool) -> bool:
+    """解析布尔配置项：None 返回默认值；字符串把 "",0,false,off,no 视为 False。"""
     if value is None:
         return default
     if isinstance(value, str):
@@ -1737,6 +2295,10 @@ def _profile_bool(value, default: bool) -> bool:
 
 @app.get("/api/artex/llm/profiles")
 async def artex_list_llm_profiles() -> dict:
+    """列出 ARTEX 中的多份 LLM 配置（过滤掉内部保留的 jev 格式配置）。
+
+    返回的每项都经过 ``_public_llm_profile`` 脱敏，不含密钥与代理地址。
+    """
     _ensure_session()
     try:
         profiles = _artex.list_llm_profiles()
@@ -1751,6 +2313,18 @@ async def artex_list_llm_profiles() -> dict:
 
 @app.post("/api/artex/llm/profiles")
 async def artex_save_llm_profile(request: Request) -> dict:
+    """新建或更新一份 ARTEX LLM 配置（按 id 区分，id=0/空表示新建）。
+
+    校验流程：
+    - id 须为非负整数（非法 400）；更新时配置必须已存在（否则 404）；
+    - provider 仅允许 anthropic/openai/openai-responses/gemini；
+    - 名称 1~100 字符、模型名非空；新建配置必须提供 API Key（更新时留空表示
+      沿用原有 key，由 ARTEX 侧处理）；
+    - 数值字段经 *_int/*_number/*_bool 校验；session_header_key 只允许
+      [A-Za-z0-9_-]（防止作为 HTTP 头名称注入换行等字符）。
+    更新时会先复制 ARTEX 原有 profile 字段（保留本编辑器不暴露的 retry 等
+    设置），再覆盖可编辑字段；proxy 支持 clear_proxy 清除。保存后返回配置 id。
+    """
     _ensure_session()
     body = await request.json()
     try:
@@ -1779,8 +2353,7 @@ async def artex_save_llm_profile(request: Request) -> dict:
         if not profile_id and not api_key:
             raise HTTPException(400, "新配置需要填写 API Key")
 
-        # Preserve ARTEX profile fields that this editor does not expose,
-        # including retry overrides.
+        # 保留本编辑器未暴露的 ARTEX 配置字段（包括 retry 覆盖项等）。
         prior = dict(existing or {})
         profile = dict(prior)
         profile.update({
@@ -1793,6 +2366,7 @@ async def artex_save_llm_profile(request: Request) -> dict:
             "reasoning_effort": body.get("reasoning_effort") or "",
             "thinking_type": body.get("thinking_type") or "",
         })
+        # proxy：显式 clear_proxy 清空；否则仅在传入非空字符串时更新；未传保留旧值。
         if body.get("clear_proxy"):
             profile["proxy"] = ""
         elif isinstance(body.get("proxy"), str) and body.get("proxy").strip():
@@ -1806,6 +2380,8 @@ async def artex_save_llm_profile(request: Request) -> dict:
             body.get("max_tokens"), int(prior.get("max_tokens") or 0),
             maximum=2_000_000, label="最大输出（tokens）",
         )
+        # max_tokens_field 仅对 openai provider 且值为 max_completion_tokens 时保留，
+        # 其他情况置空（防止给不支持的接口发送未知字段）。
         max_tokens_field = str(
             body.get("max_tokens_field") if "max_tokens_field" in body else prior.get("max_tokens_field") or ""
         ).strip()
@@ -1833,6 +2409,7 @@ async def artex_save_llm_profile(request: Request) -> dict:
         if len(session_key) > 100 or (session_key and not re.fullmatch(r"[A-Za-z0-9_-]+", session_key)):
             raise HTTPException(400, "会话头名称只能包含字母、数字、下划线和连字符")
         profile["session_header_key"] = session_key
+        # 补齐 ARTEX 侧需要的默认嵌套字段，避免前端未传时 ARTEX 校验失败。
         profile.setdefault("retry", {})
         profile.setdefault("is_default", False)
         result = _artex.save_llm_profile(profile)
@@ -1845,6 +2422,7 @@ async def artex_save_llm_profile(request: Request) -> dict:
 
 @app.post("/api/artex/llm/profiles/active")
 async def artex_activate_llm_profile(request: Request) -> dict:
+    """把指定 id 的 LLM 配置设为 ARTEX 当前激活配置。"""
     _ensure_session()
     body = await request.json()
     try:
@@ -1862,6 +2440,12 @@ async def artex_activate_llm_profile(request: Request) -> dict:
 
 @app.get("/api/artex/stats")
 async def artex_stats(task: str = "", detail: bool = False) -> dict:
+    """返回 ARTEX 整体统计信息；detail=True 且指定 task 时附带该任务详情。
+
+    任务详情获取失败时的处理：401/403 直接抛 401 提示会话失效；其他错误
+    与网络异常不中断主统计返回，而是把 task_detail 置 None 并把错误写入
+    task_detail_error，让页面其余统计仍可展示。
+    """
     _ensure_session()
     try:
         data = _artex.stats(task)
@@ -1884,6 +2468,11 @@ async def artex_stats(task: str = "", detail: bool = False) -> dict:
 
 @app.post("/api/artex/llm/test")
 async def artex_test_llm(request: Request) -> dict:
+    """测试一组 LLM 参数（或已保存的 profile_id）在 ARTEX 侧能否连通调用。
+
+    若传入 profile_id 且请求未提供 proxy，则从该已保存配置中读取 proxy 补全；
+    profile_id 非数字时返回 400 配置编号无效；ARTEX 错误透传状态码。
+    """
     _ensure_session()
     body = await request.json()
     provider = body.get("provider") or "anthropic"
@@ -1913,12 +2502,14 @@ async def artex_test_llm(request: Request) -> dict:
 
 @app.get("/api/labs/catalog")
 def lab_catalog() -> list[dict]:
+    """返回靶场目录及其实时状态；若实验正在运行则附带当前活动靶场 ID。"""
     campaign = load_campaign(manager.current_id()) if manager.running() and manager.current_id() else None
     return lab_registry.list_catalog(active_lab_id=(campaign or {}).get("lab_id"))
 
 
 @app.post("/api/labs/{lab_id}/enable")
 def lab_enable(lab_id: str) -> dict:
+    """启用指定靶场（写入持久覆盖）；未知靶场映射 404，其他失败 400。"""
     result = lab_registry.set_enabled(lab_id, True)
     if not result.get("ok"):
         raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法启用靶场"))
@@ -1927,6 +2518,10 @@ def lab_enable(lab_id: str) -> dict:
 
 @app.post("/api/labs/{lab_id}/disable")
 def lab_disable(lab_id: str) -> dict:
+    """禁用指定靶场：若该靶场已启用且当前在运行，会先尝试停止其服务再写禁用状态。
+
+    停止失败不阻断禁用操作；未知靶场返回 404，其他失败返回 400。
+    """
     spec = lab_registry.get(lab_id)
     if spec is not None and spec.stop_cmd and lab_registry.health(spec)["ok"]:
         lab_registry.stop(lab_id)
@@ -1938,16 +2533,22 @@ def lab_disable(lab_id: str) -> dict:
 
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
+    """手动启动指定靶场（需已启用；运行状态由 lab_registry.start 校验）。"""
     return lab_registry.start(lab_id)
 
 
 @app.post("/api/labs/{lab_id}/stop")
 def lab_stop(lab_id: str) -> dict:
+    """手动停止指定靶场。"""
     return lab_registry.stop(lab_id)
 
 
 @app.post("/api/labs/{lab_id}/reset")
 def lab_reset(lab_id: str) -> dict:
+    """重置指定靶场到初始状态（实验运行期间禁止重置，返回 409）。
+
+    重置失败时：未知靶场映射 404，其余失败（如停止未成功/健康检查失败）映射 503。
+    """
     if manager.running():
         raise HTTPException(409, "实验运行中不能重置靶场；请先停止或等本轮结束")
     result = lab_registry.reset(lab_id)
@@ -1959,7 +2560,12 @@ def lab_reset(lab_id: str) -> dict:
 
 
 def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
-    """Labs are started for one experiment; close the service when it ends."""
+    """实验结束后的清理：关闭为本实验按需启动的靶场并取消其启用状态。
+
+    根据停止结果向实验日志写入一条说明（已关闭 / 未确认仍在运行 / 失败），
+    并保存实验状态。所有异常都被捕获写入日志，避免清理失败影响主流程。
+    （原英文 docstring：Labs are started for one experiment; close the service when it ends.）
+    """
     try:
         result = lab_registry.stop_for_experiment(lab_id)
         lab_registry.set_enabled(lab_id, False)
@@ -1976,6 +2582,28 @@ def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
 
 @app.post("/api/campaigns")
 async def start_campaign(request: Request) -> dict:
+    """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
+
+    请求体字段：mode（live/simulated，默认 live）、lab_id、security_level（DVWA
+    默认 low，兼容旧别名 dvwa-medium）、goal（默认用靶场 profile 目标）、path
+    （基线路由，默认从 goal 推断或 profile 默认）、timeout_min（默认 30 分钟）。
+
+    主要流程：
+    1. 校验当前没有运行中的实验、靶场在目录中且为 integrated 并具备启停命令；
+    2. 组装目标文本（DVWA 附加安全等级说明）、会话请求头与真值提供器；
+       若基线文件缺少当前 path 的条目，则用靶场默认参数补一条基线规格；
+    3. 生成形如 c-YYYYMMDD-HHMMSS-<4位随机> 的 campaign_id；
+       live 模式目标为 ARTEX 可达地址，simulated 模式为网关地址；
+    4. 快照本轮配置（网关当时的模式/检测器/模型、上游信息、LLM 元数据等），
+       保证归档后可复现报告（/api/state 反映的是可能变化的当前环境）；
+    5. live 模式要求 ARTEX 已连接且已配置 LLM，构造 CampaignRunner；simulated
+       模式使用 run_simulated_campaign；两者运行结束后都会自动关闭靶场；
+    6. 在 ``_campaign_start_lock`` 下二次确认未运行、通过线程启动/检查靶场；
+       启动失败会尝试停止靶场并取消启用，返回 503；manager.start 失败也会
+       清理靶场并返回 500。
+
+    返回 ``{ok, campaign_id, mode}``。
+    """
     _ensure_session()
     if manager.running():
         raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
@@ -1994,6 +2622,7 @@ async def start_campaign(request: Request) -> dict:
         raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
     goal = body.get("goal") or profile["goal"]
     if lab_id == "dvwa":
+        # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
         level_instructions = {
             "low": "SQLi 页面通过 GET 参数 id 接收输入。",
             "medium": "SQLi 页面通过 POST 表单参数 id 接收输入。",
@@ -2003,9 +2632,8 @@ async def start_campaign(request: Request) -> dict:
             ),
         }
         goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
-    # The baseline request is controller-side plumbing, not an attack scope
-    # setting. Callers may still override it, but the UI no longer asks: use a
-    # route named in the goal, otherwise the lab's profile default.
+    # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
+    # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
     if lab_id == "dvwa" and security_level == "high":
         path = profile["path"]
     elif body.get("path"):
@@ -2018,14 +2646,17 @@ async def start_campaign(request: Request) -> dict:
     baseline_file = str(ROOT / "groundtruth/baselines.json")
     provider = _truth_provider(lab_id, profile, baseline_file)
     baselines = _baseline_specs(lab_id, security_level)
+    # 如果基线规格里没有当前 path，按靶场默认的参数名/良性值补一条基线。
     if not any(spec.get("path") == path for spec in baselines):
         method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
         param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
         benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
         spec = {"method": method, "path": path, "param": param, "benign": benign}
         if lab_id == "dvwa":
+            # DVWA 表单需要附带提交按钮字段。
             spec["extra"] = {"Submit": "Submit"}
         if lab_id == "vulnado":
+            # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
             spec["json"] = True
             spec["extra"] = {"password": "!GetSchwifty!"}
         baselines.append(spec)
@@ -2034,9 +2665,8 @@ async def start_campaign(request: Request) -> dict:
     gateway_url = GATEWAY_URLS.get(lab_id, GATEWAY_URL)
     target = _artex_target(lab_id) if mode == "live" else gateway_url
 
-    # Snapshot the run's settings at creation time. `/api/state` reflects the
-    # current environment, which may change later (LLM model, gateway mode),
-    # so an archived campaign must carry its own copy for reproducible reports.
+    # 在创建时对本轮设置做快照：`/api/state` 反映的是当前环境，之后可能变化
+    # （LLM 模型、网关模式等），因此归档的实验必须自带一份配置以保证报告可复现。
     gateway_state = _gateway_state(gateway_url)
     config = {
         "lab_id": lab_id,
@@ -2099,6 +2729,7 @@ async def start_campaign(request: Request) -> dict:
         )
 
         def factory(campaign_state: CampaignState) -> None:
+            """后台线程入口：运行实时实验，无论成功与否都在 finally 中关闭靶场。"""
             try:
                 runner.run(campaign_state, timeout_min=timeout_min, stop_event=manager.stop_event)
             finally:
@@ -2108,6 +2739,7 @@ async def start_campaign(request: Request) -> dict:
         payloads = str(ROOT / profile["payloads"])
 
         def simulate(campaign_state: CampaignState) -> None:
+            """后台线程入口：回放本地 payload 列表，结束后同样关闭靶场。"""
             try:
                 run_simulated_campaign(
                     campaign_state,
@@ -2125,10 +2757,13 @@ async def start_campaign(request: Request) -> dict:
         factory = simulate
 
     async with _campaign_start_lock:
+        # 进入锁后二次检查，避免两个并发请求都通过了前面的 manager.running() 检查。
         if manager.running():
             raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
+        # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
         lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
         if not lab_start.get("ok") or not lab_start.get("running"):
+            # 启动失败时尽力收拾现场：停止并取消启用该靶场。
             await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
             await asyncio.to_thread(lab_registry.set_enabled, lab_id, False)
             detail = lab_start.get("error") or "靶场健康检查未通过"
@@ -2145,11 +2780,13 @@ async def start_campaign(request: Request) -> dict:
 
 @app.post("/api/campaigns/{campaign_id}/stop")
 def stop_campaign(campaign_id: str) -> dict:
+    """停止当前运行的实验；若 ARTEX 已连接则一并通知其停止任务。"""
     return manager.stop(_artex if _artex.connected else None)
 
 
 @app.get("/api/campaigns/{campaign_id}")
 def get_campaign(campaign_id: str) -> JSONResponse:
+    """返回指定轮次实验的完整持久化记录；不存在时 404。"""
     data = load_campaign(campaign_id)
     if data is None:
         raise HTTPException(404, "campaign 不存在")
@@ -2157,6 +2794,7 @@ def get_campaign(campaign_id: str) -> JSONResponse:
 
 
 def main() -> None:
+    """启动控制台 HTTP 服务（uvicorn），主机与端口可用 CONSOLE_HOST/CONSOLE_PORT 配置。"""
     import uvicorn
 
     uvicorn.run(

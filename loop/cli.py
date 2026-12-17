@@ -1,3 +1,17 @@
+# 本模块提供闭环实验工具包的 Typer 命令行入口，包含以下子命令：
+#   campaign        : 打印解析后的 campaign YAML 配置
+#   capture         : 从网关/攻击记录中提取 SQLi payload
+#   replay          : 将 payload 经检测网关回放并生成样本
+#   archive         : 将本地 metadata 与 samples 冻结为评估档案
+#   text-baseline   : 用规则 v0 评估带标签 CSV 文本并生成离线档案
+#   request-baseline: 用规则 v0 评估冻结 HTTP 用例并生成离线档案
+#   evaluate        : 评估离线档案目录或旧式样本 JSONL
+#   mutate-payload  : 输出 payload 的确定性变异变体
+#   gt-demo         : 发送正常请求 + 注入请求并打印真值判定
+#   pipeline        : 采集基线、回放、回填真值、计算指标
+# 错误约定：归档/基线/评估类命令捕获 (OSError, ValueError) 并转换为
+# typer.BadParameter，以用户友好的参数错误退出；JSON 结果输出到标准输出（UTF-8，
+# ensure_ascii=False）。
 from __future__ import annotations
 
 import json
@@ -20,14 +34,30 @@ app = typer.Typer(help="ARTEX adversarial loop toolkit (SQLi)")
 
 @app.command()
 def campaign(config: str = typer.Argument(..., help="campaign YAML path")) -> None:
-    """Show a campaign's resolved settings."""
+    """显示解析后的 campaign 配置（含默认值补齐结果）。
+
+    参数：
+      config: campaign YAML 文件路径。
+    输出：
+      以 UTF-8 JSON（indent=2）打印配置。注意这里使用 cfg.__dict__ 而非 asdict，
+      嵌套 dataclass 通过 default=str 退化为其 repr 字符串，仅用于人工查看。
+    异常：
+      配置无效时由 CampaignConfig.from_yaml 抛出异常，由 Typer 传给用户。
+    """
     cfg = CampaignConfig.from_yaml(config)
     typer.echo(json.dumps(cfg.__dict__, ensure_ascii=False, indent=2, default=str))
 
 
 @app.command()
 def capture(records: str, out: str) -> None:
-    """Extract SQLi payloads from gateway records."""
+    """从网关记录中提取 SQLi payload。
+
+    参数：
+      records: 输入记录文件路径。
+      out    : 输出 payload JSONL 路径。
+    输出：
+      打印 capture 结果摘要 JSON（记录数、payload 数、家族直方图）。
+    """
     typer.echo(json.dumps(orchestrator.capture(records, out), ensure_ascii=False, indent=2))
 
 
@@ -39,7 +69,17 @@ def replay(
     campaign_id: str = typer.Option(..., help="campaign id"),
     lab_id: str = typer.Option(..., help="lab id"),
 ) -> None:
-    """Replay captured payloads through the gateway."""
+    """通过检测网关回放已采集的 payload。
+
+    参数：
+      payloads   : payload JSONL 路径。
+      out        : 输出样本 JSONL 路径。
+      gateway    : 检测网关 URL，默认本机 8080。
+      campaign_id: campaign 标识（必填）。
+      lab_id     : 目标实验室标识（必填）。
+    输出：
+      打印回放摘要 JSON（payload 数与样本数）。
+    """
     typer.echo(
         json.dumps(
             orchestrator.replay(
@@ -53,7 +93,17 @@ def replay(
 
 @app.command()
 def archive(metadata: Path, samples: Path, destination: Path) -> None:
-    """Seal local sample records and metadata into an evaluation archive."""
+    """将本地样本记录与元数据封存为评估档案目录。
+
+    参数：
+      metadata   : 元数据 JSON 路径。
+      samples    : 样本 JSONL 路径。
+      destination: 目标档案目录（必须不存在）。
+    输出：
+      打印冻结后的 manifest JSON。
+    异常：
+      校验/IO 错误转换为 typer.BadParameter。
+    """
     try:
         manifest = create_archive(metadata, samples, destination)
     except (OSError, ValueError) as exc:
@@ -63,7 +113,16 @@ def archive(metadata: Path, samples: Path, destination: Path) -> None:
 
 @app.command()
 def text_baseline(dataset: Path, destination: Path) -> None:
-    """Score a labeled CSV with rules v0 and save a local evaluation archive."""
+    """用规则 v0 对带标签 CSV 文本打分，并保存为本地评估档案。
+
+    参数：
+      dataset    : 带标签 CSV 文件（需含 source/text/label 列）。
+      destination: 输出档案目录（必须不存在）。
+    输出：
+      打印评估报告 JSON（含 detection/server 等指标）。
+    异常：
+      CSV 格式、字段校验或 IO 错误转换为 typer.BadParameter。
+    """
     try:
         report = run_text_baseline(dataset, destination)
     except (OSError, ValueError) as exc:
@@ -77,7 +136,18 @@ def request_baseline(
     destination: Path,
     captures: Path | None = typer.Option(None, help="Optional local gateway capture JSONL"),
 ) -> None:
-    """Score frozen HTTP cases with rules v0 and save a local evaluation archive."""
+    """用规则 v0 对冻结的 HTTP 用例打分，并保存为本地评估档案。
+
+    参数：
+      cases      : HTTP 用例 JSONL 文件路径。
+      destination: 输出档案目录（必须不存在）。
+      captures   : 可选的本机网关捕获 JSONL；当用例中声明 capture_sha256 时必须提供，
+                   用于把捕获到的真实请求体/头与冻结摘要对应起来。
+    输出：
+      打印评估报告 JSON。
+    异常：
+      用例格式、捕获缺失/摘要不符或 IO 错误转换为 typer.BadParameter。
+    """
     try:
         report = run_request_baseline(cases, destination, captures)
     except (OSError, ValueError) as exc:
@@ -87,7 +157,16 @@ def request_baseline(
 
 @app.command()
 def evaluate(samples: Path) -> None:
-    """Evaluate an offline archive directory or a legacy samples JSONL file."""
+    """评估离线档案目录或旧式样本 JSONL 文件。
+
+    参数：
+      samples: 若为目录则走 evaluate_archive（校验 manifest/摘要并生成完整报告）；
+               否则视为旧式 samples JSONL，走 orchestrator.evaluate 计算基础指标。
+    输出：
+      打印评估报告 JSON。
+    异常：
+      OSError/ValueError（含档案校验失败）转换为 typer.BadParameter。
+    """
     try:
         if samples.is_dir():
             report = evaluate_archive(samples)
@@ -100,7 +179,13 @@ def evaluate(samples: Path) -> None:
 
 @app.command()
 def mutate_payload(payload: str = typer.Argument(...)) -> None:
-    """Print deterministic mutation variants of a SQLi payload."""
+    """打印 SQLi payload 的确定性变异变体（每行一个）。
+
+    参数：
+      payload: 原始 SQLi payload。
+    输出：
+      调用 mutate(payload) 的默认算子集合，过滤恒等项、去重排序后逐行输出。
+    """
     for variant in mutate(payload):
         typer.echo(variant)
 
@@ -116,11 +201,32 @@ def gt_demo(
     log: str = typer.Option("labs/sqli-labs/gt/general.log"),
     baselines: str = typer.Option("groundtruth/baselines.json"),
 ) -> None:
-    """Send a benign request then an injection and print the ground-truth verdict."""
+    """先发送正常请求再发送注入请求，并打印真值判定结果。
+
+    参数：
+      gateway  : 检测网关 URL。
+      lab_id   : 实验室标识，同时用于 Host 头和 endpoint_key。
+      path     : 接口路径（不含查询串）。
+      param    : 注入参数名。
+      benign   : 正常参数值。
+      payload  : 注入 payload。
+      log      : 靶场 general log 路径，用于真值提供器读取 SQL。
+      baselines: 基线存储 JSON 路径，用于读写接口基线。
+    输出：
+      打印包含 baseline_request/baseline_sql/attack_request/attack_status/
+      ground_truth 的 JSON。
+    流程：
+      1. 构造 GeneralLogProvider；
+      2. 以 GET + param=benign 发基线请求，读取响应头 x-gt-request-id 并登记基线
+         （耗时取响应耗时）；
+      3. 以 GET + param=payload 发注入请求，用相同 endpoint_key 与耗时调用
+         provider.verdict 获取真值；
+      4. trust_env=False：避免 Windows 系统代理把 127.0.0.1 的本地请求也代理走。
+    """
     provider = GeneralLogProvider(log, baseline_path=baselines)
     key = endpoint_key(lab_id, "GET", path, [param])
 
-    # trust_env=False: Windows system proxy would otherwise capture 127.0.0.1.
+    # trust_env=False：否则 Windows 系统代理会把发往 127.0.0.1 的请求也接管。
     with httpx.Client(timeout=30.0, trust_env=False, headers={"host": f"{lab_id}.lab.local"}) as client:
         base = client.get(gateway + path, params={param: benign})
         base_id = base.headers.get("x-gt-request-id", "")
@@ -130,6 +236,9 @@ def gt_demo(
 
         attack = client.get(gateway + path, params={param: payload})
         attack_id = attack.headers.get("x-gt-request-id", "")
+        # 把本次注入请求的响应正文交给 provider，用于 error_based / canary 判定。
+        if hasattr(provider, "response_lookup"):
+            provider.response_lookup = {attack_id: attack.text}.get
         truth = provider.verdict(
             attack_id, key=key, observed_duration_ms=attack.elapsed.total_seconds() * 1000
         )
@@ -162,7 +271,23 @@ def pipeline(
     ),
     report: str = typer.Option("reports/latest.json"),
 ) -> None:
-    """Capture baselines, replay payloads, attach ground truth, compute metrics."""
+    """采集基线、回放 payload、回填真值并计算指标。
+
+    参数：
+      payloads   : payload JSONL 文件路径（必填）。
+      out        : 回放样本输出 JSONL 路径。
+      gateway    : 检测网关 URL。
+      campaign_id: campaign 标识（必填）。
+      lab_id     : 实验室标识。
+      log        : 靶场 general log 路径，用于构造 GeneralLogProvider。
+      baselines  : 基线规格 JSON 文件（[{method,path,param,benign}, ...]）；
+                   留空表示不额外采集基线。
+      report     : 报告输出 JSON 路径。
+    副作用：
+      依次写入 out 样本文件、report 报告文件，并按 baselines 发送真实请求。
+    输出：
+      打印 run_pipeline 返回的完整结果 JSON。
+    """
     provider = GeneralLogProvider(log, baseline_path="groundtruth/baselines.json")
     baseline_specs = json.load(open(baselines, encoding="utf-8")) if baselines else []
     result = orchestrator.run_pipeline(

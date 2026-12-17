@@ -1,224 +1,182 @@
-[hidden] { display: none !important; }
-:root { --review-gap: 16px; }
-html { scrollbar-gutter: stable; }
-body { font-variant-numeric: tabular-nums; }
-.sidebar nav { position: sticky; top: 18px; }
-.sidebar nav { gap: 4px; }
-.sidebar .nav-group-label { padding: 2px 8px; }
-.sidebar button { font-size: 14px; padding-inline: 15px; }
-.sidebar button[aria-current="page"] { box-shadow: inset 3px 0 0 #90b4ff; }
-#statusStamp { padding-left: 10px; }
-#statusStamp.stale { color: var(--bad); font-weight: 600; }
-.archive-picker { display: flex; align-items: end; gap: 9px; max-width: 100%; min-width: 0; }
-.archive-picker label { min-width: 0; flex: 1; }
-.archive-picker select { min-width: 0; width: 100%; max-width: 460px; }
-.archive-picker button { white-space: nowrap; padding-inline: 10px; color: var(--accent); }
-.global-campaign-picker label { display: flex; align-items: center; flex: 0 1 auto; width: auto; }
-.global-campaign-picker select { flex: 1 1 220px; width: min(310px, 34vw); max-width: 310px; }
-.panel-h h3 { font-size: 15px; font-weight: 600; }
-.page-heading h2 { font-size: 25px; }
-.page-sub { font-size: 13px; }
-.panel-h { flex-wrap: wrap; }
-.table-link { text-decoration: none; }
-.table-link:hover { text-decoration: underline; }
-.tag { font-size: 12px; }
-.report-grid {
-  display: grid; grid-template-columns: minmax(295px,.9fr) minmax(0,1.75fr); gap: var(--review-gap);
-}
-.stat .k, .stat .s { font-size: 12px; letter-spacing: 0; }
-.stat .v { font: 620 25px/1.35 system-ui, sans-serif; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.detail-heading {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px;
-}
-.requests-panel { margin-top: var(--review-gap); }
-.sample-toolbar { align-items: center; padding-block: 12px; }
-.search-tools { display: flex; flex-wrap: wrap; margin-left: auto; gap: 8px; min-width: 0; max-width: 100%; }
-.search-tools select { width: auto; max-width: 200px; }
+/*
+ * 文件：dashboard/static/css/review.css
+ * 职责：请求复核页（trace）的专用样式，包括归档请求列表、选中态、右侧请求档案、
+ *       独立标签按钮、请求与响应报文、真值证据（SQL 对比）、独立标注编辑器，以及窄屏折叠规则。
+ * 约定：只作用于 #traceArchive 模板克隆出的 .requests-panel / .review-columns / #reviewDetail 等结构；
+ *       颜色与字体继续使用 base.css 中的设计令牌，状态色通过 ok/bad/signal 区分。
+ */
+
+/* ==================== 请求复核页头部与筛选 ==================== */
+/* 页头右侧导出操作组：底部对齐，去除通用 .actions 的顶部间距。 */
+.export-actions { align-items: flex-end; margin-top: 0; }
+.requests-panel { margin-top: 16px; }
+.requests-panel #archiveStatus { padding: 20px 14px; }
+/* 面板头部右侧工具组：实时状态文案 + 导出按钮。 */
+.requests-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+/* 实时/归档数据源状态：实时阶段用成功色强调“实时更新中”。 */
+.requests-live-status { color: var(--muted); font-size: 11.5px; }
+.requests-live-status.is-live { color: var(--ok); font-weight: 600; }
+/* 状态码筛选下拉与搜索框宽度固定在 205px 左右，避免工具条抖动。 */
 .search-tools #traceStatus { width: 205px; max-width: 250px; }
 .search-tools input[type="search"] { width: 205px; }
-.search-tools .payload-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.search-tools .payload-toggle input { width: auto; min-height: 0; margin: 0; }
-.workspace .sample-filter { padding: 6px 10px; font-size: 12px; border-radius: 7px; background: var(--panel); }
-.workspace .sample-filter[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
-.requests-list { min-width: 0; }
+
+/* ==================== 双栏布局与请求列表 ==================== */
+/* 列表顶部与面板头分隔；容器带 detailed 类时（存在选中记录并显示详情）启用左宽右窄双栏布局。 */
 .review-columns { border-top: 1px solid var(--line); }
 .detailed .review-columns { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(285px, 1fr); align-items: start; }
+.requests-list { min-width: 0; }
+.detailed .requests-list { border-right: 1px solid var(--line); }
+/* 复核表格使用固定表格布局，以便列宽百分比和溢断可控。 */
 .review-table { table-layout: fixed; }
 .review-table th:first-child { width: 39%; }
-.review-table th, .review-table td { padding: 10px 14px; font-size: 13px; text-align: left; }
-.review-table th { background: #f7f9fe; color: var(--muted); font-size: 12px; letter-spacing: 0; }
-.review-table tr:hover td { background: #f7f9fe; }
+.review-table th, .review-table td { padding: 10px 14px; font-size: 12.5px; text-align: left; }
+.review-table th { background: var(--panel-2); color: var(--muted); font-size: 11.5px; }
+.review-table tr:hover td { background: var(--bg-raised); }
+/* 选中行：浅蓝底，首列内侧 2px 强调色竖条作为强视觉标记（同时脚本通常会设置 aria-selected 等语义）。 */
 .review-table tr.selected td { background: var(--accent-soft); }
-.review-table tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
+.review-table tr.selected td:first-child { box-shadow: inset 2px 0 var(--accent); }
+/* 第 2 列（独立标签）与第 6 列（评估资格）使用次要文字色，降低视觉权重。 */
 .review-table td:nth-child(2), .review-table td:nth-child(6) { color: var(--muted); }
+/* 成功用成功色加粗显示。 */
 .review-table td.result-success { color: var(--ok); font-weight: 600; }
-.review-table button { font: 12px/1.45 var(--mono); text-align: left; background: transparent; color: var(--accent); padding: 0; border: 0; min-height: 0; overflow-wrap: anywhere; }
-.review-table button:hover { text-decoration: underline; }
-.record-route { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* 请求 ID 按钮与记录链接：取消按钮边框和背景，使用等宽强调色文字，允许长 ID 任意换行。 */
+.review-table button, .record-link {
+  min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--accent); font: 12px/1.45 var(--mono); text-align: left; overflow-wrap: anywhere;
+}
+.review-table button:hover, .record-link:hover { text-decoration: underline; background: transparent; color: var(--accent-strong); }
+/* 路由行：块级次要小字，长路径可换行。 */
+.record-route { display: block; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+/* 参数值摘要徽标：信号色（橙棕）浅底，单行省略；与检测结果颜色区分，避免把 Payload 误认为错误。 */
 .record-payload {
   display: block; max-width: 100%; margin-top: 4px; padding: 2px 6px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  border: 1px solid #eedcc7; border-radius: 5px; background: #fbf1e6;
-  color: #7a3e12; font: 11px var(--mono);
+  border: 1px solid var(--signal-line); border-radius: 4px; background: var(--signal-soft);
+  color: var(--signal); font: 11px var(--mono);
 }
-#reviewDetail { padding: 16px 18px; min-width: 0; position: sticky; top: 0; }
-.detailed .requests-list { border-right: 1px solid var(--line); }
-.detail-heading h3 { font-size: 15px; margin: 0; }
-#traceRequest { display: block; font: 13px var(--mono); margin: 9px 0 16px; color: var(--accent); overflow-wrap: anywhere; }
-#reviewFlow { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; list-style: none; padding: 0; margin: 12px 0 18px; }
-#reviewFlow li { position: relative; background: var(--bg); padding: 9px 3px; border-radius: 6px; text-align: center; font-size: 12px; }
-#reviewFlow li + li::before { content: "→"; color: var(--muted); width: 15px; position: absolute; left: -15px; top: calc(50% - 9px); }
+
+/* ==================== 右侧请求详情栏 ==================== */
+/* 详情栏在宽屏下粘性吸附在视口顶部，阅读长列表时保持选中记录详情可见。 */
+#reviewDetail { position: sticky; top: 0; min-width: 0; padding: 15px 18px; }
+.detail-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.detail-heading h3 { margin: 0; font: 600 15px/1.3 var(--display); }
+/* 请求标识：等宽强调色文字，允许任意换行。 */
+#traceRequest { display: block; margin: 9px 0 14px; color: var(--accent); font: 12px var(--mono); overflow-wrap: anywhere; }
+/* 请求链路：三列步骤卡片，步骤间用 ::before 绘制“→”箭头连接。 */
+#reviewFlow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; list-style: none; margin: 12px 0 16px; padding: 0; }
+#reviewFlow li { position: relative; padding: 9px 4px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel-2); text-align: center; font-size: 11.5px; }
+#reviewFlow li + li::before { content: "→"; position: absolute; left: -12px; top: calc(50% - 8px); width: 12px; color: var(--muted); font-size: 11px; }
 #reviewFlow span { color: var(--muted); }
-#reviewFlow strong { display: block; margin-top: 4px; }
-#traceDetails { grid-template-columns: max-content minmax(0, 1fr); gap: 12px 14px; }
-#traceDetails dd { font: inherit; }
-.evidence-note, .scope-note { margin: 14px 0 0; padding: 10px 12px; font-size: 12px; color: var(--muted); background: var(--bg); border-radius: 7px; }
-.report-stats { grid-template-columns: repeat(4,minmax(0,1fr)); }
-.report-stats .stat { padding: 15px 18px; }
-.report-stats .stat .v { font-size: 25px; }
-.report-meta { color: var(--muted); }
-.report-grid { margin-top: var(--review-gap); grid-template-columns: 1.15fr 1fr; }
-.report-grid .panel-b { padding: 14px 18px; }
-.matrix { table-layout: fixed; border-collapse: separate; border-spacing: 5px; }
-.matrix td, .matrix th { border: 0; padding: 7px; font-size: 13px; text-align: center; }
-.matrix th:first-child { width: 22%; }
-.matrix td { padding: 12px 6px; border-radius: 8px; }
-.matrix .incorrect { background: #fff3e6; color: #8c4b15; }
-.matrix .correct { background: #ebf2ff; color: #254e9b; }
-.matrix td strong { display: block; font-size: 21px; font-weight: 600; }
-.matrix td span { font-size: 12px; }
-#reportScope { margin: 0; grid-template-columns: 1fr auto; gap: 0; font-size: 13px; }
-#reportScope > * { padding: 7px 0; border-bottom: 1px solid var(--line-soft); }
-#reportScope dd { font: inherit; font-weight: 600; text-align: right; }
-.report-positions td, .report-positions th { font-size: 13px; padding: 10px 15px; }
-.token-group { overflow-x: auto; }
-.report-tabs { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); margin: 6px 0 16px; }
-.report-tabs button[aria-selected="true"] { color: var(--accent); font-weight: 650; box-shadow: inset 0 -2px var(--accent); }
-.report-tabs button { padding: 9px 12px; border: 0; background: transparent; border-radius: 0; }
-.dataset-register { margin-bottom: var(--review-gap); }
-.dataset-register .panel-h > div { display: grid; gap: 4px; }
-.dataset-register .panel-h .muted { font-size: 12px; }
-.dataset-grid { display: grid; grid-template-columns: minmax(300px,.9fr) minmax(0,1.3fr); gap: var(--review-gap); align-items: start; }
-.dataset-grid > .panel { margin-top: 0; }
-.dataset-fields { flex-wrap: wrap; }
-.dataset-fields label { flex: 1 1 145px; }
-.freeze-campaigns { display: grid; max-height: 350px; overflow: auto; border-top: 1px solid var(--line); margin: 10px 0 14px; }
-.freeze-row { display: grid; grid-template-columns: 20px minmax(105px,1fr) auto 105px minmax(100px,.8fr); align-items: center; gap: 8px; border-bottom: 1px solid var(--line-soft); padding: 8px 2px; }
-.freeze-row input[type="checkbox"] { width: auto; accent-color: var(--accent); }
-.freeze-row span { font-weight: 550; overflow-wrap: anywhere; }
-.freeze-row small { color: var(--muted); }
-.freeze-row input:not([type="checkbox"]), .freeze-row select { min-width: 0; }
-.registry-meta { grid-template-columns: 105px minmax(0,1fr); margin: 0 0 12px; gap: 6px 10px; }
-.registry-meta dd { overflow-wrap: anywhere; }
-.registry-actions { align-items: end; flex-wrap: wrap; }
-.registry-actions input { flex: 1 1 145px; }
-.registry-actions a { color: var(--accent); font-size: 12px; padding: 5px; }
-.candidate-form { border-top: 1px solid var(--line-soft); margin-top: 14px; padding-top: 12px; }
-.candidate-form summary { cursor: pointer; color: var(--accent); font-weight: 600; }
-.candidate-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 10px; margin: 12px 0; }
-.candidate-fields input[type="file"] { grid-column: 1/-1; }
-.run-history { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
-.run-history .panel-title { justify-content: space-between; margin-bottom: 10px; }
-.run-history .panel-title h3 { font-size: 14px; }
-.compare-pickers { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
-.run-rows { display: grid; gap: 8px; margin-top: 10px; }
-.run-row { display: grid; gap: 3px; border-left: 3px solid var(--accent); padding: 6px 9px; background: var(--bg); font-size: 12px; }
-.run-row span { color: var(--muted); }
-.comparison { margin-top: 12px; overflow: auto; }
-.comparison > p { font-size: 12px; }
-.comparison-metrics { display: flex; gap: 7px; flex-wrap: wrap; }
-.comparison-metrics span { background: var(--accent-soft); border-radius: 6px; padding: 4px 8px; font-size: 12px; }
-.comparison table { min-width: 480px; }
-.comparison td, .comparison th { padding: 7px; }
-.comparison-pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 9px; }
-.comparison-pager span { color: var(--muted); font-size: 12px; }
-.comparison-pager button { padding: 5px 9px; font-size: 12px; }
+#reviewFlow strong { display: block; margin-top: 3px; font-weight: 600; }
+/* 详情键值表：标签列按内容自适应宽度，值列占剩余空间；dd 恢复继承字体而非 base 的等宽。 */
+#traceDetails { grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; }
+#traceDetails dd { font: inherit; font-size: 12px; }
+/* 证据/范围说明块：浅底圆角提示，说明判定依据或口径限制。 */
+.evidence-note, .scope-note {
+  margin: 14px 0 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--panel-2); color: var(--muted); font-size: 11.5px; line-height: 1.6;
+}
+/* 内联参数值：与 record-payload 一致的信号色胶囊样式，用于详情文本中高亮具体 Payload。 */
+.payload-value {
+  display: inline-block; padding: 2px 5px; border: 1px solid var(--signal-line); border-radius: 4px;
+  background: var(--signal-soft); color: var(--signal); font: 11px/1.5 var(--mono); overflow-wrap: anywhere;
+}
+
+/* ==================== 报文与真值证据 ==================== */
+/* 报文详情区：顶部浅线分隔请求档案与流量内容。 */
+.traffic-detail { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.traffic-detail h3 { margin: 0; font: 600 14px/1.3 var(--display); }
+.traffic-status { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; }
+/* 报文元信息：标签按内容宽度，值列允许任意换行。 */
+.traffic-meta { grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 10px 0 0; font-size: 11.5px; }
+.traffic-meta dd { overflow-wrap: anywhere; }
+/* 真值证据块：展示数据库日志侧记录的 SQL 变化，浅底卡片与报文区分。 */
+.truth-evidence {
+  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); background: var(--panel-2);
+}
+.truth-evidence h4 { margin: 0; color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.truth-note { margin: 6px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+.sql-compare { display: grid; gap: 8px; margin-top: 9px; }
+/* SQL 对比行：左侧标签列 + 右侧 SQL 代码块；代码块保留空白并允许断行。 */
+.sql-line { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; align-items: start; font-size: 11.5px; }
+.sql-label { color: var(--muted); }
+.sql-line code {
+  padding: 4px 6px; border: 1px solid var(--line-soft); border-radius: 4px; background: var(--panel);
+  font: 11px/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap;
+}
+/* mark 高亮：在 SQL 文本中标记与基线不同的注入片段，使用暖黄底 + 信号棕字。 */
+.sql-line code mark { padding: 0 1px; border-radius: 3px; background: var(--mark); color: var(--signal); }
+/* 报文折叠块：请求/响应报文与执行语句列表共用的边框容器。 */
+.message-block { margin-top: 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel-2); }
+.message-block summary { padding: 7px 10px; color: var(--muted); cursor: pointer; font-size: 11.5px; font-weight: 600; }
+/* 报文正文 pre：最大高度 240px 内部滚动，保留原始换行与报文格式。 */
+.message-block pre {
+  margin: 0; padding: 10px 12px; max-height: 240px; overflow: auto;
+  border-top: 1px solid var(--line-soft); background: var(--panel);
+  font: 11px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+/* HTML 响应视图切换条：位于响应报文 summary 下方，左侧说明、右侧 Raw/渲染 分段按钮。 */
+.response-view-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-top: 1px solid var(--line-soft);
+}
+.response-view-label { color: var(--muted); font-size: 11.5px; }
+.response-switch {
+  display: inline-flex; padding: 2px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--panel);
+}
+.response-switch button {
+  min-height: 0; padding: 3px 10px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--muted); font-size: 11.5px;
+}
+.response-switch button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-strong); }
+.response-switch button[aria-pressed="true"] {
+  background: var(--accent-soft); color: var(--accent-strong); font-weight: 600;
+}
+/* 渲染预览 iframe：固定高度并可纵向拖拽调整，白底模拟浏览器视口，沙箱属性由 HTML 设置。 */
+.response-frame {
+  display: block; width: 100%; height: 300px; resize: vertical; overflow: auto;
+  border: 0; border-top: 1px solid var(--line-soft); background: #fff;
+}
+
+/* ==================== 独立标注编辑器 ==================== */
 .annotation-editor { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
 .annotation-editor summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+/* 字段纵向排列；操作行包含保存按钮与状态提示；历史记录使用有序列表展示时间线。 */
 .annotation-fields { display: grid; gap: 8px; margin-top: 12px; }
 .annotation-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
-#annotationHistory { padding-left: 20px; display: grid; gap: 5px; font-size: 12px; }
+#annotationHistory { display: grid; gap: 5px; margin: 10px 0 0; padding-left: 20px; font-size: 11.5px; }
 #annotationHistory li span { display: block; color: var(--muted); overflow-wrap: anywhere; }
 #annotationHistory li strong { margin-right: 7px; }
-.annotation-editor .hint { line-height: 1.5; }
-.text-error { color: var(--bad); }
+.annotation-editor .hint { line-height: 1.55; }
+
+/* ==================== 响应式断点（Responsive） ==================== */
+/* <=1200px：双栏详情模式下隐藏第 6 列（评估资格）并压缩单元格左右内边距，给详情栏留空间。 */
 @media (max-width: 1200px) {
-  .detailed .review-table :is(th,td):nth-child(6) { display: none; }
-  .detailed .review-table :is(th,td) { padding-inline: 7px; }
-  .stat .s { font-size: 11px; }
+  .detailed .review-table :is(th, td):nth-child(6) { display: none; }
+  .detailed .review-table :is(th, td) { padding-inline: 9px; }
 }
-@media (max-width: 1020px) {
-  .report-grid { grid-template-columns: minmax(0, 1fr); }
-  .dataset-grid { grid-template-columns: minmax(0, 1fr); }
-}
+/* <=920px：双栏改为纵向 flex，详情栏置顶（order: -1）并取消粘性定位与列表右边框。 */
 @media (max-width: 920px) {
   .detailed .review-columns { display: flex; flex-direction: column; }
   .detailed .requests-list { width: 100%; border: 0; }
+  .detailed .requests-list { border-right: 0; }
   #reviewDetail { position: static; order: -1; width: 100%; border-bottom: 1px solid var(--line); }
   #traceDetails { gap: 6px 14px; }
 }
+/* <=760px：状态码筛选不再拉伸；表格统一隐藏第 6 列并缩小边距。 */
 @media (max-width: 760px) {
-  .sidebar nav { position: static; }
-  .sidebar button { font-size: 13px; padding-inline: 10px; }
-  .wrap { padding-inline: 12px; }
-  .page-heading { align-items: start; }
-  .archive-picker { width: 100%; }
-  .global-campaign-picker { flex-wrap: wrap; }
-  .archive-picker select { max-width: 100%; }
-  .global-campaign-picker select { width: auto; max-width: none; }
-  .global-campaign-picker label { flex: 1 1 160px; width: auto; }
-  .search-tools { width: 100%; }
-  .search-tools select, .search-tools input[type="search"] { min-width: 0; flex: 1 1 125px; max-width: none; }
   .search-tools #traceStatus { flex: 0 0 auto; }
-  .review-table :is(th,td):nth-child(6) { display: none; }
-  .review-table th, .review-table td { padding-inline: 7px; }
-  .report-stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .review-table :is(th, td):nth-child(6) { display: none; }
+  .review-table th, .review-table td { padding-inline: 8px; }
 }
+/* <=600px：隐藏第 2 列（独立标签），首列加宽到 50%，链接字号略降；筛选按钮与详情标题更紧凑。 */
 @media (max-width: 600px) {
-  .report-grid .panel-b { padding: 10px 12px; }
-  .report-stats .stat { padding: 10px; }
-  .report-stats .stat .v { font-size: 21px; }
-  .review-table :is(th,td):nth-child(2) { display: none; }
+  .review-table :is(th, td):nth-child(2) { display: none; }
   .review-table th:first-child { width: 50%; }
-  .review-table button { font-size: 11.5px; }
-  .matrix th, .matrix td { padding-inline: 2px; }
-  .matrix th:first-child { width: 24%; }
-  .matrix th { font-size: 12px; }
-  .matrix td strong { font-size: 17px; }
-  .report-positions :is(th,td) { padding: 9px 6px; font-size: 12px; }
-  .pager-page { min-width: 40px; }
-  .pager-actions button { padding-inline: 6px; }
+  .review-table button, .record-link { font-size: 11.5px; }
   .detail-heading { gap: 4px; }
   .workspace .sample-filter { padding-inline: 8px; }
   .token-group { max-width: 100%; }
-  .freeze-row { grid-template-columns: 18px minmax(0,1fr) auto; }
-  .freeze-row small { grid-column: 2; }
-  .freeze-row select { grid-column: 2; }
-  .freeze-row input:not([type="checkbox"]) { grid-column: 3; }
-  .candidate-fields, .compare-pickers { grid-template-columns: minmax(0,1fr); }
-}
-
-.export-actions { align-items: end; margin-top: 0; }
-.traffic-detail { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
-.traffic-detail h3 { font-size: 14px; margin: 0; }
-.traffic-status { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
-.traffic-meta { grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 10px 0 0; font-size: 12px; }
-.traffic-meta dd { overflow-wrap: anywhere; }
-.truth-evidence { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
-.truth-evidence h4 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 600; }
-.truth-note { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
-.sql-compare { display: grid; gap: 8px; margin-top: 9px; }
-.sql-line { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; align-items: start; font-size: 12px; }
-.sql-label { color: var(--muted); }
-.sql-line code {
-  padding: 4px 6px; border-radius: 5px; background: #fff; border: 1px solid var(--line-soft);
-  font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap;
-}
-.sql-line code mark { background: #ffe2b8; color: #7a3e12; border-radius: 3px; padding: 0 1px; }
-.message-block { margin-top: 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
-.message-block summary { cursor: pointer; padding: 7px 10px; font-size: 12px; font-weight: 600; color: var(--muted); }
-.message-block pre {
-  margin: 0; padding: 10px 12px; max-height: 240px; overflow: auto;
-  border-top: 1px solid var(--line-soft); font: 11.5px/1.55 var(--mono);
-  white-space: pre-wrap; overflow-wrap: anywhere;
 }

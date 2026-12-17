@@ -1,7 +1,23 @@
+# ============================================================================
+# OWASP Juice Shop 靶场 Docker Compose 定义（Compose 项目名 artex-juice-shop）
+# ----------------------------------------------------------------------------
+# 拓扑：app（Node 18 运行 Juice Shop 17.3.0，监听 3000）+ ingress（nginx 反代）
+# 入口：宿主 127.0.0.1:18083 -> ingress:8080 -> app:3000
+# 真值日志：
+#   - Juice Shop 使用 SQLite，没有 MySQL general log；镜像内通过 node -r ./gt-prepend.js
+#     包装 Sequelize 的 logging 回调，把每条数据 SQL 与 X-GT-Request-ID 关联后写入
+#     GT_SQL_LOG=/juice-shop/gt/queries.jsonl；
+#   - 宿主目录 ./gt 挂载到 /juice-shop/gt，供控制台/CLI 读取。
+# 数据卷：
+#   - 命名卷 artex-juice-shop-data 声明为 external，由 labs-docker.sh 提前创建并修正权限、
+#     可选导入旧版 SQLite 快照；Compose 本身不拥有/不删除该卷（reset 时由脚本单独删除）。
+# ============================================================================
 services:
+  # 应用服务：Juice Shop 17.3.0（Node 18），生产模式运行。
   app:
     image: artex/juice-shop:17.3.0-pilot
     build:
+      # 构建上下文为本目录；Dockerfile 会接收代理与版本参数，并复制应用源码与 gt-prepend.js。
       context: .
       dockerfile: Dockerfile
       args:
@@ -10,13 +26,16 @@ services:
         NO_PROXY: localhost,127.0.0.1
         JUICE_SHOP_VERSION: 17.3.0
     environment:
+      # 生产模式、容器内监听 3000；SQLite 数据库与 SQL 真值日志均位于挂载卷/目录。
       NODE_ENV: production
       PORT: "3000"
       JUICE_SHOP_DB: /juice-shop/persistent/juiceshop.sqlite
       GT_SQL_LOG: /juice-shop/gt/queries.jsonl
     volumes:
+      # 数据卷保存 SQLite 数据库；gt 目录保存真值日志查询 JSONL。
       - juice-data:/juice-shop/persistent
       - ./gt:/juice-shop/gt
+    # 健康检查：容器内 Node fetch 商品搜索接口，返回 2xx 视为健康。
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/rest/products/search?q=apple').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -24,12 +43,14 @@ services:
       retries: 36
       start_period: 30s
     restart: "no"
+    # init: true 使用 tini 作为 PID 1，正确转发信号。
     init: true
     security_opt:
       - no-new-privileges:true
     networks:
       - lab
 
+  # 入口反向代理：仅绑定宿主回环 127.0.0.1:18083。
   ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -59,11 +80,13 @@ services:
       - lab
       - host-ingress
 
+# 命名卷：名称固定为 artex-juice-shop-data，并标记 external（由 labs-docker.sh 预创建和管理）。
 volumes:
   juice-data:
     name: artex-juice-shop-data
     external: true
 
+# 网络：lab 内部隔离；host-ingress 用于 ingress 发布宿主端口。
 networks:
   lab:
     internal: true

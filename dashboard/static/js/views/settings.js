@@ -1,28 +1,102 @@
+/**
+ * 文件：dashboard/static/js/views/settings.js
+ * 职责：系统设置页面（路由 id = "settings"）的视图逻辑，集中管理三大块：
+ *
+ *  1. ARTEX 连接状态（#authBody）：展示 ARTEX 容器是否可达、是否已连接、是否需要初始化；
+ *     - 不可达：提示检查容器；
+ *     - 已连接：提示凭据已保存在本机，重启后自动登录；
+ *     - 未初始化：引导打开 ARTEX 初始化页面；
+ *     - 其余情况（初始化完成但自动登录失败）：提供“重新连接”按钮，调用 POST /api/artex/login。
+ *
+ *  2. 靶场管理（#labList / #labCandidates）：列出已接入且可运行的靶场，支持启动、关闭、重置
+ *     （POST /api/labs/{labId}/{start|stop|reset}），未接入的候选项以只读方式展示。
+ *
+ *  3. LLM 模型配置（#llm* 表单）：从 ARTEX 读取、创建/更新、切换、测试多套 LLM 配置
+ *     - GET  /api/artex/llm/profiles          读取已保存配置列表
+ *     - POST /api/artex/llm/profiles          新建（id=0）或保存已有配置
+ *     - POST /api/artex/llm/profiles/active   切换当前生效配置
+ *     - POST /api/artex/llm/test              测试表单中的连接/推理是否可用
+ *
+ * 渲染采用“签名缓存”策略：只有输入状态签名变化时才重建对应 DOM/HTML，避免 store 高频
+ * 刷新导致用户正在编辑的表单被覆盖、按钮重复绑定事件。
+ */
 import { api } from "../core/api.js";
 import { $, badge, buttonBusy, escapeHtml, selectOptions } from "../core/dom.js";
 import { getState, refresh } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
+/**
+ * 页面唯一标识，供路由/菜单匹配（对应 HTML 中 id="settings" 的页面区块）。
+ * @type {string}
+ */
 export const id = "settings";
 
+/**
+ * ARTEX 连接区域渲染签名缓存（[reachable, connected, initialized, error] 拼接）。
+ * 签名未变时跳过 renderAuth，避免每次状态轮询都重建按钮与重新绑定点击事件。
+ */
 let lastAuthSig = "";
+/** 靶场列表渲染签名缓存，包含各靶场运行状态与进行中的待处理动作；变化时才重建列表。 */
 let lastLabSig = "";
+/** 候选靶场列表（未接入项）渲染签名缓存。 */
 let lastCatalogSig = "";
+/**
+ * LLM 表单是否已被“钉住”（用户手动选择/编辑过配置）。
+ * 一旦为真，后续 store 刷新不会用服务端的当前/默认配置覆盖表单内容，防止打断编辑。
+ */
 let llmPinned = false;
+/** LLM 配置是否正在保存（含保存新配置与切换当前配置），用于禁用控件并防重入。 */
 let llmSaving = false;
+/** LLM 连接测试是否正在进行，用于禁用控件并防重入。 */
 let llmTesting = false;
+/**
+ * 从 ARTEX 读取到的已保存 LLM 配置数组，每项至少含
+ * id、name、provider、model、is_default、key_set、api_key_hint、proxy_set 等字段。
+ * @type {Array<object>}
+ */
 let llmProfiles = [];
+/** 当前连接状态下是否已成功读取过一次 LLM 配置列表。 */
 let llmProfilesLoaded = false;
+/** LLM 配置列表是否正在请求中（防止并发重复请求）。 */
 let llmProfilesLoading = false;
+/**
+ * 本次连接周期内是否已经尝试过自动读取配置列表。
+ * 用于避免读取失败后每次 renderLLM 都立刻重试造成请求风暴；断开重连时会重置。
+ */
 let llmProfilesAttempted = false;
+/**
+ * 当前表单对应/选中的已保存配置 ID（字符串形式）；空字符串表示正在编辑“新配置”
+ * 或尚未选中任何配置。
+ */
 let llmSelectedProfileId = "";
+/** 上一次渲染时 ARTEX 是否已连接；用于在连接状态切换时重置配置列表加载标志。 */
 let lastLLMConnected = false;
+/** renderLLM 的完整渲染签名缓存（序列化所有影响 LLM 区域展示的状态）。 */
+let lastLLMSignature = "";
+/**
+ * 各靶场正在进行的异步动作映射：lab_id -> "start" | "stop" | "reset"。
+ * 存在条目的靶场在列表里显示“启动中/关闭中/重置中”并禁用对应按钮。
+ * @type {Map<string, string>}
+ */
 const pendingLabActions = new Map();
 
+/**
+ * 安全获取全局 store 状态，未初始化时返回空对象，避免调用处反复判空。
+ * @returns {object} 当前 store 状态对象（只读使用）。
+ */
 function stateData() {
   return getState() || {};
 }
 
+/**
+ * 渲染 ARTEX 连接状态卡片（标签 #authTag 与主体 #authBody）。
+ * @param {object} state 全局 store 状态，使用其 artex 字段：
+ *   { reachable, connected, initialized, url, error }。
+ * @returns {void}
+ * 签名未变化时直接返回（不重建 DOM），从而保留 #retryAuth 按钮上已绑定的事件监听器。
+ * 副作用：在“自动登录失败”态下每次签名变化时重新渲染按钮并绑定点击事件；
+ * 点击后 POST /api/artex/login（空对象请求体，由后端用本机保存凭据登录），成功后 refresh()。
+ */
 function renderAuth(state) {
   const artex = state.artex || {};
   const signature = [artex.reachable, artex.connected, artex.initialized, artex.error].join("|");
@@ -41,6 +115,7 @@ function renderAuth(state) {
   }
   if (!artex.initialized) {
     badge("authTag", "需初始化", "warn");
+    // 未初始化时引导用户在新标签页完成 ARTEX /setup，随后控制台会自动保存凭据并连接。
     $("authBody").innerHTML = `<div class="hint">ARTEX 尚未初始化。请先打开
       <a href="${escapeHtml(artex.url || "")}/setup" target="_blank" rel="noreferrer">ARTEX 初始化页面</a>
       设置管理员密码；完成一次后控制台会保存凭据并自动连接。</div>`;
@@ -58,6 +133,7 @@ function renderAuth(state) {
     try {
       await api("/api/artex/login", { method: "POST", body: "{}" });
       toast("已连接 ARTEX", true);
+      // 登录成功后刷新全局状态，renderAuth 会依据新的 connected 值重绘为“已连接”。
       await refresh();
     } catch (cause) {
       toast(cause.message);
@@ -67,6 +143,18 @@ function renderAuth(state) {
   });
 }
 
+/**
+ * 渲染已接入且可运行的靶场列表（#labList）及其状态标签（#labTag）。
+ * @param {object} state 全局 store 状态，读取 lab_catalog 数组：
+ *   每项含 lab_id、name、notes、kind、catalog_status、can_run、running、entry_url。
+ * @returns {void}
+ * 筛选规则：只展示 catalog_status === "integrated" 且 can_run 为真的靶场；
+ *   #labTag 显示“运行中数量/总数 运行”，无已接入靶场时显示固定文案。
+ * 缓存策略：以“各靶场 ID:运行状态:进行中动作”拼接签名，与 lastLabSig 比较；未变化时跳过
+ *   列表重建和按钮事件重绑，只继续渲染候选靶场。
+ * 副作用：重建列表时通过 querySelectorAll 为每个操作按钮重新绑定点击监听；
+ *   动作进行中会在 pendingLabActions 记录状态，并在 action 完成后 refresh() 全局状态。
+ */
 function renderLabs(state) {
   const labs = (state.lab_catalog || []).filter((lab) =>
     lab.catalog_status === "integrated" && lab.can_run
@@ -74,6 +162,7 @@ function renderLabs(state) {
   const running = labs.filter((lab) => lab.running).length;
   $("labTag").textContent = labs.length ? `${running}/${labs.length} 运行` : "无已接入靶场";
   $("labTag").className = "tag " + (running ? "ok" : "");
+  // 签名同时包含 pending 动作，确保点击按钮进入“启动中/关闭中/重置中”时列表会重绘。
   const signature = labs.length
     ? labs.map((lab) => `${lab.lab_id}:${lab.running}:${pendingLabActions.get(lab.lab_id) || ""}`).join("|")
     : "empty";
@@ -103,9 +192,12 @@ function renderLabs(state) {
         const labId = button.dataset.lab;
         const action = button.dataset.act;
         const lab = labs.find((item) => item.lab_id === labId);
+        // 重置会清空实验数据并重启，属于破坏性操作，必须先经用户确认。
         if (action === "reset" && !window.confirm(`重置 ${lab?.name || labId} 会清空该靶场的实验数据并恢复初始数据，然后重新启动。确定继续吗？`)) return;
+        // 同一靶场已有进行中的动作时忽略重复点击。
         if (pendingLabActions.has(labId)) return;
         pendingLabActions.set(labId, action);
+        // 清空缓存签名强制重绘，立即把该行切到进行中状态并禁用按钮。
         lastLabSig = "";
         renderLabs(stateData());
         const restoreButton = buttonBusy(button,
@@ -113,6 +205,7 @@ function renderLabs(state) {
         try {
           const result = await api(`/api/labs/${labId}/${action}`, { method: "POST" });
           if (!result.ok) throw new Error(result.error || `${labId} 操作失败`);
+          // 根据动作与最终运行状态选择提示：启动/重置成功给正向 toast，关闭成功或“仍在运行”给出对应提示。
           if (action === "start" && result.running) {
             toast(`${labId} 已启动，可点击“进入靶场”`, true);
           } else if (action === "reset" && result.running) {
@@ -123,6 +216,7 @@ function renderLabs(state) {
         } catch (cause) {
           toast(cause.message);
         } finally {
+          // 无论成功失败都移除 pending 标记、恢复按钮，并清空两类缓存签名后刷新全局状态。
           pendingLabActions.delete(labId);
           restoreButton();
           lastLabSig = "";
@@ -132,9 +226,15 @@ function renderLabs(state) {
       });
     });
   }
+  // 即使已接入列表未变化，候选列表的同步渲染仍放在这里执行（内部自带签名缓存）。
   renderLabCandidates(state);
 }
 
+/**
+ * 校验并解析靶场的访问入口地址。
+ * @param {object} lab 靶场目录项，使用其 entry_url 字段。
+ * @returns {string} 仅允许 http:/https: 协议的绝对 URL；解析失败、为空或协议不符合时返回空字符串。
+ */
 function labEntryUrl(lab) {
   try {
     const url = new URL(lab.entry_url || "", window.location.href);
@@ -144,6 +244,13 @@ function labEntryUrl(lab) {
   }
 }
 
+/**
+ * 渲染尚未接入的候选靶场列表（#labCandidates），只读展示名称、技术栈与备注。
+ * @param {object} state 全局 store 状态，读取 lab_catalog。
+ * @returns {void}
+ * 筛选条件：catalog_status !== "integrated" 的条目。
+ * 缓存策略：以 “lab_id:catalog_status” 拼接签名，未变化时跳过重建；容器不存在时直接返回。
+ */
 function renderLabCandidates(state) {
   const container = $("labCandidates");
   if (!container) return;
@@ -170,6 +277,13 @@ function renderLabCandidates(state) {
   }).join("");
 }
 
+/**
+ * 设置 LLM 配置状态提示文案（#llmProfileStatus）并切换错误/加载样式类。
+ * @param {string} message 要展示的状态文本。
+ * @param {{error?: boolean, loading?: boolean}} [options] error 为真加 text-error 类，
+ *   loading 为真加 loading-message 类；未传时两者都会移除。
+ * @returns {void}
+ */
 function llmProfileStatus(message, { error = false, loading = false } = {}) {
   const node = $("llmProfileStatus");
   node.textContent = message;
@@ -177,10 +291,25 @@ function llmProfileStatus(message, { error = false, loading = false } = {}) {
   node.classList.toggle("loading-message", loading);
 }
 
+/**
+ * 查找当前选中的已保存 LLM 配置对象。
+ * @returns {object|null} 在 llmProfiles 中匹配 llmSelectedProfileId 的配置；新配置或未匹配时为 null。
+ * 比较时统一转成字符串，兼容后端返回数字/字符串两种 id 类型。
+ */
 function selectedLLMProfile() {
   return llmProfiles.find(profile => String(profile.id) === String(llmSelectedProfileId)) || null;
 }
 
+/**
+ * 根据当前连接状态、忙碌标志、已保存配置列表与选中项，统一刷新 LLM 配置表单控件：
+ * 配置下拉框选项、按钮可用性、字段禁用状态、API Key 与代理输入框的占位提示。
+ * @param {object} state 全局 store 状态，读取 artex.connected 决定是否连接 ARTEX。
+ * @returns {void}
+ * 规则：
+ *  - 未连接 ARTEX 或任一忙碌标志为真时，除配置重载按钮外全部禁用；
+ *  - “设为当前使用”按钮仅在选中了非默认配置时显示，且要求该配置已保存密钥（key_set）；
+ *  - API Key 与代理输入框不回填明文：已保存时通过 placeholder 提示“留空保留已存密钥/代理”。
+ */
 function renderLLMProfileControls(state) {
   const connected = Boolean(state?.artex?.connected);
   const busy = llmProfilesLoading || llmSaving || llmTesting;
@@ -199,6 +328,7 @@ function renderLLMProfileControls(state) {
   const selected = selectedLLMProfile();
   $("llmActivate").hidden = !selected || selected.is_default;
   $("llmActivate").disabled = !connected || busy || !selected?.key_set;
+  // 表单字段统一按“未连接或忙碌即禁用”处理。
   for (const id of ["llmName", "llmProvider", "llmModel", "llmBase", "llmKey", "llmEffort", "llmThinking",
     "llmContextWindow", "llmMaxTokens", "llmMaxTokensField", "llmStreaming", "llmRatePerSecond",
     "llmRatePerMinute", "llmPriority", "llmSessionHeaderKey", "llmProxy", "llmPoolExclude"]) {
@@ -206,14 +336,23 @@ function renderLLMProfileControls(state) {
   }
   $("llmSave").disabled = !connected || busy;
   $("llmTest").disabled = !connected || busy;
+  // 敏感字段不显示已保存值，只用占位符提示“留空表示沿用已保存内容”。
   $("llmKey").placeholder = selected?.key_set
-    ? `留空保留已存密钥${selected.api_key_hint ? "（" + selected.api_key_hint + "）" : ""}`
-    : "输入 API Key";
+    ? `留空保留已存密钥${selected.api_key_hint ? "（" + selected.api_key_hint + "）" : ""}…`
+    : "输入 API Key…";
   $("llmProxy").placeholder = selected?.proxy_set
-    ? "已保存代理；留空保留，输入新值覆盖"
-    : "http://127.0.0.1:7890 或 socks5://...";
+    ? "已保存代理；留空保留，输入新值覆盖…"
+    : "例如 http://127.0.0.1:7890 或 socks5://…";
 }
 
+/**
+ * 用已保存的 LLM 配置对象回填表单字段。
+ * @param {object} profile 后端返回的配置对象。
+ * @returns {void}
+ * 约定：密钥（api_key）和代理（proxy）永远不会从后端回显，因此每次都把 #llmKey 与 #llmProxy
+ * 清空（空值在保存时由后端解释为“保留原值”）；数值型字段缺省按 0 回填；
+ * streaming 字段除显式 false 外都显示为 "true"。
+ */
 function fillLLMProfile(profile) {
   $("llmName").value = profile.name || "";
   $("llmProvider").value = profile.provider || "anthropic";
@@ -234,6 +373,13 @@ function fillLLMProfile(profile) {
   $("llmKey").value = "";
 }
 
+/**
+ * 用户在配置下拉框中选中某条配置时的处理：载入表单、钉住编辑状态、刷新控件与提示文案。
+ * @param {string|number} profileId 选中的配置 ID。
+ * @returns {void}
+ * 若 ID 在本地列表中找不到，则视为新配置（清空选中 ID）；llmPinned 置真后，后续 store 刷新
+ * 不会再自动回填/覆盖用户正在查看或编辑的内容。
+ */
 function selectLLMProfile(profileId) {
   const profile = llmProfiles.find(item => String(item.id) === String(profileId));
   llmSelectedProfileId = profile ? String(profile.id) : "";
@@ -245,6 +391,18 @@ function selectLLMProfile(profileId) {
     : "新配置尚未保存。保存后可随时切换为当前配置。");
 }
 
+/**
+ * 从 ARTEX 读取已保存的 LLM 配置列表并同步到界面。
+ * @param {{selectedId?: string|number|null, button?: HTMLElement|null}} [options]
+ *   selectedId：读取后希望选中的配置 ID；调用方显式传入（即使为 null 也视为“按后端默认选择”）
+ *   时会允许覆盖表单回填，否则尊重 llmPinned，避免覆盖用户未保存的编辑。
+ *   button：触发加载的按钮，用于展示“读取中…”忙碌态。
+ * @returns {Promise<void>} 不抛出异常；失败时展示错误状态（若由按钮触发还会 toast）。
+ * 后端 API：GET /api/artex/llm/profiles，返回 { profiles: [...] }。
+ * 并发控制：llmProfilesLoading 为真或未连接 ARTEX 时直接返回。
+ * 副作用：成功后写入 llmProfiles、llmProfilesLoaded、llmProfilesAttempted，并按优先级选择配置：
+ *   1) 指定的 selectedId；2) 未钉住时的后端默认配置（is_default）；3) 保留原 selectedId。
+ */
 async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
   if (llmProfilesLoading) return;
   if (!stateData()?.artex?.connected) {
@@ -252,7 +410,9 @@ async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
     return;
   }
   llmProfilesLoading = true;
+  // 标记本次连接已尝试过读取，避免 renderLLM 中的自动加载逻辑反复触发。
   llmProfilesAttempted = true;
+  // 未传按钮时给一个空操作，统一后续 finally 的调用方式。
   const restoreButton = button ? buttonBusy(button, "读取中…") : () => {};
   llmProfileStatus("正在读取 ARTEX 中已保存的配置…", { loading: true });
   renderLLMProfileControls(stateData());
@@ -260,9 +420,12 @@ async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
     const response = await api("/api/artex/llm/profiles");
     llmProfiles = Array.isArray(response.profiles) ? response.profiles : [];
     llmProfilesLoaded = true;
+    // selectedId == null 表示未显式指定（来自自动加载），沿用当前选中 ID；否则以调用方传入为准（含空串）。
     const preferred = selectedId == null ? llmSelectedProfileId : String(selectedId);
+    // 只有在显式指定了 selectedId、或用户尚未编辑（未钉住）、或没有选中 ID 时才回填表单。
     const shouldFill = selectedId != null || !llmPinned || !preferred;
     let profile = llmProfiles.find(item => String(item.id) === preferred);
+    // 未钉住且之前选中的配置已不存在时，回退到后端的默认/当前使用配置。
     if (!profile && !llmPinned) profile = llmProfiles.find(item => item.is_default);
     if (profile) {
       llmSelectedProfileId = String(profile.id);
@@ -271,6 +434,7 @@ async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
         llmPinned = true;
       }
     } else if (preferred && !llmProfiles.some(item => String(item.id) === preferred)) {
+      // 之前选中的配置已从列表中消失，清空选中 ID 并提示未保存状态。
       llmSelectedProfileId = "";
     }
     llmProfileStatus(llmProfiles.length
@@ -287,11 +451,35 @@ async function loadLLMProfiles({ selectedId = null, button = null } = {}) {
   }
 }
 
+/**
+ * 渲染 LLM 配置区域（标签 #llmTag、提示 #llmHint 以及整个表单控件状态）。
+ * @param {object} state 全局 store 状态，使用 artex.connected 与 artex.llm：
+ *   llm = { configured, cached, provider, model, base_url, key_set, reasoning_effort, ... }。
+ * @returns {void}
+ * 渲染缓存：把 llm 对象、连接状态、钉住标志、选中 ID、所有忙碌/加载标志、配置列表摘要
+ *   序列化为 renderSignature，与上次相同则直接返回，避免高频刷新覆盖用户输入。
+ * 连接状态切换时重置 llmProfilesLoaded / llmProfilesAttempted，让重连后重新读取配置列表。
+ * 注意：用户未钉住且没有选中配置时，会用 store 中当前（或缓存）LLM 配置回填表单；
+ *   已钉住或已选中某配置时不会覆盖用户内容。
+ * 副作用：当已连接且尚未加载过配置列表时，自动触发一次 loadLLMProfiles()（不阻塞渲染）。
+ */
 function renderLLM(state) {
   const artex = state.artex || {};
   const llm = artex.llm || {};
   const connected = Boolean(artex.connected);
   const cached = llm.cached === true;
+  // 完整渲染签名：任何会影响本区域展示的状态变化都会触发重建/刷新。
+  const renderSignature = JSON.stringify([
+    llm, connected, llmPinned, llmSelectedProfileId, llmProfilesLoading,
+    llmSaving, llmTesting, llmProfilesLoaded, llmProfilesAttempted,
+    llmProfiles.map((profile) => [
+      profile.id, profile.name, profile.provider, profile.model,
+      profile.is_default, profile.key_set, profile.api_key_hint, profile.proxy_set,
+    ]),
+  ]);
+  if (renderSignature === lastLLMSignature) return;
+  lastLLMSignature = renderSignature;
+  // 连接状态发生变化（尤其是断开后重新连接）时，允许重新自动读取配置列表。
   if (connected !== lastLLMConnected) {
     lastLLMConnected = connected;
     llmProfilesLoaded = false;
@@ -304,6 +492,7 @@ function renderLLM(state) {
     badge("llmTag", cached ? "缓存配置" : "待连接", cached ? "warn" : "");
   }
 
+  // 仅在“未钉住 + 无选中配置”时用 store 的当前配置回填表单（只回填基础字段，不透出密钥）。
   if ((llm.configured || cached) && !llmPinned && !llmSelectedProfileId) {
     $("llmName").value = llm.model ? `${llm.provider || "LLM"} ${llm.model}` : "";
     $("llmModel").value = llm.model || "";
@@ -321,6 +510,7 @@ function renderLLM(state) {
     $("llmHint").innerHTML = cached
       ? `ARTEX 当前未连接，显示上次同步的配置：<code>${escapeHtml(llm.provider || "")} / ${escapeHtml(llm.model || "")}</code>。恢复连接后可管理配置。`
       : "等待 ARTEX 自动连接；连接后可管理多条模型配置。";
+    // 未连接时如果本地还保留着之前读到的配置列表，明确告知这是旧数据。
     if (llmProfiles.length) llmProfileStatus("ARTEX 未连接，显示上次读取的配置列表；连接后可切换。");
     renderLLMProfileControls(state);
     return;
@@ -331,9 +521,18 @@ function renderLLM(state) {
       `，思考：${escapeHtml(llm.reasoning_effort || "默认")}`
     : "配置保存在 ARTEX 的配置库；切换配置会立即应用。Base URL 可只填主机（如 <code>http://192.168.38.36</code>），会自动补 <code>/v1</code>。";
   renderLLMProfileControls(state);
+  // 已连接且本连接周期内尚未尝试读取配置列表时，自动加载一次；读取失败后因 attempted 为真不会死循环重试。
   if (!llmProfilesLoaded && !llmProfilesLoading && !llmProfilesAttempted) void loadLLMProfiles();
 }
 
+/**
+ * 从当前表单控件收集 POST /api/artex/llm/profiles 与 /test 所需的请求体。
+ * @returns {object} 字段包括 provider、model、base_url、api_key、reasoning_effort、thinking_type、
+ *   context_window_k、max_tokens、max_tokens_field、streaming、rate_per_second、rate_per_minute、
+ *   priority、session_header_key、pool_exclude、proxy。
+ * 约定：数值字段空值按 0；api_key 不 trim（保留用户原样输入，空串表示保留已存密钥）；
+ *   base_url/model/session_header_key/proxy 去除首尾空白。
+ */
 function llmPayload() {
   return {
     provider: $("llmProvider").value,
@@ -355,6 +554,12 @@ function llmPayload() {
   };
 }
 
+/**
+ * 切换到“新建 LLM 配置”状态：清空选中 ID 与表单，并填入合理的默认值。
+ * @returns {void}
+ * 默认值：provider=anthropic、reasoning_effort=medium、streaming=true、其余数值/文本为空或 0。
+ * 同时把 llmPinned 置真，防止随后的 store 刷新用旧配置覆盖空白表单。
+ */
 function newLLMProfile() {
   llmSelectedProfileId = "";
   llmPinned = true;
@@ -379,15 +584,26 @@ function newLLMProfile() {
   llmProfileStatus("新配置尚未保存。填写名称、模型和 API Key 后保存。");
 }
 
+/**
+ * 保存当前 LLM 配置表单：新建（id=0）或更新已有配置（id=选中的配置 ID）。
+ * @returns {Promise<void>}
+ * 校验：名称与模型名称必填；新建配置时 API Key 必填（已有配置可留空以沿用已存密钥）。
+ * 后端 API：POST /api/artex/llm/profiles，请求体为 llmPayload() 加上 id 与 name。
+ * 成功后清空密钥输入框、以返回的配置 ID 重新加载配置列表、toast 提示并 refresh() 全局状态；
+ * 注意保存不会自动切换“当前使用”的配置，需要用户另行点击“设为当前使用”。
+ * 副作用：保存期间 llmSaving 为真以禁用控件；结束后重新渲染 LLM 区域。
+ */
 async function saveLLM() {
   if (llmSaving || llmTesting) return;
   const payload = llmPayload();
+  // id=0 约定表示新建；llmSelectedProfileId 为空（新配置状态）时即发送 0。
   payload.id = llmSelectedProfileId ? Number(llmSelectedProfileId) : 0;
   payload.name = $("llmName").value.trim();
   if (!payload.name || !payload.model) {
     toast("请填写配置名称和模型名称。");
     return;
   }
+  // 新建配置没有可沿用的已存密钥，必须显式提供 API Key。
   if (!payload.id && !payload.api_key.trim()) {
     toast("新配置需要填写 API Key。");
     return;
@@ -397,6 +613,7 @@ async function saveLLM() {
   try {
     const result = await api("/api/artex/llm/profiles", { method: "POST", body: JSON.stringify(payload) });
     $("llmKey").value = "";
+    // 保存后按返回的配置 ID 重新读取列表，确保表单与后端的新配置（含生成的 id/掩码提示）一致。
     await loadLLMProfiles({ selectedId: result.id });
     toast("LLM 配置已保存；可通过配置列表切换", true);
     await refresh();
@@ -409,6 +626,13 @@ async function saveLLM() {
   }
 }
 
+/**
+ * 将当前选中的已保存 LLM 配置设为 ARTEX 正在使用的配置。
+ * @returns {Promise<void>}
+ * 前置条件：存在选中配置、它不是默认/当前配置、且已保存密钥（key_set 为真），否则直接返回。
+ * 后端 API：POST /api/artex/llm/profiles/active，请求体 { id: Number(profile.id) }。
+ * 成功后重新加载配置列表（保留选中 ID）、refresh() 全局状态并提示已切换。
+ */
 async function activateLLMProfile() {
   if (llmSaving || llmTesting) return;
   const profile = selectedLLMProfile();
@@ -432,6 +656,14 @@ async function activateLLMProfile() {
   }
 }
 
+/**
+ * 使用当前表单内容测试 LLM 连接/调用是否可用（不会保存配置）。
+ * @returns {Promise<void>}
+ * 校验：表单 API Key 为空时，必须选中了已保存密钥的配置（此时把 profile_id 发给后端，
+ * 后端可用已存密钥补全），否则提示需要填写 API Key。
+ * 后端 API：POST /api/artex/llm/test，请求体为 llmPayload()（有选中配置时附加 profile_id）。
+ * 结果判定：只有 ok !== false、success !== false 且无 error 字段才算通过，其余视为失败并展示原因。
+ */
 async function testLLM() {
   if (llmSaving || llmTesting) return;
   const payload = llmPayload();
@@ -440,6 +672,7 @@ async function testLLM() {
     toast("请填写 API Key，或选择已保存密钥的配置。");
     return;
   }
+  // 选中了已有配置时附带 profile_id，让后端在 api_key 留空时改用该配置已保存的密钥进行测试。
   if (profile) payload.profile_id = Number(profile.id);
   llmTesting = true;
   const restoreButton = buttonBusy($("llmTest"), "测试中…");
@@ -459,6 +692,12 @@ async function testLLM() {
   }
 }
 
+/**
+ * 设置页面统一渲染入口：依次刷新 ARTEX 连接状态、靶场列表、LLM 配置区域。
+ * @param {object} state 全局 store 状态；为空（尚未就绪）时直接跳过。
+ * @returns {void}
+ * 各子区域的签名缓存由对应 render 函数自行维护，因此重复调用开销很小。
+ */
 function render(state) {
   if (!state) return;
   renderAuth(state);
@@ -466,6 +705,16 @@ function render(state) {
   renderLLM(state);
 }
 
+/**
+ * 设置页面初始化：一次性绑定 LLM 区域的按钮、下拉框及“表单被编辑即钉住”的监听。
+ * 由前端入口在启动时调用一次。
+ * @returns {void}
+ * 事件绑定说明：
+ *  - 保存/测试/设为当前/新建/重载按钮直接绑定对应处理函数；
+ *  - 配置下拉框：选中非空 ID 载入该配置，选回空项则切到“新建配置”；
+ *  - 文本/数值输入监听通过 document 上的事件委托注册，命中对应字段 ID 时将 llmPinned 置真，
+ *    同样地，下拉/复选框字段通过 change 事件置真。这样无需给每个字段单独绑定闭包。
+ */
 export function init() {
   $("llmSave").addEventListener("click", saveLLM);
   $("llmTest").addEventListener("click", testLLM);
@@ -476,12 +725,14 @@ export function init() {
     if (event.currentTarget.value) selectLLMProfile(event.currentTarget.value);
     else newLLMProfile();
   });
+  // 文本/数字输入字段：任意一次 input 事件都表示用户开始编辑，需要钉住表单。
   for (const field of ["llmName", "llmModel", "llmBase", "llmKey", "llmContextWindow", "llmMaxTokens",
     "llmRatePerSecond", "llmRatePerMinute", "llmPriority", "llmSessionHeaderKey", "llmProxy"]) {
     document.addEventListener("input", (event) => {
       if (event.target?.id === field) llmPinned = true;
     });
   }
+  // 下拉框与复选框字段：使用 change 事件判断用户修改并钉住表单。
   for (const field of ["llmProvider", "llmEffort", "llmThinking", "llmMaxTokensField", "llmStreaming", "llmPoolExclude"]) {
     document.addEventListener("change", (event) => {
       if (event.target?.id === field) llmPinned = true;
@@ -489,10 +740,19 @@ export function init() {
   }
 }
 
+/**
+ * 路由进入设置页面时调用：立即用当前 store 状态渲染一次。
+ * @returns {void}
+ */
 export function onShow() {
   render(stateData());
 }
 
+/**
+ * 全局 store 状态更新时调用：根据最新状态重新渲染页面（内部按签名缓存按需更新）。
+ * @param {object} state 最新的全局 store 状态。
+ * @returns {void}
+ */
 export function onState(state) {
   render(state);
 }

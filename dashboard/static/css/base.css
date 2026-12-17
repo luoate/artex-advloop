@@ -1,204 +1,464 @@
+/*
+ * 文件：dashboard/static/css/base.css
+ * 职责：ARTEX 控制台的全局设计令牌、基础重置、应用壳层（侧栏/页头/主内容）、通用表单与按钮、
+ *       数据展示块（统计、键值、日志、表格、标签）、筛选与分页组件、Toast、靶场列表以及响应式与可访问性规则。
+ * 约定：
+ * 1. :root 中的 CSS 自定义属性是全局设计令牌，pages.css 与 review.css 均复用这里的颜色、字体与圆角；
+ * 2. 颜色令牌成对提供主色与 soft/line 变体，用于状态标签、提示块和按钮的边框/背景/前景三件套；
+ * 3. 响应式断点集中在文末；触屏与减弱动效偏好分别通过 pointer: coarse 与 prefers-reduced-motion 处理。
+ */
+
+/* ==================== 设计令牌（Design Tokens） ==================== */
+/* 所有页面的颜色、字体、圆角与焦点环都从 :root 读取，修改主题时只需调整这里的变量。 */
 :root {
+  /* 强制浅色配色方案，避免系统深色模式自动反转原生控件与滚动条。 */
   color-scheme: light;
-  --bg: #f4f7fc;
+  /* 页面背景与次级背景：--bg 用于 body/滚动区域，--bg-raised 用于表格悬停与内容块。 */
+  --bg: #f1f5fb;
+  --bg-raised: #f8fbff;
+  /* 面板与面板头部背景：--panel 为纯白卡片，--panel-2 为浅蓝灰标题条/内嵌块。 */
   --panel: #ffffff;
-  --panel-2: #edf2fb;
-  --line: #dae4f1;
-  --line-soft: #e9eef7;
-  --text: #16233b;
-  --muted: #51647d;
-  --accent: #2452b5;
-  --accent-soft: #e9f0ff;
-  --ok: #2f7d4f;
-  --warn: #a06a12;
-  --bad: #b23b3b;
-  --rail: #182a49;
-  --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --panel-2: #f3f7fe;
+  /* 边框层级：--line 用于卡片/输入框主边框，--line-soft 用于内部分隔线与行分隔。 */
+  --line: #d3ddec;
+  --line-soft: #e5edf8;
+  /* 文本层级：--text 为主文本，--muted 为说明、标签与次要信息。 */
+  --text: #17263f;
+  --muted: #5b6b82;
+  /* 品牌强调色：--accent 用于主按钮/链接，--accent-strong 用于悬停/按下，soft/line 用于浅底与边框。 */
+  --accent: #2559c9;
+  --accent-strong: #1a429d;
+  --accent-soft: #e8f0ff;
+  --accent-line: #b3c8f3;
+  /* 成功状态（绿色系）：用于“已连接/运行/成功”等正向语义标签与提示。 */
+  --ok: #1d7a50;
+  --ok-soft: #e9f6ef;
+  --ok-line: #b9dcc9;
+  /* 警告状态（琥珀色系）：用于“部分运行/注意”等软警告语义。 */
+  --warn: #94600f;
+  --warn-soft: #fbf4e6;
+  --warn-line: #ecd8b3;
+  /* 错误/危险状态（红色系）：用于失败、阻断、危险按钮与错误提示。 */
+  --bad: #b03a32;
+  --bad-soft: #fbf0ef;
+  --bad-line: #e7c5c1;
+  /* 信号色（橙棕色系）：专门高亮请求参数值/Payload，与错误红区分开，避免误读为报错。 */
+  --signal: #a35a12;
+  --signal-soft: #fbf1e4;
+  --signal-line: #edd8bf;
+  /* 命中标记背景：用于 SQL 对比中高亮发生变化的关键片段。 */
+  --mark: #ffe2b8;
+  /* 深色侧栏（Rail）色系：背景由深到浅、边框、主文字与次要文字。 */
+  --rail: #12264a;
+  --rail-2: #1d3b69;
+  --rail-line: #2b4a78;
+  --rail-text: #dbe7fa;
+  --rail-muted: #91a8cb;
+  /* 字体族：--sans 正文，--display 标题/数字展示，--mono 代码、ID、报文与等宽数值。 */
+  --sans: "Segoe UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --display: "Bahnschrift", "DIN Alternate", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, "SFMono-Regular", monospace;
+  /* 统一圆角：卡片/面板使用 --radius，输入框/按钮/小标签使用 --radius-sm。 */
+  --radius: 8px;
+  --radius-sm: 6px;
+  /* 键盘焦点环：输入控件聚焦时叠加在边框外侧的 3px 半透明蓝色光晕。 */
+  --ring: 0 0 0 3px rgba(37, 89, 201, .17);
 }
 
-* { box-sizing: border-box; }
+/* ==================== 基础重置与可访问性 ==================== */
+/* hidden 属性优先级最高：即使组件自身设置了 display（如 flex/grid），隐藏时也强制不占布局。 */
+[hidden] { display: none !important; }
+/* 所有元素使用 border-box 盒模型；滚动条采用细样式，并让滚动条颜色跟随主边框令牌。 */
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+/* 预留滚动条槽位，避免页面内容在出现/消失滚动条时横向抖动；禁用 iOS 自动放大字体。 */
+html { scrollbar-gutter: stable; -webkit-text-size-adjust: 100%; }
+/* 页面默认背景与文字颜色，跟随全局令牌。 */
 html, body { margin: 0; background: var(--bg); color: var(--text); }
+/* 正文排版：13px 基准字号、1.55 行高；开启字体抗锯齿与等宽数字，便于表格数字对齐。 */
 body {
-  font: 13px/1.55 ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font: 13px/1.55 var(--sans);
   -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+  -webkit-tap-highlight-color: rgba(37, 89, 201, .16);
 }
-a { color: var(--accent); }
+/* 交互控件取消双击缩放延迟，提升移动端点按响应速度。 */
+a, button, summary, input, select, textarea { touch-action: manipulation; }
+/* 精确指针设备（鼠标/触控板）禁用页面级过度滚动回弹，避免面板内滚动带动整页。 */
+@media (pointer: fine) {
+  html { overscroll-behavior: none; }
+}
+/* 标题锚点滚动时预留顶部间距，避免吸顶或紧贴视口；balance 让多行标题换行更均匀。 */
+h1, h2, h3 { scroll-margin-top: 16px; text-wrap: balance; }
+/* 链接默认使用强调色且无下划线，悬停时显示下划线反馈。 */
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+/* 键盘焦点可见样式：链接与 details/summary 使用 2px 实线轮廓并外移 2px。 */
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* 文本选区使用浅蓝底与深蓝字，保持品牌一致并保证对比度。 */
+::selection { background: var(--accent-soft); color: var(--accent-strong); }
 
-.workspace { display: grid; grid-template-columns: 176px minmax(0, 1fr); min-height: 100vh; }
-.sidebar { padding: 24px 13px; background: var(--rail); color: #eef4ff; }
-.sidebar-brand { display: flex; align-items: center; gap: 9px; margin: 0 5px 26px; white-space: nowrap; font-weight: 650; }
+/* 跳转主内容链接：视觉上藏在视口上方，键盘聚焦时滑入左上角，是屏幕阅读器/键盘用户绕过导航的快捷入口。 */
+.skip-link {
+  position: fixed; top: 10px; left: 10px; z-index: 100; transform: translateY(-160%);
+  padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius-sm);
+  background: var(--panel); color: var(--accent-strong); font-weight: 600;
+  transition: transform .15s ease;
+}
+.skip-link:focus { transform: translateY(0); outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ==================== 应用壳层（Shell） ==================== */
+/* 两栏网格：左栏固定 202px 侧导航，右栏 minmax(0,1fr) 吸收剩余宽度并防止子元素撑破布局。 */
+.workspace { display: grid; grid-template-columns: 202px minmax(0, 1fr); min-height: 100vh; }
+/* 深色侧栏：纵向 flex 排列品牌与导航；右侧深色描边强化与浅色主区的分界。 */
+.sidebar {
+  display: flex; flex-direction: column;
+  padding: 20px 13px 24px; background: var(--rail); color: var(--rail-text);
+  border-right: 1px solid #0c1b35;
+}
+/* 品牌行：字母徽标 + 产品名，单行不换行。 */
+.sidebar-brand {
+  display: flex; align-items: center; gap: 9px; margin: 0 5px 24px;
+  color: #f3f8ff; font: 600 15px/1 var(--display); letter-spacing: .02em; white-space: nowrap;
+}
+/* 品牌徽标：28px 方形圆角底，浅蓝底深蓝字，用 grid 居中字母。 */
 .sidebar-brand span {
-  display: grid; place-items: center; width: 27px; height: 27px;
-  border-radius: 8px; background: #456dd2; color: #fff; font-size: 16px;
+  display: grid; place-items: center; width: 28px; height: 28px;
+  border-radius: 5px; background: #e6efff; color: #14315d;
+  font: 700 15px/1 var(--display);
 }
-.sidebar nav { display: grid; gap: 5px; }
-.nav-group-label { margin: 4px 9px 2px; color: #91a5c7; font-size: 10px; font-weight: 650; letter-spacing: .12em; }
-.nav-group-spaced { margin-top: 17px; }
-.sidebar button { min-height: 40px; border: 0; text-align: left; color: #c0d0ed; background: transparent; }
-.sidebar button[aria-current="page"], .sidebar button:hover:not(:disabled) { color: #fff; background: #2c4371; }
-.sidebar button:focus-visible { outline: 2px solid #bed1ff; outline-offset: 2px; }
-.wrap { width: 100%; min-width: 0; max-width: 1320px; margin: 0 auto; padding: 22px 24px 48px; }
+/* 侧栏导航：纵向网格排列按钮；桌面端粘性定位，滚动长页面时仍可切换视图。 */
+.sidebar nav { display: grid; gap: 2px; position: sticky; top: 18px; }
+/* 导航分组标题（“实验”“系统”）：小号低对比度文字，仅作视觉分组。 */
+.nav-group-label {
+  margin: 15px 10px 4px; color: var(--rail-muted);
+  font-size: 11px; font-weight: 600;
+}
+.nav-group-label:first-child { margin-top: 0; }
+/* 侧栏导航按钮：透明背景、左对齐文本；最小高度 34px 保证点击热区。 */
+.sidebar button {
+  min-height: 34px; padding: 6px 11px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--rail-text); font-size: 13px; text-align: left;
+}
+/* 悬停态：禁用状态下不响应；背景提亮到 rail-2 同色系。 */
+.sidebar button:hover:not(:disabled) { background: #1d3e6f; color: #fff; border-color: transparent; }
+/* 当前页高亮：使用 aria-current="page" 作为语义选择器，左侧内阴影模拟选中指示条。 */
+.sidebar button[aria-current="page"] {
+  background: var(--rail-2); color: #fff; box-shadow: inset 2px 0 0 #83b1ff;
+}
+/* 深色背景上的键盘焦点轮廓需要较亮颜色才能保持对比度。 */
+.sidebar button:focus-visible { outline: 2px solid #bcd4ff; outline-offset: 2px; }
 
+/* 主内容容器：最大宽度 1400px 居中；左右 padding 使用 max() 兼顾安全区（刘海屏横屏）。 */
+.wrap {
+  width: 100%; min-width: 0; max-width: 1400px; margin: 0 auto;
+  padding: 22px max(26px, env(safe-area-inset-right)) 52px max(26px, env(safe-area-inset-left));
+}
+/* 跳过链接目标 #main 的滚动留白。 */
+#main { scroll-margin-top: 12px; }
+
+/* 全局页头：标题区与工具区两端对齐，空间不足时换行。 */
 header {
   display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
   padding-bottom: 14px; border-bottom: 1px solid var(--line); margin-bottom: 18px;
 }
-.header-tools { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; flex-wrap: wrap; }
-.global-campaign-picker { padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
-.global-campaign-picker label { display: flex; align-items: center; gap: 8px; margin: 0; white-space: nowrap; }
-.global-campaign-picker select { width: min(310px, 34vw); min-height: 32px; padding: 5px 8px; background: var(--bg); }
-.brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .01em; }
-.brand p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
-.pills { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 产品标题使用紧凑的 display 字体。 */
+.brand h1 { margin: 0; font: 600 18px/1.2 var(--display); letter-spacing: .01em; }
+.brand p { margin: 5px 0 0; color: var(--muted); font-size: 11.5px; }
+/* 状态时间戳左侧分隔线，与前面的“北京时间 UTC+8”文案区分。 */
+#statusStamp { padding-left: 9px; margin-left: 9px; border-left: 1px solid var(--line); }
+/* 刷新失败状态：时间戳转红加粗，配合“重试”按钮提示用户状态已过期。 */
+#statusStamp.stale { color: var(--bad); font-weight: 600; }
+/* 页头右侧工具区：右对齐并允许换行，min-width: 0 让子项在窄屏可收缩。 */
+.header-tools { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; flex-wrap: wrap; }
+
+/* 归档选择器通用布局：label 与按钮底部对齐，select 可随宽度收缩。 */
+.archive-picker { display: flex; align-items: end; gap: 8px; max-width: 100%; min-width: 0; }
+.archive-picker label { min-width: 0; flex: 1; margin: 0; }
+.archive-picker select { min-width: 0; width: 100%; max-width: 460px; }
+.archive-picker button { white-space: nowrap; padding-inline: 10px; color: var(--accent); }
+/* 全局实验选择器外框：白底描边容器，标签与下拉框在同一行。 */
+.global-campaign-picker {
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel);
+}
+.global-campaign-picker label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+/* 下拉框弹性宽度：优先 220px，最大 310px 或视口 34%，避免挤占右侧状态徽标。 */
+.global-campaign-picker select { flex: 1 1 220px; width: min(310px, 34vw); max-width: 310px; min-height: 30px; padding: 4px 8px; background: var(--panel-2); }
+
+/* 环境状态徽标组：ARTEX/LLM/靶场/网关，自动换行。 */
+.pills { display: flex; gap: 6px; flex-wrap: wrap; }
+/* 单个徽标：小圆点 + 名称 + 加粗值，白底描边，不换行。 */
 .pill {
-  display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
-  border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 4px 9px;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--panel);
   color: var(--muted); font-size: 11px; white-space: nowrap;
 }
-.pill b { color: var(--text); font-weight: 500; }
+.pill b { color: var(--text); font-family: var(--display); font-size: 11.5px; font-weight: 600; }
+/* 状态圆点：默认中性灰，ok/warn/bad 三个修饰类分别映射成功、警告、错误颜色。 */
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .dot.ok { background: var(--ok); }
 .dot.warn { background: var(--warn); }
 .dot.bad { background: var(--bad); }
 
+/* ==================== 页面标题区 ==================== */
+/* 每个页面顶部的标题行：左标题/说明，右操作按钮，底部对齐，窄屏换行。 */
 .page-heading {
-  display: flex; justify-content: space-between; align-items: end;
-  flex-wrap: wrap; gap: 10px 16px; margin-bottom: 14px;
+  display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap;
+  gap: 10px 16px; margin-bottom: 15px;
 }
-.page-heading h2 { margin: 0; font-size: 28px; font-weight: 680; letter-spacing: -.035em; }
+.page-heading h2 { margin: 0; font: 600 26px/1.15 var(--display); letter-spacing: 0; }
+/* 标题区内嵌表单下拉（如筛选/选择）占满可用宽度并省略过长文本。 */
 .page-heading label { min-width: min(220px, 100%); max-width: 100%; margin: 0; }
-.page-heading select { display: block; margin-top: 3px; background: var(--panel); text-overflow: ellipsis; }
+.page-heading select { display: block; margin-top: 4px; background: var(--panel); text-overflow: ellipsis; }
+/* 页面副标题说明：限制 78ch 提升长文可读性，pretty 减少孤行。 */
+.page-sub { margin: 5px 0 0; color: var(--muted); font-size: 12.5px; max-width: 78ch; text-wrap: pretty; }
+/* 运行提示条：未隐藏时用警告色加粗，提醒当前轮次的特殊状态。 */
+.run-notice:not([hidden]) { color: var(--warn); font-weight: 600; }
 
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
-.panel + .panel { margin-top: 18px; }
+/* ==================== 面板（Panels） ==================== */
+/* 通用卡片：白底、1px 边框、8px 圆角；min-width: 0 防止作为 grid/flex 子项被长内容撑开。 */
+.panel {
+  min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+}
+/* 相邻同级面板的纵向间距（嵌套面板不触发，因为使用相邻兄弟选择器）。 */
+.panel + .panel { margin-top: 16px; }
+/* 面板标题条：浅蓝灰底、上下圆角与内容区分隔线；标题与右侧操作/标签两端对齐。 */
 .panel-h {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 12px 14px; border-bottom: 1px solid var(--line-soft);
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  min-height: 44px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+  background: var(--panel-2); border-radius: var(--radius) var(--radius) 0 0;
 }
-.panel-h h2 {
-  margin: 0; font-size: 12px; font-weight: 600; letter-spacing: .08em;
-  text-transform: uppercase; color: var(--muted);
+.panel-h h2, .panel-h h3, .panel-title h3 {
+  margin: 0; color: var(--text); font: 600 14px/1.3 var(--display); letter-spacing: 0; text-transform: none;
 }
-.panel-h h3 { margin: 0; font-size: 14px; }
+/* 面板标题组：标题与状态标签水平排列，允许收缩。 */
+.panel-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+/* 面板主体内边距。 */
 .panel-b { padding: 14px; }
 
-.grid { display: grid; grid-template-columns: minmax(265px, .95fr) minmax(0, 1.5fr); gap: 18px; align-items: start; }
-.grid > div { min-width: 0; }
-
-label { display: block; font-size: 11px; color: var(--muted); margin: 0 0 5px; letter-spacing: .02em; }
+/* ==================== 表单控件（Forms） ==================== */
+/* 表单标签：块级、浅色小字，默认底部 5px 间距。 */
+label { display: block; margin: 0 0 5px; color: var(--muted); font-size: 11.5px; }
+/* 输入框/下拉/文本域统一外观：32px 最小高度、6px 圆角、继承字体并统一字号。 */
 input, select, textarea {
-  width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line);
-  border-radius: 7px; padding: 8px 10px; font: inherit; font-size: 12.5px;
+  width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--panel); color: var(--text);
+  font: inherit; font-size: 12.5px;
 }
-input:focus, select:focus, textarea:focus {
-  outline: none; border-color: #7096e8; box-shadow: 0 0 0 3px #2452b51a;
+/* 下拉箭头区域预留右侧空间。 */
+select { padding-right: 26px; }
+/* 占位符颜色与不透明度：固定为足够对比度的灰蓝色，避免浏览器默认过淡。 */
+input::placeholder, textarea::placeholder { color: #71819a; opacity: 1; }
+/* 悬停时边框加深，提供可交互反馈。 */
+input:hover, select:hover, textarea:hover { border-color: #b4c8e8; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+/* 键盘焦点样式：移除浏览器默认 outline，改为强调色边框 + 半透明焦点环。 */
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: none; border-color: var(--accent); box-shadow: var(--ring);
 }
-textarea { resize: vertical; min-height: 64px; }
+/* 文本域默认高度 70px，仅允许纵向拉伸，避免破坏布局。 */
+textarea { min-height: 70px; resize: vertical; }
+/* 复选/单选框不占满整行，使用强调色绘制选中态。 */
+input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; accent-color: var(--accent); }
+/* 两列表单行：子 div 等宽分配，min-width: 0 允许内部长文本换行。 */
 .row { display: flex; gap: 10px; }
 .row > div { flex: 1; min-width: 0; }
-.field { margin-bottom: 11px; }
+/* 单个字段容器与通用两列网格布局。 */
+.field { margin-bottom: 12px; }
+.grid { display: grid; grid-template-columns: minmax(265px, .95fr) minmax(0, 1.5fr); gap: 16px; align-items: start; }
+.grid > div { min-width: 0; }
 
+/* ==================== 按钮（Buttons） ==================== */
+/* 默认按钮：白底描边、32px 最小高度、6px 圆角；weight 500 让中文按钮文字更清晰。 */
 button {
-  font: inherit; font-size: 12.5px; padding: 8px 14px; border-radius: 7px; cursor: pointer;
-  border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  min-height: 32px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--panel); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 500;
+  cursor: pointer;
 }
-button:hover:not(:disabled) { border-color: #a9bbe0; background-color: var(--accent-soft); }
+/* 悬停态：浅蓝底 + 强调色文字与边框；禁用按钮不触发。 */
+button:hover:not(:disabled) { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-strong); }
+/* 禁用态：降低不透明度并使用 not-allowed 光标，明确表达不可操作。 */
 button:disabled { opacity: .45; cursor: not-allowed; }
+/* 按下反馈：普通按钮保持浅蓝底，主按钮加深到 accent-strong。 */
+button:active:not(:disabled) { background: var(--accent-soft); }
+button.primary:active:not(:disabled) { background: var(--accent-strong); }
+/* 键盘焦点：2px 强调色轮廓外移 2px，不改变尺寸。 */
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* 主按钮：实心强调色底、白字加粗。 */
+button.primary { border-color: var(--accent); background: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover:not(:disabled) { border-color: var(--accent-strong); background: var(--accent-strong); color: #fff; }
+/* 危险按钮（如“停止当前实验”）：白底红字红边，悬停时浅红底。 */
+button.danger { border-color: var(--bad-line); background: var(--panel); color: var(--bad); }
+button.danger:hover:not(:disabled) { border-color: #d9a9a4; background: var(--bad-soft); color: var(--bad); }
+/* 加载中按钮：由 dom.js 的 buttonBusy 添加 is-loading 类，禁用但保持满不透明度，光标显示进度。 */
 button.is-loading,
-button.is-loading:disabled { display: inline-flex; align-items: center; justify-content: center; gap: 8px; opacity: 1; cursor: progress; }
+button.is-loading:disabled {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  opacity: 1; cursor: progress;
+}
+/* 通用 CSS 旋转指示器：通过 ::before 伪元素绘制缺口圆环，适用于加载按钮、消息、表格行与启动进度条。 */
 button.is-loading::before,
 .loading-message::before,
 .loading-row::before,
 .operation-progress::before {
-  content: ""; display: inline-block; flex: 0 0 13px; width: 13px; height: 13px; vertical-align: -2px;
+  content: ""; display: inline-block; flex: 0 0 12px; width: 12px; height: 12px; vertical-align: -2px;
   border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
   animation: ui-spin .75s linear infinite;
 }
 .loading-message { display: inline-flex; align-items: center; gap: 8px; }
 .loading-row { color: var(--muted); }
 .loading-row::before { margin-right: 8px; }
-.operation-progress {
-  display: flex; align-items: center; gap: 10px; margin: 12px 0 0; padding: 11px 12px;
-  border: 1px solid #cbd9f2; border-radius: 8px; background: #f3f7ff; color: #274778;
-  animation: status-in .18s ease-out;
-}
-.operation-progress[hidden] { display: none; }
-.operation-progress.error { border-color: #e7c9c9; background: #fff7f7; color: var(--bad); }
+/* 旋转动画：只旋转 transform，避免触发布局重排。 */
 @keyframes ui-spin { to { transform: rotate(360deg); } }
-@keyframes status-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+/* 减弱动效偏好：关闭旋转、进度条入场动画与跳转链接位移动画，满足前庭敏感用户需求。 */
 @media (prefers-reduced-motion: reduce) {
   button.is-loading::before, .loading-message::before, .loading-row::before, .operation-progress::before { animation: none; }
   .operation-progress { animation: none; }
+  .skip-link { transition: none; }
 }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-button.primary:hover:not(:disabled) { background: #1c4090; border-color: #1c4090; }
-button.danger { color: var(--bad); border-color: #e7c9c9; background: #fff; }
-button.danger:hover:not(:disabled) { background: #fdf2f2; border-color: #dcaeae; }
-button:focus-visible { outline: 2px solid #6a8cdb; outline-offset: 2px; }
-.actions { display: flex; gap: 8px; margin-top: 12px; }
-.hint { margin-top: 8px; color: var(--muted); font-size: 11px; }
-.hint code { color: #4a453f; font-family: var(--mono); }
+/* 操作进度条：用于启动实验等异步操作的反馈，浅蓝底 + 旋转指示器；error 修饰类切换为错误配色。 */
+.operation-progress {
+  display: flex; align-items: center; gap: 10px; margin: 12px 0 0; padding: 10px 12px;
+  border: 1px solid var(--accent-line); border-radius: var(--radius-sm);
+  background: var(--accent-soft); color: var(--accent-strong);
+  animation: status-in .18s ease-out;
+}
+.operation-progress[hidden] { display: none; }
+.operation-progress.error { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
+/* 进度条出现动画：轻微下移+淡入，仅提供空间过渡提示。 */
+@keyframes status-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+/* 操作按钮组：水平排列、自动换行。 */
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+/* 表格内文字链接按钮：去除按钮外观，只保留强调色链接文本与悬停下划线。 */
+.table-link {
+  min-height: 0; padding: 2px 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--accent); font: inherit; font-weight: 500; text-decoration: none;
+}
+.table-link:hover:not(:disabled) { background: transparent; color: var(--accent-strong); text-decoration: underline; }
+/* 辅助提示文本：小号浅色、限制行宽与换行平衡。 */
+.hint { margin-top: 8px; color: var(--muted); font-size: 11.5px; line-height: 1.55; text-wrap: pretty; }
+.hint code { color: var(--text); font-family: var(--mono); }
+/* 错误文本语义色。 */
+.text-error { color: var(--bad); }
 
+/* ==================== 数据展示块（Data Blocks） ==================== */
+/* 四列统计网格：通过 1px 间隙露出底色形成分隔线，外层 overflow: hidden 保持圆角。 */
 .stats {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px;
-  background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  background: var(--line); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden;
 }
-.stat { background: var(--panel); padding: 14px 15px; min-width: 0; }
-.stat .k { color: var(--muted); font-size: 10.5px; letter-spacing: .07em; text-transform: uppercase; }
-.stat .v { margin-top: 4px; font-family: var(--mono); font-size: 22px; font-variant-numeric: tabular-nums; }
-.stat .s { margin-top: 2px; color: var(--muted); font-size: 11px; }
+/* 单个统计瓦片：白底内边距；k 为指标名，v 为等宽大数字，s 为补充说明。 */
+.stat { min-width: 0; padding: 13px 14px; background: var(--panel); }
+.stat .k { color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0; text-transform: none; }
+.stat .v { margin-top: 5px; font: 600 21px/1.3 var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.stat .s { margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
 
-.kv { display: grid; grid-template-columns: 96px 1fr; gap: 6px 12px; font-size: 12.5px; }
+/* 键值对列表：左侧 96px 标签列，右侧自适应值列；dd 使用等宽字体并允许任意位置换行。 */
+.kv { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12.5px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 
+/* 深色日志查看器：固定高度可滚动，保留换行；overscroll-behavior 防止滚动传递到外层页面。 */
 .log {
-  height: 132px; padding: 10px; overflow-y: auto; white-space: pre-wrap;
-  background: #faf8f4; border: 1px solid var(--line-soft); border-radius: 7px;
-  color: #5a544c; font-family: var(--mono); font-size: 11.5px;
+  height: 140px; padding: 10px 12px; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap;
+  border: 1px solid #0a1a34; border-radius: var(--radius-sm);
+  background: #0f2342; color: #d8e6ff;
+  font: 11px/1.55 var(--mono);
 }
 .log div { padding: 1px 0; }
 
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+/* ==================== 表格（Tables） ==================== */
+/* 表格基础：占满容器宽度、合并边框、12.5px 字号；外层通常由 .table-scroll 包裹以支持横向滚动。 */
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+/* 表头：浅蓝灰底、底部主边框、小号加粗次要文字，不换行以保持列头完整。 */
 th {
-  padding: 9px 10px; border-bottom: 1px solid var(--line); color: var(--muted);
-  font-size: 10.5px; font-weight: 500; letter-spacing: .06em; text-align: left;
-  text-transform: uppercase; white-space: nowrap;
+  padding: 9px 12px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+  color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0;
+  text-align: left; text-transform: none; white-space: nowrap;
 }
-td { padding: 8px 10px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
-tr:last-child td { border-bottom: none; }
+/* 单元格：行分隔使用更浅的 line-soft，垂直居中。 */
+td { padding: 9px 12px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+/* 最后一行去除底边框，避免与面板/分页器的顶部边框叠加出现双线。 */
+tbody tr:last-child td { border-bottom: none; }
+/* 等宽数值列：ID、计数、时间等使用等宽字体与等宽数字。 */
 td.mono, th.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+/* URL 列：限制宽度并单行省略，完整 URL 通常通过 title 或详情查看。 */
 td.url {
   max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: #4a453f; font-family: var(--mono); font-size: 11.5px;
+  color: var(--text); font-family: var(--mono); font-size: 11.5px;
 }
-tbody tr:hover td { background: #faf8f4; }
-.table-scroll { overflow-x: auto; }
+/* 行悬停高亮，帮助用户在宽表格中跟踪当前行。 */
+tbody tr:hover td { background: var(--bg-raised); }
+/* 表格横向滚动容器：隔离横向过度滚动，避免触发浏览器返回手势。 */
+.table-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
 
+/* 语义标签（Tag）：默认中性灰蓝；ok/bad/warn 修饰类分别提供成功、错误、警告三套浅底描边配色。 */
 .tag {
-  display: inline-block; padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px;
-  background: #fcfbf9; color: var(--muted); font-size: 10.5px; letter-spacing: .02em; white-space: nowrap;
+  display: inline-flex; align-items: center; min-height: 20px; padding: 1px 6px;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--panel-2);
+  color: var(--muted); font-size: 11px; font-weight: 500; line-height: 1.4;
+  letter-spacing: 0; white-space: nowrap;
 }
-.tag.ok { color: var(--ok); border-color: #bfdccb; background: #f1f9f4; }
-.tag.bad { color: var(--bad); border-color: #e7c9c9; background: #fdf3f3; }
-.tag.warn { color: var(--warn); border-color: #ecd9b5; background: #fdf8ee; }
+.tag.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
+.tag.bad { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
+.tag.warn { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
 .muted { color: var(--muted); }
-.empty { padding: 18px 4px; color: var(--muted); font-size: 12px; text-align: center; }
+/* 空状态/占位行：居中浅色小字，常配合 colspan 占满整行。 */
+.empty { padding: 20px 6px; color: var(--muted); font-size: 12px; text-align: center; }
 
-.table-link {
-  padding: 2px 4px; border: 0; background: transparent; color: var(--accent);
-  font: inherit; text-decoration: underline; text-underline-offset: 2px;
+/* ==================== 共享筛选与分页组件 ==================== */
+/* 筛选工具条：左侧状态筛选组、右侧搜索工具，自动换行。 */
+.sample-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 11px 14px;
 }
+.sample-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+/* 状态筛选按钮：带数量角标 n，以 aria-pressed="true" 表达当前选中项（而非仅靠颜色）。 */
+.workspace .sample-filter {
+  min-height: 28px; padding: 4px 10px; border-radius: var(--radius-sm);
+  background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 500;
+}
+.workspace .sample-filter:hover:not(:disabled) { color: var(--accent-strong); }
+.workspace .sample-filter .n {
+  margin-left: 5px; color: inherit; font-family: var(--mono); font-variant-numeric: tabular-nums;
+}
+.workspace .sample-filter[aria-pressed="true"] {
+  border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-strong);
+}
+/* 搜索工具组：靠右对齐（margin-left: auto），窄屏时占满整行。 */
+.search-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; margin-left: auto; }
+.search-tools select { width: auto; max-width: 200px; }
+.search-tools input[type="search"] { width: 210px; }
+/* “仅含 Payload/仅显示有参数值”复选开关：label 内联排列，整块可点击。 */
+.search-tools .payload-toggle {
+  display: inline-flex; align-items: center; gap: 5px; margin: 0;
+  color: var(--muted); font-size: 12px; white-space: nowrap; cursor: pointer;
+}
+.payload-toggle input { margin: 0; }
+/* 分页器：左右两端分别为统计信息与按钮组，顶部浅分隔线。 */
+.pager {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 14px; padding: 10px 14px; border-top: 1px solid var(--line-soft);
+}
+.pager-info { color: var(--muted); font-size: 11.5px; }
+.pager-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pager-actions button { min-height: 28px; padding: 4px 9px; font-size: 11.5px; }
+/* 页码指示：等宽字体居中，固定最小宽度避免翻页时数字宽度变化导致抖动。 */
+.pager-page { min-width: 72px; text-align: center; color: var(--muted); font: 11.5px var(--mono); }
+/* 每页条数选择：标签与 select 内联，select 收窄到内容宽度。 */
+.page-size { display: flex; align-items: center; gap: 5px; margin: 0 0 0 5px; font-size: 11.5px; }
+.page-size select { width: auto; min-height: 28px; padding: 3px 22px 3px 7px; font-size: 11.5px; }
 
+/* ==================== 杂项壳层组件 ==================== */
+/* Toast 全局提示：固定在右下角，默认 display: none；JS 添加 show 显示、ok 类切换为成功配色。 */
 .toast {
   position: fixed; right: 22px; bottom: 22px; z-index: 20; display: none;
-  max-width: 420px; padding: 11px 14px; border: 1px solid #e7c9c9; border-left: 3px solid var(--bad);
-  border-radius: 8px; background: #fff; color: var(--text); font-size: 12.5px;
-  box-shadow: 0 8px 24px rgba(22, 35, 59, .12);
+  max-width: 420px; padding: 11px 14px; border: 1px solid var(--bad-line); border-left: 3px solid var(--bad);
+  border-radius: var(--radius-sm); background: var(--panel); color: var(--text); font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(18, 32, 56, .16);
 }
 .toast.show { display: block; }
-.toast.ok { border-color: #bfdccb; border-left-color: var(--ok); }
+.toast.ok { border-color: var(--ok-line); border-left-color: var(--ok); }
 
+/* 靶场列表行：左侧名称/说明，右侧操作按钮组；行间浅分隔线，首尾去除多余留白。 */
 .lab-row {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 0; border-bottom: 1px solid var(--line-soft);
@@ -206,44 +466,64 @@ tbody tr:hover td { background: #faf8f4; }
 .lab-row:last-child { border-bottom: none; padding-bottom: 0; }
 .lab-row:first-child { padding-top: 0; }
 .lab-main { min-width: 0; }
-.lab-name { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 500; }
+.lab-name { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; }
 .lab-sub { margin-top: 2px; color: var(--muted); font-size: 11px; }
 .lab-actions { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
-.lab-actions button { padding: 5px 11px; font-size: 12px; }
-.lab-actions .lab-reset { color: var(--bad); border-color: #e7c9c9; background: #fff; }
-.lab-actions .lab-reset:hover:not(:disabled) { background: #fdf2f2; border-color: #dcaeae; }
+.lab-actions button { min-height: 28px; padding: 4px 10px; font-size: 12px; }
+/* 重置按钮使用危险语义色，与启停按钮区分，防止误触。 */
+.lab-actions .lab-reset { color: var(--bad); border-color: var(--bad-line); background: var(--panel); }
+.lab-actions .lab-reset:hover:not(:disabled) { background: var(--bad-soft); border-color: #d9a9a4; color: var(--bad); }
 .lab-management-hint { margin: 0 0 10px; }
-.lab-open { color: var(--accent); font-size: 12px; font-weight: 500; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
-.lab-open:hover { color: var(--accent-strong, var(--accent)); }
-
+/* 打开靶场的外链：强调色加粗，悬停下划线偏移 3px 以避开文字下缘。 */
+.lab-open { color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.lab-open:hover { text-decoration: underline; text-underline-offset: 3px; }
 .sample-toggle {
   display: inline-flex; align-items: center; gap: 5px; margin-left: auto;
   color: var(--muted); font-size: 11px; white-space: nowrap;
 }
-.sample-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
 
+/* ==================== 响应式与输入设备适配（Responsive） ==================== */
+/* 桌面宽屏：侧栏吸顶并占满视口高度，侧栏内容过长时独立纵向滚动。 */
+@media (min-width: 761px) {
+  .sidebar { position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+}
+/* 中等屏幕：通用两列表单网格收为单列，避免内嵌最小宽度导致横向溢出。 */
 @media (max-width: 1080px) {
   .grid { grid-template-columns: minmax(0, 1fr); }
 }
+/* 窄屏/平板竖屏（<=760px）：壳层由两栏切换为单栏，侧栏折叠为顶部横向导航条。 */
 @media (max-width: 760px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
-  .sidebar { padding: 10px 12px; }
-  .sidebar-brand { margin: 0 5px 6px; }
-  .sidebar nav { display: flex; flex-wrap: wrap; }
+  .sidebar { padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--rail-line); }
+  .sidebar-brand { margin: 0 4px 8px; }
+  .sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; position: static; }
+  /* 小屏隐藏分组标题，节省纵向空间。 */
   .nav-group-label { display: none; }
+  .sidebar button { padding: 7px 10px; font-size: 13px; }
+  /* 页头工具区换行并占满整行，实验选择器宽度自适应。 */
   .header-tools { justify-content: flex-start; width: 100%; }
-  .wrap { padding: 15px 14px 30px; }
-}
-@media (max-width: 720px) {
+  .archive-picker { width: 100%; }
+  .global-campaign-picker { flex-wrap: wrap; }
+  .global-campaign-picker label { flex: 1 1 160px; width: auto; }
+  .global-campaign-picker select { width: 100%; max-width: none; }
+  .wrap { padding: 15px max(14px, env(safe-area-inset-right)) 32px max(14px, env(safe-area-inset-left)); }
+  .page-heading { align-items: flex-start; }
+  .search-tools { width: 100%; }
+  .search-tools select, .search-tools input[type="search"] { min-width: 0; flex: 1 1 125px; max-width: none; }
+  /* 四列统计瓦片改为两列。 */
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* 触屏设备（pointer: coarse）：把按钮和表单控件的最小高度提高到 40px，满足触摸目标尺寸建议。 */
+@media (pointer: coarse) {
+  .workspace button, .workspace select, .workspace input, .workspace textarea { min-height: 40px; }
+  /* 文字型链接按钮与分页小按钮保持紧凑，避免工具栏过高。 */
+  .workspace .table-link, .workspace .sample-filter, .pager-actions button { min-height: 0; }
+}
+/* 超窄屏（<=520px）：按钮/下拉略降至 38px；表单行允许换行，每个字段最小宽度 105px；压缩页码指示宽度。 */
 @media (max-width: 520px) {
-  .workspace button, .workspace select { min-height: 42px; }
-  .workspace .table-link { min-height: 0; }
+  .workspace button, .workspace select { min-height: 38px; }
+  .workspace .table-link, .workspace .sample-filter, .pager-actions button { min-height: 0; }
   .workspace .row { flex-wrap: wrap; }
   .workspace .row > div { flex: 1 1 105px; }
-  .sidebar button { padding: 7px 9px; }
-  .global-campaign-picker { width: 100%; }
-  .global-campaign-picker label { width: 100%; }
-  .global-campaign-picker select { width: 100%; }
+  .pager-page { min-width: 40px; }
 }

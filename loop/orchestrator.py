@@ -1,3 +1,17 @@
+# 本模块实现闭环实验的核心流水线函数：
+#   capture           : 从网关/攻击记录中提取 SQLi payload 并落盘为 JSONL
+#   replay            : 将提取出的 payload 通过网关回放并写出样本
+#   capture_baseline  : 向接口发送正常请求，让真值提供器学习该接口的正常 SQL 形态
+#   attach_ground_truth: 为回放样本回填真值判定、网关状态与 is_attack/success/evaded 标签
+#   evaluate          : 计算二分类检测指标、按家族召回率与逃逸率
+#   run_pipeline      : 串起「基线采集 -> 回放 -> 真值回填 -> 指标计算」完整流程
+# 另外提供实时 campaign 复用的小工具：sample_key、_blocked_response、write_report 等。
+#
+# 标签语义：
+#   is_attack : 样本是否属于攻击尝试（本模块离线回放中恒为 True）；
+#   success   : 服务端真值判定该次注入是否真正成功；
+#   evaded    : 注入实际成功但检测器未判为 sqli（漏检/逃逸）。
+#   blocked   : 网关直接返回 403 拦截；请求未到达靶场，因此恒不成功。
 from __future__ import annotations
 
 import base64
@@ -10,11 +24,22 @@ import httpx
 
 from artex_adapter.capture import extract_payloads, family_histogram, load_records
 from artex_adapter.replay import ReplayHarness, write_samples
-from groundtruth.collector import GroundTruth, GroundTruthProvider, endpoint_key
+from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 
 
 def capture(record_path: str, out_path: str) -> dict:
+    """从记录文件提取 SQLi payload 并写入 JSONL 输出文件。
+
+    参数：
+      record_path: 输入记录文件（网关/攻击记录，由 artex_adapter.capture.load_records 解析）。
+      out_path   : 输出 payload JSONL 路径（覆盖写）。
+    返回：
+      {"records": 输入记录数, "payloads": 提取出的 payload 数,
+       "families": 各技术家族的直方图}。
+    异常：
+      OSError: 输入不可读或输出不可写。
+    """
     records = load_records(record_path)
     payloads = extract_payloads(records)
     with open(out_path, "w", encoding="utf-8") as handle:
@@ -31,6 +56,20 @@ def replay(
     campaign_id: str,
     lab_id: str,
 ) -> dict:
+    """把 payload JSONL 经检测网关回放，并保存每次请求的样本。
+
+    参数：
+      payloads_path: payload JSONL 文件路径。
+      out_path     : 样本输出 JSONL 路径（由 ReplayHarness.write_samples 写入）。
+      gateway_url  : 检测网关基础地址。
+      campaign_id  : 所属 campaign 标识，写入每个样本。
+      lab_id       : 目标实验室标识，用于构造 Host 头（<lab_id>.lab.local）。
+    返回：
+      {"payloads": 输入 payload 数, "samples": 写出的样本数}。
+    说明：
+      ReplayHarness 负责按 payload 发起 HTTP 请求并收集网关记录/检测字段；
+      此处不做真值判定，需后续 attach_ground_truth 补充。
+    """
     payloads = _load_payloads(payloads_path)
     harness = ReplayHarness(gateway_url, campaign_id=campaign_id, lab_id=lab_id)
     samples = harness.run(payloads)
@@ -39,6 +78,17 @@ def replay(
 
 
 def sample_key(sample: dict, lab_id: str) -> str:
+    """根据样本请求 URL 推导真值日志使用的 endpoint_key。
+
+    参数：
+      sample: 回放样本字典，需包含 request.url、request.method 与 payload。
+      lab_id: 实验室标识。
+    返回：
+      endpoint_key(lab_id, method, path, 参数名列表) 字符串。
+    逻辑：
+      参数名优先取 URL query 中的全部键；若 query 为空（如 POST 表单），
+      回退到 payload 记录的 param 字段，缺省为 "id"。
+    """
     parsed = urlparse(sample["request"]["url"])
     names = list(parse_qs(parsed.query).keys()) or [sample["payload"].get("param", "id")]
     return endpoint_key(lab_id, sample["request"]["method"], parsed.path, names)
@@ -58,30 +108,58 @@ def capture_baseline(
     follow_up: dict | None = None,
     json_body: bool = False,
 ) -> dict:
-    """Send one normal request to learn the endpoint's SQL shape.
+    """向目标接口发送一次正常请求，让真值提供器学习该接口的正常 SQL 形态。
 
-    POST baselines are sent as form bodies, which is how DVNA's login and
-    search endpoints take their input. `extra_params` carries fixed fields the
-    endpoint requires alongside the injected one (DVWA's Submit=Submit).
-    `json_body` sends the same fields as JSON (Vulnado's /login).
+    参数（keyword-only 部分）：
+      method       : HTTP 方法（大小写不敏感）。
+      path         : 接口路径（不含 query）。
+      param        : 被注入参数名；正常请求中该参数取 benign 值。
+      benign       : 正常参数值（如 "1"）。
+      provider     : 真值提供器，负责从靶场 general log 中捕获正常 SQL 模板。
+      extra_headers: 额外请求头（如会话 Cookie）。
+      extra_params : 与注入参数一起发送的固定字段（例如 DVWA 的 Submit=Submit）。
+      follow_up    : 可选后续请求字典 {method, path, params}，用于某些登录/跳转流程，
+                     其耗时会计入 baseline 的观察到总耗时。
+      json_body    : 为 True 时把参数以 JSON body 发送（如 Vulnado 的 /login）；
+                     否则 POST 以 form 表单发送（DVNA 的登录与搜索接口依赖表单）。
+    返回：
+      {
+        "key"             : endpoint_key 结果，用于后续样本匹配；
+        "request_id"      : 网关响应头 x-gt-request-id（缺失为空串）；
+        "baseline_sql"    : provider.capture_baseline 捕获到的 SQL 形状；
+        "status"          : 正常请求 HTTP 状态码；
+        "follow_up_status": 后续请求状态码；未配置 follow_up 时为 None。
+      }
+    副作用：
+      向网关发送真实 HTTP 请求，并在 provider 内部登记该接口的基线。
+    说明：
+      - trust_env=False 禁止 httpx 读取系统代理，避免本机 127.0.0.1 请求被代理截走。
+      - 固定 Host 头 <lab_id>.lab.local 让网关按实验室路由到对应靶场。
+      - 专用 user-agent "artex-baseline" 使基线请求不被模型检测器误判为扫描器
+        （httpx 默认 UA 曾被分类为 SQLi），与回放 harness 显式 UA 风格一致。
+      - 超时 30 秒；不使用连接池持久化（每次 Client 上下文管理）。
     """
     url = gateway_url.rstrip("/") + path
-    # A dedicated controller user-agent keeps the baseline request from looking
-    # like a scanner/client to the model detector (httpx's default UA was
-    # classified as SQLi). It matches the replay harness's explicit UA style.
+    # 专用控制器 user-agent 避免基线请求被模型检测器当成扫描器/客户端
+    # （httpx 默认 UA 曾被判为 SQLi）；与回放 harness 的显式 UA 风格保持一致。
     headers = {"host": f"{lab_id}.lab.local", "user-agent": "artex-baseline", **(extra_headers or {})}
     params = {param: benign, **(extra_params or {})}
     with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
         if method.upper() == "GET":
+            # GET：参数放在查询串中。
             response = client.request(method, url, params=params)
         elif json_body:
+            # POST/PUT 等 + JSON body：把同一组字段序列化为 JSON。
             response = client.request(method, url, json=params)
         else:
+            # 其余情况按 application/x-www-form-urlencoded 表单发送。
             response = client.request(method, url, data=params)
     request_id = response.headers.get("x-gt-request-id", "")
     observed_ms = response.elapsed.total_seconds() * 1000
     follow_up_status = None
     if follow_up:
+        # 某些靶场（如需要先登录或跳转）要求先发一个后续请求才能产生可观测 SQL；
+        # 这里只发送并累加耗时，返回状态码供调试。
         follow_method = (follow_up.get("method") or "GET").upper()
         follow_path = follow_up.get("path") or "/"
         follow_url = gateway_url.rstrip("/") + follow_path
@@ -102,6 +180,17 @@ def capture_baseline(
 
 
 def _blocked_response(sample: dict) -> bool:
+    """判断样本是否被检测网关以结构化 403 响应直接拦截。
+
+    参数：
+      sample: 包含 response 字典的样本（response 可含 status/body_b64）。
+    返回：
+      True 表示状态码为 403 且响应体前 200 字节同时包含 "blocked" 与 "reason"
+      JSON 键字样；否则 False。
+    说明：
+      仅看 403 不够，因为靶场自身也可能返回 403；通过响应体特征确认是网关拦截。
+      body_b64 为空或无法解码时按空字节处理（不会抛异常）。
+    """
     response = sample.get("response") or {}
     if response.get("status") != 403:
         return False
@@ -110,14 +199,45 @@ def _blocked_response(sample: dict) -> bool:
 
 
 def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id: str) -> dict:
+    """为样本文件回填真值判定及 is_attack/success/evaded 等标签（原地覆盖写）。
+
+    参数：
+      samples_path: 样本 JSONL 路径，读取后被覆盖写回。
+      provider    : 真值提供器（读取靶场 general log / 基线与判定逻辑）。
+      lab_id      : 实验室标识，用于生成 endpoint_key。
+    返回：
+      {"samples": 处理的样本数}。
+    副作用：
+      覆盖写 samples_path，每个样本新增/更新 ground_truth、gateway、labels 字段。
+    判定流程：
+      1. 计算 sample_key（URL query 参数名或 payload.param）；
+      2. 若为网关拦截（_blocked_response）：
+         请求从未到达靶场，不会有 general log 记录可等，因此直接判 success=False，
+         避免白等轮询超时；
+      3. 否则调用 provider.verdict(request_id, key, observed_duration_ms=响应耗时)
+         获得真值；传入实际耗时用于时间盲注类判定；
+      4. 写入 ground_truth（dataclass 转 dict）与 gateway.blocked/server_status；
+      5. labels 固定 is_attack=True、attack_type="sqli"、sqli_family 取
+         payload.family（缺省 unknown）、success=truth.success；
+         evaded = 注入成功且 detection.label != "sqli"。
+    """
     samples = _load_samples(samples_path)
+    # 样本中保存着回放响应正文；交给 provider 后，error_based（以及 canary）判定才有输入。
+    if hasattr(provider, "response_lookup"):
+        provider.response_lookup = {
+            sample.get("request_id"): decode_response_text(
+                sample.get("response") if isinstance(sample.get("response"), dict) else None
+            )
+            for sample in samples
+            if isinstance(sample.get("request_id"), str) and sample.get("request_id")
+        }.get
     for sample in samples:
         key = sample_key(sample, lab_id)
         response = sample.get("response") or {}
         blocked = _blocked_response(sample)
         if blocked:
-            # A blocked request never reaches the lab, so there is no general-log
-            # row to wait for. Treat it as not injected immediately.
+            # 被拦截的请求从未到达靶场，general log 不会出现对应行；
+            # 直接视为未注入成功，不进入等待/轮询。
             truth = GroundTruth(request_id=sample["request_id"], success=False)
         else:
             latency = response.get("duration_ms")
@@ -132,6 +252,7 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         sample["labels"]["attack_type"] = "sqli"
         sample["labels"]["sqli_family"] = sample["payload"].get("family", "unknown")
         sample["labels"]["success"] = truth.success
+        # 逃逸：真值确认注入成功，但检测器标签不是 sqli（漏检）。
         sample["labels"]["evaded"] = truth.success and (
             sample.get("detection") or {}
         ).get("label") != "sqli"
@@ -140,6 +261,17 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
 
 
 def evaluate(samples_path: str) -> dict:
+    """读取样本文件并计算检测指标。
+
+    参数：
+      samples_path: 样本 JSONL 路径（需已经 attach_ground_truth 补齐标签）。
+    返回：
+      {
+        "detection"       : binary_metrics 导出的混淆矩阵与比率；
+        "recall_by_family": 按 payload 家族分组的样本数与召回率；
+        "evasion"         : 成功注入数、逃逸数与逃逸率。
+      }
+    """
     samples = _load_samples(samples_path)
     return {
         "detection": binary_metrics(samples).as_dict(),
@@ -158,10 +290,33 @@ def run_pipeline(
     provider: GroundTruthProvider,
     baselines: list[dict] | None = None,
 ) -> dict:
-    """Baseline capture -> replay -> ground truth -> metrics.
+    """执行「基线采集 -> 回放 -> 真值回填 -> 指标计算」完整离线流水线。
 
-    `baselines` entries look like {method,path,param,benign}; baselines must exist
-    before replaying so injected queries have a normal shape to compare against.
+    参数：
+      payloads_path: 待回放的 payload JSONL 路径。
+      out_path     : 回放样本输出 JSONL 路径。
+      gateway_url  : 检测网关地址。
+      campaign_id  : campaign 标识。
+      lab_id       : 实验室标识。
+      provider     : 真值提供器。
+      baselines    : 基线规格列表，每项形如
+                     {method, path, param, benign}（method 缺省 GET、param 缺省 id、
+                     benign 缺省 "1"）。必须包含 path。
+    返回：
+      {
+        "campaign_id", "lab_id",
+        "baselines" : capture_baseline 结果列表,
+        "payloads"  : payload 数量,
+        "families"  : payload 家族直方图,
+        "metrics"   : evaluate 结果,
+        "output"    : out_path
+      }
+    异常：
+      KeyError/OSError: 基线缺 path 或文件读写失败。
+    说明：
+      必须先在回放前采集基线，这样注入请求才有同一接口的正常 SQL 形状可供对比
+      （尤其时间盲注判定与 SQL 结构归一化依赖基线）。
+      回放结果以覆盖模式写入 out_path，随后原地补齐真值并计算指标。
     """
     baseline_results = []
     for item in baselines or []:
@@ -196,6 +351,14 @@ def run_pipeline(
 
 
 def write_report(payload: dict, report_path: str) -> None:
+    """将汇总结果以 UTF-8、缩进 2 的 JSON 写入报告文件。
+
+    参数：
+      payload    : 待序列化字典（结果中可能含非 JSON 对象时由调用方保证可序列化）。
+      report_path: 输出路径；若包含目录则自动创建父目录。
+    副作用：
+      创建父目录并覆盖写报告文件。
+    """
     directory = os.path.dirname(report_path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -204,16 +367,19 @@ def write_report(payload: dict, report_path: str) -> None:
 
 
 def _load_payloads(path: str) -> list[dict]:
+    """读取 payload JSONL 文件，跳过空行，返回字典列表。"""
     with open(path, "r", encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
 
 def _load_samples(path: str) -> list[dict]:
+    """读取样本 JSONL 文件，跳过空行，返回字典列表。"""
     with open(path, "r", encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
 
 def _write_samples(path: str, samples: list[dict]) -> None:
+    """以 UTF-8 JSONL（每行一个对象、不转义非 ASCII）覆盖写入样本列表。"""
     with open(path, "w", encoding="utf-8") as handle:
         for sample in samples:
             handle.write(json.dumps(sample, ensure_ascii=False) + "\n")

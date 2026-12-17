@@ -1,14 +1,14 @@
-"""Entry point for the local DistilBERT-SVM inference service.
+"""本地 DistilBERT-SVM 推理服务的启动入口。
 
-Run as ``python -m model_service.server``. Configuration comes from the
-environment so one module serves any number of model profiles declared in
-``config/models.json`` (one process / port per profile):
+通过 ``python -m model_service.server`` 运行。配置全部来自环境变量，
+因此同一个模块可以为 ``config/models.json`` 中声明的任意多个模型配置
+分别启动进程/端口：
 
-- ``SQLI_SVM_MODEL_PATH``: path to a pickled ``sklearn.svm.SVC`` artifact (required)
-- ``SQLI_SVM_MODEL_VERSION``: version reported by ``/health`` and ``/v1/detect`` (required)
-- ``SQLI_SVM_HOST`` / ``SQLI_SVM_PORT``: listen address, default ``127.0.0.1:8091``
-- ``SQLI_DISTILBERT_MODEL``: encoder name, default ``distilbert-base-uncased``
-- ``SQLI_SVM_TORCH_THREADS``: torch CPU threads, default 4
+- ``SQLI_SVM_MODEL_PATH``：pickle 格式的 ``sklearn.svm.SVC`` 模型路径（必填）
+- ``SQLI_SVM_MODEL_VERSION``：``/health`` 与 ``/v1/detect`` 返回的版本号（必填）
+- ``SQLI_SVM_HOST`` / ``SQLI_SVM_PORT``：监听地址，默认 ``127.0.0.1:8091``
+- ``SQLI_DISTILBERT_MODEL``：编码器名称，默认 ``distilbert-base-uncased``
+- ``SQLI_SVM_TORCH_THREADS``：PyTorch CPU 线程数，默认 4
 """
 
 from __future__ import annotations
@@ -21,6 +21,12 @@ from model_service.http_api import run_service
 
 
 def main() -> None:
+    """读取环境变量、构建推理后端并启动 HTTP 服务。
+
+    副作用:
+        加载模型文件与编码器（可能耗时较长），随后阻塞运行 HTTP 服务。
+        环境变量缺失/非法时，由 ``DistilBertSVM`` 或 ``int``/``Path`` 抛出异常退出。
+    """
     model_path = Path(os.environ.get("SQLI_SVM_MODEL_PATH", ""))
     model_version = os.environ.get("SQLI_SVM_MODEL_VERSION", "").strip()
     inference = DistilBertSVM(

@@ -1,3 +1,18 @@
+# 测试模块：Dashboard 复核接口（/api/campaigns/{cid}/review、live-review、review-index）
+# 测试目标：
+#   1. review-index 仅使用本地元数据，不访问远端服务，不泄漏归档的敏感字段；
+#   2. live-requests 为每条请求返回观测到的 payload，但普通页面访问不得拿 User-Agent
+#      冒充请求参数；
+#   3. live-review 在样本归档尚未生成（任务运行中）时回退到原始请求记录并按类别计数；
+#      归档完成后改用归档数据；
+#   4. 复核结果暴露真值成功、证据引用、payload 摘要等字段；
+#   5. 旧样本可通过归档与 request_id 精确定位，支持分页、搜索、路由与类别过滤；
+#   6. 独立标签（request_label/label_source/label_version）的校验与指标计算，
+#      被拦截请求的服务端结果记为 not_observed；
+#   7. 重复/空 request_id 等歧义样本被视为歧义并排除出指标；
+#   8. 样本文件变化时 revision 更新，半截文件（JSON 损坏）返回 503；
+#   9. evaluation_reports 使用已标注分母并保留未知值；
+#  10. payload 作用域与 bypass 类别的计数逻辑。
 from __future__ import annotations
 
 import json
@@ -11,12 +26,15 @@ from dashboard.read_views import evaluation_reports
 
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
+    """准备隔离的归档环境：重定向 ROOT 与 load_campaign，并提供写入样本行的函数。"""
     monkeypatch.setattr(server, "ROOT", tmp_path)
+    # 用固定返回的 load_campaign 替换真实读取，避免依赖真实归档文件
     monkeypatch.setattr(server, "load_campaign", lambda cid: {"campaign_id": cid, "stage": "done", "samples": 1})
     path = tmp_path / "dataset/samples/c-a.jsonl"
     path.parent.mkdir(parents=True)
 
     def write(rows):
+        # 将样本行列表以 JSONL 形式写入 c-a.jsonl，并返回文件路径
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return path
 
@@ -28,21 +46,39 @@ URL = "/api/campaigns/c-a/review"
 
 
 def test_review_index_uses_only_local_metadata(archive, monkeypatch):
+    """测试复核索引接口只读取本地元数据，不联系远端且不泄漏机密字段。
+
+    构造：campaign 含 log/config/metrics 等私有字段；_ensure_session 被替换为
+    一旦调用就失败的函数，确保不访问远端。
+    预期：返回 200；响应文本不含 "private" 与 "metrics"；
+    campaign.task_id 保留供控制台图谱使用；review_revision 与 review 接口的 revision 一致。
+    """
     client, write = archive
     write([{"request_id": "r-1"}])
     campaign = {"campaign_id": "c-a", "stage": "done", "records_captured": 1,
                 "task_id": "7", "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1}}
     monkeypatch.setattr(server, "list_campaigns", lambda _: [campaign])
+    # 任何远端会话建立都视为违规，直接让测试失败
     monkeypatch.setattr(server, "_ensure_session", lambda: pytest.fail("must not contact remote services"))
     response = client.get("/api/review-index")
     assert response.status_code == 200
     assert "private" not in response.text and "metrics" not in response.text
-    # The console graph needs task_id, but unrelated archive fields stay out.
+    # 控制台图谱需要 task_id，但无关的归档字段不会暴露
     assert response.json()["campaign"]["task_id"] == "7"
     assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
 
 
 def test_live_requests_show_observed_payload_for_every_request(archive, monkeypatch, tmp_path):
+    """测试实时请求视图为每条请求展示观测到的 payload，并正确区分 UA 与真实输入。
+
+    构造：原始记录含四条——被拦截的 body 注入 POST、普通 GET 页面（无参数但带 UA），
+    带查询参数 q=apple 的 benign GET、以及仅在 User-Agent 中被检测器标记的注入请求。
+    预期：
+      - r-sqli 展示 payload.raw；
+      - r-page 无查询/体，payload.raw 为空（User-Agent 不是请求输入，不得显示）；
+      - r-query 仍展示真实参数值 apple 且 location=query；
+      - r-header-sqli 因检测器标记了 header，展示该 header 值作为 payload.raw。
+    """
     client, write = archive
     write([])
     record_path = tmp_path / "dataset/raw/requests.jsonl"
@@ -69,26 +105,36 @@ def test_live_requests_show_observed_payload_for_every_request(archive, monkeypa
          "detection": {"label": "sqli", "score": 1.0}, "blocked": True},
     ]
     record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    # 记录偏移为 0，确保接口从头读取原始请求记录
     monkeypatch.setattr(server, "load_campaign",
                         lambda cid: {"campaign_id": cid, "stage": "done", "samples": 1,
                                      "record_byte_offset": 0})
     data = client.get("/api/campaigns/c-a/live-requests", params={"limit": 10}).json()
     items = {row["request_id"]: row for row in data["items"]}
     assert items["r-sqli"]["payload"]["raw"]
-    # A benign page load with no query/body shows no "observed parameter":
-    # the client User-Agent is not request input and must not be displayed.
+    # 无查询/请求体的 benign 页面访问不显示“观测参数”：
+    # 客户端 User-Agent 不属于请求输入，不得展示。
     assert items["r-page"]["payload"]["raw"] == ""
     assert items["r-page"]["gateway_action"] == "forwarded"
-    # Real parameter values are still shown for benign requests.
+    # 真实参数值对 benign 请求也仍然展示
     assert items["r-query"]["payload"]["raw"] == "apple"
     assert items["r-query"]["payload"]["location"] == "query"
-    # Header-only requests are shown when the detector flagged that header.
+    # 仅当检测器标记了请求头时，才展示该 header 作为 payload
     assert items["r-header-sqli"]["payload"]["raw"] == "curl/7.88.1 ' OR 1=1--"
 
 
 def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypatch, tmp_path):
+    """测试归档样本尚未生成（任务运行中）时，live-review 回退到原始请求记录并按类别统计。
+
+    构造：3 条 sqli POST（交替 blocked）加 1 条 benign 页面；load_campaign 返回
+    stage=running、samples=0。
+    预期：source=live；默认范围包含所有请求（含 benign），scope_total=4、counts.all=4、
+    detected=3、undetected=1、success=0、matched=4；limit=2 分页返回 2 条，
+    offset=2 再返回 2 条；category=undetected 只命中 r-page；success 为 0；
+    blocked 分类匹配 4 条（注意该类别在没有归档阶段时的语义）。
+    """
     client, _write = archive
-    # No sample archive yet: the round is still running.
+    # 尚无样本归档：轮次仍在进行中
     record_path = tmp_path / "dataset/raw/requests.jsonl"
     record_path.parent.mkdir(parents=True)
     records = [
@@ -111,15 +157,17 @@ def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypa
                                      "record_byte_offset": 0})
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 2}).json()
     assert data["source"] == "live"
-    # The default scope includes every request, benign ones too.
+    # 默认范围包含所有请求，benign 也不例外
     assert data["scope_total"] == 4
     assert data["counts"]["all"] == 4
     assert data["counts"]["detected"] == 3
     assert data["counts"]["undetected"] == 1
     assert data["counts"]["success"] == 0
     assert data["matched"] == 4 and len(data["items"]) == 2
+    # 第二页
     second = client.get("/api/campaigns/c-a/live-review", params={"limit": 2, "offset": 2}).json()
     assert len(second["items"]) == 2
+    # 按类别过滤
     undetected = client.get("/api/campaigns/c-a/live-review",
                             params={"limit": 10, "category": "undetected"}).json()
     assert undetected["matched"] == 1 and undetected["items"][0]["request_id"] == "r-page"
@@ -132,6 +180,13 @@ def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypa
 
 
 def test_live_review_uses_archive_when_finished(archive):
+    """测试任务完成（已有样本归档）时，live-review 改用归档数据并支持 payload_only 过滤。
+
+    构造：写入 3 条归档样本——detected 且成功的 r-hit、漏检但真值成功的 r-miss、
+    无 payload 的普通页面 r-page。
+    预期：source=archive；scope_total=3；detected=1、undetected=2、success=2；
+    category=success 命中 r-hit/r-miss；payload_only=1 时范围缩小到 2 条（不含 r-page）。
+    """
     client, write = archive
     rows = [
         {"request_id": "r-hit", "request": {"method": "GET", "url": "http://example.test/?id=1"},
@@ -156,8 +211,7 @@ def test_live_review_uses_archive_when_finished(archive):
                          params={"limit": 10, "category": "success"}).json()
     assert success["matched"] == 2
     assert {row["request_id"] for row in success["items"]} == {"r-hit", "r-miss"}
-    # The normal page load has no payload; it is only hidden when the list is
-    # explicitly limited to payload-bearing requests.
+    # 普通页面访问没有 payload；只有显式限制为“带 payload 请求”时才隐藏它。
     payload_only = client.get("/api/campaigns/c-a/live-review",
                               params={"limit": 10, "payload_only": 1}).json()
     assert payload_only["scope_total"] == 2
@@ -165,6 +219,13 @@ def test_live_review_uses_archive_when_finished(archive):
 
 
 def test_review_exposes_truth_success_for_live_bypass_rows(archive):
+    """测试复核项为实时绕过（被检测器判 benign 但真值成功）的行暴露完整真值与证据。
+
+    构造：一条 payload 在 body-json 的绕过样本，detection=benign、ground_truth.success=True、
+    gateway 未拦截（server_status=401）。
+    预期：truth_success=True、prediction.label=benign、gateway_action=forwarded、
+    evidence=["query_struct_diff"]、payload.parameter="username"。
+    """
     client, write = archive
     write([{
         "request_id": "r-bypass",
@@ -183,6 +244,20 @@ def test_review_exposes_truth_success_for_live_bypass_rows(archive):
 
 
 def test_review_resolves_old_rows_by_archive_and_request(archive):
+    """测试通过 request_id 在旧归档中定位行、分页偏移、搜索、路由过滤与错误参数处理。
+
+    构造：85 条 c-a 归档样本（payload 含 n 递增）加 1 条属于 c-b 的外来行。
+    预期：
+      - request_id=r-25 定位到 offset=60（每页 25 条，25 属于第 3 页）且 items 只含 c-a；
+      - 响应不泄漏 URL 中的 url-secret；payload.raw 正确；
+      - summary 中 total/inherited/pending 均为 85，conflicts=1（外来行冲突），
+        detection.recall 为 None 且 total=0（尚无独立标签）；
+      - server_outcome 为 unknown；
+      - 查询外来 request_id 返回 404；
+      - overview 的 archived 计数为 85；
+      - route="/"、q="R-25"、q="OR 25=1" 搜索匹配 1 条（搜索大小写不敏感）；
+      - offset=400 被截断到 80（最后一页起始）；category=unknown 参数返回 422。
+    """
     client, write = archive
     rows = [
         {"request_id": f"r-{n}", "request": {"method": "GET", "url": "http://example.test/?token=url-secret"},
@@ -195,24 +270,39 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
     assert response.status_code == 200
     data = response.json()
     assert data["offset"] == 60 and data["items"][0]["request_id"] == "r-25"
+    # 过滤后所有行都必须属于当前战役 c-a
     assert all(row["campaign_id"] == "c-a" for row in data["items"])
     assert "url-secret" not in response.text
     assert data["items"][0]["payload"]["raw"] == "1' OR 25=1--"
     summary = data["summary"]
     assert summary["total"] == summary["inherited"] == summary["pending"] == 85
+    # 外来行视为冲突，不计入本战役
     assert summary["conflicts"] == 1
     assert summary["detection"]["recall"] is None
     assert summary["detection"]["total"] == 0
     assert data["items"][0]["server_outcome"] == "unknown"
     assert client.get(URL, params={"request_id": "foreign"}).status_code == 404
     assert client.get("/api/campaigns/c-a/overview").json()["archived"] == 85
+    # 搜索大小写不敏感，且支持对 payload 内容搜索
     assert client.get(URL, params={"route": "/", "q": "R-25"}).json()["matched"] == 1
     assert client.get(URL, params={"q": "OR 25=1"}).json()["matched"] == 1
+    # 超出范围的 offset 被夹到最后一页起点 80
     assert client.get(URL, params={"offset": 400}).json()["offset"] == 80
     assert client.get(URL, params={"category": "unknown"}).status_code == 422
 
 
 def test_review_independent_labels_and_blocked_outcome(archive):
+    """测试独立标签校验、被拦截请求 outcome 归为 not_observed 与指标分母计算。
+
+    构造：6 条样本，含假阳性 fp、预测失败 missing、真阳性 tp、假阴性 fn，
+    以及 label_source 非法（inferred）与 label_version 空白（"  "）的两条无效标签。
+    预期：
+      - counts 键集合为 all/undetected/success/detected，值分别为 6/1/0/4；
+      - 被拦截样本（gateway_action=blocked）即使原始 server_outcome=success，
+        也因请求未到达服务端而被记为 not_observed，且 has_evidence=False；
+      - category=blocked/pending 不被支持，返回 422；
+      - 有效样本 4 条中有 3 条有效预测（coverage=0.75），tp=fn=fp=1，recall=0.5。
+    """
     client, write = archive
     base = {"request_label": "benign", "label_source": "human_review", "label_version": "v3",
             "prediction": {"label": "sqli"}}
@@ -221,6 +311,7 @@ def test_review_independent_labels_and_blocked_outcome(archive):
         dict(base, request_id="missing", prediction={"error": "timeout"}),
         dict(base, request_id="tp", request_label="sqli", label_source="curated_case"),
         dict(base, request_id="fn", request_label="sqli", prediction={"label": "benign"}),
+        # 以下两条标签字段非法，应被排除出指标
         dict(base, request_id="bad_source", label_source="inferred"),
         dict(base, request_id="bad_version", label_version="  "),
     ])
@@ -228,6 +319,7 @@ def test_review_independent_labels_and_blocked_outcome(archive):
     assert set(result["counts"]) == {"all", "undetected", "success", "detected"}
     assert result["counts"] == {"all": 6, "undetected": 1, "success": 0, "detected": 4}
     blocked = next(row for row in result["items"] if row["request_id"] == "fp")
+    # 被拦截请求没有到达服务器，因此服务端结果只能是 not_observed
     assert blocked["server_outcome"] == "not_observed"
     assert blocked["has_evidence"] is False
     assert client.get(URL, params={"category": "blocked"}).status_code == 422
@@ -239,6 +331,13 @@ def test_review_independent_labels_and_blocked_outcome(archive):
 
 
 def test_review_ambiguous_ids_excluded_even_when_filtered(archive):
+    """测试重复或为空 request_id 的歧义样本被排除出指标，即使带有过滤参数也返回 404。
+
+    构造：两条 request_id 均为 "dup" 的样本（其中一条额外带 route="/"），
+    再加一条 request_id 为空串的样本。
+    预期：summary.ambiguous=3、detection.total=0；
+    按 request_id=dup&route=/ 精确查询因歧义返回 404。
+    """
     client, write = archive
     base = {"request_id": "dup", "request_label": "benign", "label_source": "human_review",
             "label_version": "v1", "detection": {"label": "benign"}}
@@ -250,13 +349,22 @@ def test_review_ambiguous_ids_excluded_even_when_filtered(archive):
 
 
 def test_review_cache_invalidation_and_partial_files(archive):
+    """测试复核视图的缓存失效机制与不完整文件处理。
+
+    构造：初始无样本文件；写入首行后读取；再替换为两行新内容；随后写入截断的
+    JSON（'{"request_id":'）模拟写一半的文件；最后写空文件。
+    预期：初始 summary.present=False；文件变化后 revision 改变且 total=2；
+    损坏 JSON 时接口返回 503；恢复空列表后 total=0。
+    """
     client, write = archive
     assert not client.get(URL).json()["summary"]["present"]
     path = write([{"request_id": "first"}])
     before = client.get(URL).json()
     write([{"request_id": "another-row"}, {"request_id": "latest"}])
     after = client.get(URL).json()
+    # 文件内容变化必须使 revision 更新并重新统计
     assert before["revision"] != after["revision"] and after["summary"]["total"] == 2
+    # 模拟写入中断导致的半截 JSON 行
     path.write_text('{"request_id":', encoding="utf-8")
     assert client.get(URL).status_code == 503
     write([])
@@ -264,6 +372,14 @@ def test_review_cache_invalidation_and_partial_files(archive):
 
 
 def test_report_uses_scored_denominator_and_preserves_unknown(tmp_path):
+    """测试 evaluation_reports 使用已标注样本作分母，并保留无法计算的指标为 None。
+
+    构造：report.json 含 samples=8，detection 中 tp=0、fn=0、tn=3、fp=0，
+    recall=0、known_labels=4。
+    预期：detection.total=3（tp+fp+fn 之外的计分分母包含 tn）；recall/precision
+    因分母为 0 变为 None；fpr=0；valid_prediction_coverage=0.75（3/4）；
+    当 samples 小于已标注数（1 条却有 known_labels=4）时报告状态为 invalid。
+    """
     report = tmp_path / "http-baseline-rules-v0/report.json"
     report.parent.mkdir()
     detection = dict(tp=0, fn=0, tn=3, fp=0, recall=0, known_labels=4)
@@ -278,6 +394,17 @@ def test_report_uses_scored_denominator_and_preserves_unknown(tmp_path):
 
 
 def test_payload_scope_and_bypass_categories(archive):
+    """测试 payload_only 范围过滤与 undetected/detected 走类别计数。
+
+    构造：4 条样本——检测为 benign 但真值成功的 bypass、检测为 sqli 的 detected、
+    无 payload 的普通请求、以及值为普通邮箱但真值成功的 plain-value。
+    预期：
+      - payload_only=1 时 scope_total=3、counts.all=3，普通请求被排除；
+      - undetected=2（bypass 与 plain-value：检测器判 benign 且请求带 payload），
+        detected=1；
+      - 仅就检测器输出而言 undetected 只是“观测到的答案”，此处不做绕过判定；
+      - 类别过滤结果与计数一致。
+    """
     client, write = archive
     write([
         {
@@ -311,8 +438,8 @@ def test_payload_scope_and_bypass_categories(archive):
     data = client.get(URL, params={"payload_only": 1}).json()
     assert data["scope_total"] == 3
     assert data["counts"]["all"] == 3
-    # "Undetected" is just the observed answer: the detector said benign and
-    # the request carried a payload. No bypass judgement is applied here.
+    # “未检出”仅表示观测到的结果：检测器判 benign 且请求携带 payload；
+    # 此处不做任何绕过（bypass）判定。
     assert data["counts"]["undetected"] == 2
     assert data["counts"]["detected"] == 1
     assert {row["request_id"] for row in data["items"]} == {"bypass", "detected", "plain-value"}
@@ -324,3 +451,117 @@ def test_payload_scope_and_bypass_categories(archive):
     assert {row["request_id"] for row in undetected["items"]} == {"bypass", "plain-value"}
     detected = client.get(URL, params={"payload_only": 1, "category": "detected"}).json()
     assert detected["matched"] == 1 and detected["items"][0]["request_id"] == "detected"
+
+
+def test_live_review_live_rows_support_status_request_and_review_fields(archive, monkeypatch, tmp_path):
+    """测试实时模式下的 live-review 补齐复核行字段，并支持状态码筛选与 request_id 定位。
+
+    构造：3 条实时录制（两条 forwarded 状态 200/302，一条 blocked 无状态），无归档。
+    预期：items 带 campaign_id/evidence/decisions 等复核字段；status=200 只保留对应行；
+    request_id 自动定位到所在页；不存在的 request_id 返回 404。
+    """
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": "r-200", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
+         "method": "GET", "path": "/search", "query": {"q": ["apple"]},
+         "detection": {"label": "benign", "score": 0.1},
+         "response": {"status": 200}, "blocked": False},
+        {"request_id": "r-302", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:53+00:00",
+         "method": "GET", "path": "/search", "query": {"q": ["x' OR 1=1--"]},
+         "detection": {"label": "sqli", "score": 0.9},
+         "response": {"status": 302}, "blocked": False},
+        {"request_id": "r-blocked", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:54+00:00",
+         "method": "POST", "path": "/login", "query": {"user": ["admin' --"]},
+         "detection": {"label": "sqli", "score": 1.0},
+         "blocked": True},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 0,
+                                     "record_byte_offset": 0})
+
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 1}).json()
+    assert data["source"] == "live"
+    assert data["summary"]["present"] is True
+    assert data["statuses"] == ["200", "302", "none"]
+    item = data["items"][0]
+    assert item["campaign_id"] == "c-a"
+    assert item["evidence"] == [] and item["decisions"] == []
+    assert item["request_label"] == "unknown"
+    assert item["gateway_action"] == "forwarded"
+
+    ok = client.get("/api/campaigns/c-a/live-review",
+                    params={"limit": 10, "status": "200"}).json()
+    assert [row["request_id"] for row in ok["items"]] == ["r-200"]
+    assert ok["matched"] == 1
+
+    located = client.get("/api/campaigns/c-a/live-review",
+                         params={"limit": 1, "request_id": "r-302"}).json()
+    assert located["offset"] == 1 and located["items"][0]["request_id"] == "r-302"
+
+    missing = client.get("/api/campaigns/c-a/live-review", params={"request_id": "r-nope"})
+    assert missing.status_code == 404
+
+
+def test_live_review_archive_mode_returns_full_review_projection(archive):
+    """测试归档模式下 live-review 返回完整的 review_page 结构并支持状态码筛选。
+
+    预期：包含 revision、summary、statuses；status 过滤生效；request_id 定位生效。
+    """
+    client, write = archive
+    write([
+        {"request_id": "r-1", "request": {"method": "GET", "url": "http://example.test/?id=1"},
+         "payload": {"raw": "1' OR 1=1--"}, "detection": {"label": "sqli"},
+         "ground_truth": {"success": True}, "gateway": {"blocked": False, "server_status": 200}},
+        {"request_id": "r-2", "request": {"method": "GET", "url": "http://example.test/?id=2"},
+         "payload": {"raw": "2' OR 1=1--"}, "detection": {"label": "benign"},
+         "ground_truth": {"success": True}, "gateway": {"blocked": False, "server_status": 302}},
+    ])
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert data["source"] == "archive"
+    assert data["revision"]
+    assert data["summary"]["present"] is True
+    assert data["statuses"] == ["200", "302"]
+    filtered = client.get("/api/campaigns/c-a/live-review",
+                          params={"limit": 10, "status": "302"}).json()
+    assert [row["request_id"] for row in filtered["items"]] == ["r-2"]
+    located = client.get("/api/campaigns/c-a/live-review",
+                         params={"limit": 1, "request_id": "r-2"}).json()
+    assert located["offset"] == 0 and located["items"][0]["request_id"] == "r-2"
+
+
+def test_sample_detail_falls_back_to_live_record_before_archive(archive, tmp_path):
+    """测试尚未生成样本归档时，样本详情接口回退到网关原始录制返回报文。
+
+    构造：无样本归档文件，仅原始录制含 r-live 的请求/响应正文。
+    预期：GET /samples/r-live 返回 200，request.body_text/response.body_text 可读；
+    不属于本轮的 r-other 返回 404。
+    """
+    client, _write = archive
+    sample_path = tmp_path / "dataset/samples/c-a.jsonl"
+    if sample_path.exists():
+        sample_path.unlink()
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "request_id": "r-live", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
+        "method": "GET", "url": "http://example.test/search?q=apple", "path": "/search",
+        "query": {"q": ["apple"]}, "headers": {"accept": "text/html"},
+        "body_b64": "", "detection": {"label": "benign", "score": 0.0},
+        "blocked": False,
+        "response": {"status": 200, "headers": {"content-type": "text/html; charset=utf-8"},
+                     "body_b64": __import__("base64").b64encode(b"<html>ok</html>").decode(),
+                     "body_len": 15, "duration_ms": 3.0},
+    }
+    other = {**record, "request_id": "r-other", "campaign_id": "c-b"}
+    record_path.write_text(json.dumps(record) + "\n" + json.dumps(other) + "\n", encoding="utf-8")
+
+    detail = client.get("/api/campaigns/c-a/samples/r-live")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["request"]["body_text"] == ""
+    assert body["response"]["body_text"] == "<html>ok</html>"
+    assert body["response"]["status"] == 200
+    assert client.get("/api/campaigns/c-a/samples/r-other").status_code == 404

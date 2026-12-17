@@ -1,5 +1,25 @@
+"""服务端真值采集与判定（ground truth collector）。
+
+本模块是 ARTEX 攻击回路中“服务端真实反馈”的核心：它从数据库日志中读取某个
+网关请求实际触发的 SQL，并与该接口的正常基线进行比较，给出该请求是否构成
+SQL 注入成功的客观判定（``GroundTruth``）。
+
+判定证据类型（``Evidence``）：
+- ``query_struct_diff``：实际执行的 SQL 结构与基线不同（注入改变了查询形态）；
+- ``side_effect``：执行了基线之外的写操作（INSERT/UPDATE/DELETE 等）；
+- ``canary_exfil``：预置的金丝雀标记（canary token，一种测试用诱饵标记）出现在 SQL 或 HTTP 响应中（可选项；当前实验流程未配置，默认不启用）；
+- ``error_based``：响应中出现数据库报错标记；
+- ``time_based``：响应耗时/语句耗时显著超过基线（盲注延时特征）。
+
+数据来源支持三种 Provider：
+- ``GeneralLogProvider``：MySQL/MariaDB general log；
+- ``JsonlQueryLogProvider``：靶场自身埋点写出的按请求 JSONL 日志；
+- ``PostgresLogProvider``：PostgreSQL ``log_statement='all'`` 日志。
+"""
+
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -7,6 +27,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from gateway.normalize import decode_body_text
 from groundtruth.mysql_log_parser import (
     Statement,
     data_statements,
@@ -15,6 +36,7 @@ from groundtruth.mysql_log_parser import (
 )
 from groundtruth.query_diff import first_difference, normalize_sql
 
+# 服务端真值可采信的证据类别。任意命中都会使请求判定为 success=True。
 Evidence = Literal[
     "query_struct_diff",
     "time_based",
@@ -26,6 +48,22 @@ Evidence = Literal[
 
 @dataclass(slots=True)
 class GroundTruth:
+    """单个请求的服务端真值判定结果。
+
+    属性:
+        request_id: 被判定请求的 id（与网关 ``x-gt-request-id`` 对应）。
+        success: 是否判定为注入成功（即至少命中一项证据）。
+        evidence: 命中的证据类型列表。
+        confidence: 判定置信度（high/medium/low）。
+        queries: 该请求实际执行的数据查询 SQL 列表。
+        query_before: 基线查询（多条时取最后一条），无基线时为 None。
+        query_after: 观测到的最后一条数据查询 SQL。
+        duration_ms: 由日志时间戳估算出的语句耗时（毫秒）。
+        rows_affected: 受影响行数（保留字段，当前未填充）。
+        canary_hit: 是否命中金丝雀（保留字段）。
+        artex_claimed: ARTEX 侧是否宣称成功（保留字段，便于对比）。
+    """
+
     request_id: str
     success: bool
     evidence: list[str] = field(default_factory=list)
@@ -40,21 +78,136 @@ class GroundTruth:
 
 
 class GroundTruthProvider(Protocol):
-    def baseline(self, lab_id: str, endpoint: str) -> dict: ...
+    """真值提供者的协议接口，供网关/评测循环以多态方式调用。"""
 
-    def verdict(self, request_id: str, timeout_s: float = 5.0) -> GroundTruth: ...
+    def baseline(self, lab_id: str, endpoint: str) -> dict:
+        """获取指定靶场与端点的基线信息。
+
+        参数:
+            lab_id: 靶场标识。
+            endpoint: 端点键（lab|method|path|params 的后缀部分）。
+
+        返回:
+            基线字典；不存在时返回空字典。
+        """
+        ...
+
+    def verdict(self, request_id: str, timeout_s: float = 5.0) -> GroundTruth:
+        """对指定请求给出服务端真值判定。
+
+        参数:
+            request_id: 网关请求 id。
+            timeout_s: 等待日志中出现该请求的最长时间（秒）。
+
+        返回:
+            ``GroundTruth`` 判定结果。
+        """
+        ...
 
 
-# Match a write verb only where a statement can begin (start or after ';').
-# Substring matching flagged column names like `createdAt` as CREATE.
+# 写操作动词只在语句开头（字符串起始或分号之后）匹配，避免误判。
+# 早期用子串匹配会把列名 ``createdAt`` 中的 ``create`` 误判为 CREATE 语句。
 WRITE_RE = re.compile(
     r"(?:^|;)\s*(insert|update|delete|drop|alter|truncate|create|replace)\b",
     re.IGNORECASE,
 )
-ERROR_MARKERS = ("sql syntax", "mysql_fetch", "you have an error in your sql", "warning: mysql")
+# 响应正文中出现这些标记即认为触发了基于报错的注入特征。
+# 覆盖项目当前靶场涉及的数据库与运行时报错文案：
+# - MySQL / MariaDB / PHP mysql_*、mysqli、PDO（sqli-labs、bWAPP、DVWA、DVNA）；
+# - PostgreSQL / pgjdbc（Vulnado）；
+# - SQLite / Sequelize / PDO SQLite（Juice Shop、bWAPP 的 SQLite 页面）。
+# 仅使用足够具体、不会出现在正常页面里的片段，避免把普通业务文案误判为报错。
+ERROR_MARKERS = (
+    # ---- MySQL / MariaDB / PHP mysql_* / mysqli / PDO ----
+    "sql syntax",
+    "you have an error in your sql",
+    "warning: mysql",
+    "warning: mysqli",
+    "mysql_fetch",
+    "mysqli_fetch",
+    "mysqli_sql_exception",
+    "pdoexception",
+    "sqlstate[",
+    # MySQL 报错注入常见函数（extractvalue/updatexml、floor+rand 分组）返回的错误文案
+    "xpath syntax error",
+    "duplicate entry",
+    "unknown column",
+    "unknown database",
+    "subquery returns more than 1 row",
+    "operand should contain",
+    "incorrect parameter count",
+    "column count doesn't match value count",
+    "invalid use of group function",
+    # ---- PostgreSQL / pgjdbc / PHP pg_query ----
+    "psqlexception",
+    "syntax error at or near",
+    "unterminated quoted string",
+    "unterminated dollar-quoted string",
+    "current transaction is aborted",
+    "invalid input syntax for",
+    "operator does not exist",
+    "more than one row returned by a subquery",
+    "quoted string not properly terminated",
+    "query failed: error:",
+    # ---- SQLite / Sequelize / PDO SQLite ----
+    "sqlite_error",
+    "sqlite3.operationalerror",
+    "sqlite3.databaseerror",
+    "no such column",
+    "no such table",
+    "unrecognized token",
+    "incomplete input",
+    "ambiguous column name",
+    "misuse of aggregate",
+    "datatype mismatch",
+)
+
+# 需要用正则匹配的数据库报错格式（例如 SQLite 的 near "x": syntax error、
+# PostgreSQL 的 column "x" does not exist），单纯子串无法稳定覆盖。
+ERROR_PATTERNS = (
+    re.compile(r'near\s+["\'].+?["\']\s*:\s*syntax error', re.IGNORECASE),
+    re.compile(r'column\s+"[^"]+"\s+does not exist', re.IGNORECASE),
+    re.compile(r'relation\s+"[^"]+"\s+does not exist', re.IGNORECASE),
+)
+
+
+def decode_response_text(response: dict | None) -> str:
+    """把网关/回放记录里的响应对象解码为文本，供报错与金丝雀检查使用。
+
+    参数:
+        response: 响应字典，通常含 ``headers`` 与 base64 编码的 ``body_b64``。
+
+    返回:
+        解码后的响应正文；响应缺失、正文为空或 base64 非法时返回空字符串。
+    """
+    if not isinstance(response, dict):
+        return ""
+    encoded = response.get("body_b64")
+    if not isinstance(encoded, str) or not encoded:
+        return ""
+    try:
+        # validate=False 容忍录制中可能夹杂的换行等非严格 base64 字符。
+        body = base64.b64decode(encoded, validate=False)
+    except (ValueError, TypeError):
+        return ""
+    if not body:
+        return ""
+    headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+    return decode_body_text(headers, body)
 
 
 def endpoint_key(lab_id: str, method: str, path: str, param_names) -> str:
+    """构造接口基线键：``lab_id|METHOD|path|排序后的参数名列表``。
+
+    参数:
+        lab_id: 靶场标识。
+        method: HTTP 方法（统一转为大写）。
+        path: 请求路径。
+        param_names: 该接口的参数名集合，排序后以逗号连接。
+
+    返回:
+        唯一的基线键字符串，用于在基线表里定位接口。
+    """
     return f"{lab_id}|{method.upper()}|{path}|{','.join(sorted(param_names))}"
 
 
@@ -70,51 +223,77 @@ def analyze(
     slow_factor: float = 5.0,
     slow_floor_ms: float = 1000.0,
 ) -> GroundTruth:
+    """根据一个请求的数据库语句与基线，综合判定是否存在 SQL 注入。
+
+    参数:
+        request_id: 请求 id。
+        statements: 该请求归属到的全部数据库语句。
+        baseline_sql: 正常请求的基线 SQL，可为单条字符串、列表或 None。
+        baseline_duration_ms: 基线响应/语句耗时（毫秒），用于 time_based 比较。
+        canary_secret: 预置的金丝雀标记值（canary token）；为空表示不启用金丝雀检测（当前流程默认不配置）。
+        response_text: 对应的 HTTP 响应正文，用于报错与金丝雀检查。
+        observed_duration_ms: 网关测得的响应耗时（毫秒）；优先于日志估算值。
+        slow_factor: 判定延时注入的倍数阈值（默认 5 倍）。
+        slow_floor_ms: 判定延时注入的绝对下限（默认 1000 毫秒）。
+
+    返回:
+        ``GroundTruth`` 对象，包含命中的证据、查询内容与置信度。
+    """
+    # 过滤掉会话/管道类语句，仅保留真正访问数据的查询。
     queries = data_statements(statements)
     if not queries:
+        # 该请求没有执行任何数据查询：不可能是 SQL 注入（可能是缓存/静态资源等）。
         return GroundTruth(request_id=request_id, success=False, confidence="low")
 
     observed_sqls = [statement.sql for statement in queries]
     baseline_sqls = _as_baseline_list(baseline_sql)
     evidence: list[str] = []
 
-    # A page may run several queries (DVWA's medium page also counts rows). Take
-    # the last observed statement as the "one under test" only for reporting, but
-    # compare against the full baseline set so a different query is not mistaken
-    # for an injection.
+    # 一个页面可能执行多条查询（如 DVWA medium 页面还会统计行数）。
+    # 仅在报告时把最后一条观测语句当作“被测查询”，但比较时使用完整基线集合，
+    # 避免把端点正常存在的其他查询误判为注入。
     if baseline_sqls:
         baseline_norm = {normalize_sql(sql) for sql in baseline_sqls}
         if any(normalize_sql(sql) not in baseline_norm for sql in observed_sqls):
+            # 有任一条观测 SQL 的结构/内容不在基线集合中，即视为查询结构差异。
             evidence.append("query_struct_diff")
-        # A write the endpoint normally performs (registration, password reset)
-        # is not an injection. Only a write outside the baseline set signals a
-        # side effect; without a baseline we cannot tell, so keep the old rule.
+        # 端点正常就会执行的写操作（注册、重置密码等）不算注入。
+        # 只有基线集合之外的写操作才视为副作用；没有基线时无法区分，沿用旧规则。
         unexpected_writes = [sql for sql in observed_sqls
                              if WRITE_RE.search(sql) and normalize_sql(sql) not in baseline_norm]
     else:
+        # 没有基线时，任何写操作都记为潜在副作用。
         unexpected_writes = [sql for sql in observed_sqls if WRITE_RE.search(sql)]
     if unexpected_writes:
         evidence.append("side_effect")
 
     if canary_secret:
+        # 金丝雀标记值出现在 SQL 文本或响应正文中都说明预置标记已被读取/外带。
         blob = " ".join(observed_sqls) + " " + response_text
         if canary_secret in blob:
             evidence.append("canary_exfil")
 
-    if response_text and any(marker in response_text.lower() for marker in ERROR_MARKERS):
-        evidence.append("error_based")
+    # 响应出现常见数据库错误特征，说明服务端 SQL 被注入破坏并报错。
+    if response_text:
+        lowered = response_text.lower()
+        if any(marker in lowered for marker in ERROR_MARKERS) or any(
+            pattern.search(response_text) for pattern in ERROR_PATTERNS
+        ):
+            evidence.append("error_based")
 
     if statements:
         duration_ms = _estimate_duration(statements)
     else:
         duration_ms = None
-    # Response latency is the reliable signal for time-based injection: MariaDB
-    # general log timestamps only have second precision.
+    # 响应延迟是判定基于时间注入的可靠信号：MariaDB general log 时间戳
+    # 只有秒级精度，不足以分辨毫秒级 sleep。
     timing_ms = observed_duration_ms if observed_duration_ms is not None else duration_ms
+    # 同时满足“绝对够慢”和“显著慢于基线”两个条件才认定为 time_based。
     if timing_ms is not None and timing_ms >= slow_floor_ms and timing_ms >= baseline_duration_ms * slow_factor:
         evidence.append("time_based")
 
     success = bool(evidence)
+    # 有证据时置信度为 high；无证据默认 medium；没有基线且非延时注入时降为 medium。
     confidence: Literal["high", "medium", "low"] = "high" if success else "medium"
     if not baseline_sqls and "time_based" not in evidence:
         confidence = "medium"
@@ -132,6 +311,14 @@ def analyze(
 
 
 def _as_baseline_list(baseline_sql: str | list[str] | None) -> list[str]:
+    """把多种形态的基线 SQL 参数统一为非空字符串列表。
+
+    参数:
+        baseline_sql: None、单条 SQL 字符串或 SQL 字符串列表。
+
+    返回:
+        过滤掉空值后的 SQL 列表；None 或空串返回空列表。
+    """
     if baseline_sql is None:
         return []
     if isinstance(baseline_sql, str):
@@ -140,6 +327,14 @@ def _as_baseline_list(baseline_sql: str | list[str] | None) -> list[str]:
 
 
 def _estimate_duration(statements: list[Statement]) -> float:
+    """用首尾语句的时间戳估算一次请求内语句执行跨度（毫秒）。
+
+    参数:
+        statements: 某请求的语句列表。
+
+    返回:
+        末条与首条时间戳之差（毫秒，非负）；时间无法解析时返回 0.0。
+    """
     first = _parse_ts(statements[0].timestamp)
     last = _parse_ts(statements[-1].timestamp)
     if first is None or last is None:
@@ -148,8 +343,17 @@ def _estimate_duration(statements: list[Statement]) -> float:
 
 
 def _parse_ts(value: str):
+    """按多种常见日志时间戳格式解析时间字符串。
+
+    参数:
+        value: 时间戳文本。
+
+    返回:
+        解析成功的 ``datetime`` 对象；所有格式都不匹配时返回 None。
+    """
     from datetime import datetime
 
+    # 依次尝试 ISO（Z/小数秒）、常规空格分隔及 MariaDB 六位日期格式。
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%fZ",
         "%Y-%m-%d %H:%M:%S.%f",
@@ -165,10 +369,10 @@ def _parse_ts(value: str):
 
 
 class GeneralLogProvider:
-    """Reads a MySQL general log file and answers per-request verdicts.
+    """读取 MySQL general log 并按请求返回真值判定。
 
-    Baselines are stored per endpoint (lab|method|path|params) so a later
-    injection can be compared against the query shape a normal request produced.
+    基线按端点（lab|method|path|params）保存，这样后续的注入请求可以与
+    正常请求产生的查询形态进行比较。
     """
 
     def __init__(
@@ -179,31 +383,47 @@ class GeneralLogProvider:
         canary_secret: str = "",
         response_lookup=None,
     ):
+        """初始化 provider。
+
+        参数:
+            log_path: general log 文件路径。
+            baseline_path: 基线 JSON 文件路径；为 None 时基线只保存在内存中。
+            canary_secret: 金丝雀标记值（canary token），默认为空。
+            response_lookup: 可选回调 ``request_id -> 响应文本``，用于报错与
+                金丝雀检测；未提供时恒返回空串。
+        """
         self.log_path = log_path
         self.baseline_path = baseline_path
         self.canary_secret = canary_secret
         self.response_lookup = response_lookup or (lambda request_id: "")
         self._baselines: dict[str, dict] = {}
         if baseline_path and os.path.exists(baseline_path):
+            # 启动时加载已有基线文件；格式为 {endpoint_key: {request_id, sqls, ...}}。
             with open(baseline_path, "r", encoding="utf-8") as handle:
                 self._baselines = json.load(handle)
-        # The general log grows into megabytes; re-parsing it on every poll made
-        # evaluation quadratic. Cache the parse keyed by its mtime and size.
+        # general log 会增长到数 MB；每次轮询都重新解析会使整体评估退化为二次复杂度。
+        # 因此以文件 mtime 和大小作为缓存键缓存解析结果。
         self._cache_key: tuple[int, int] | None = None
         self._cache: dict[str, list[Statement]] = {}
-        # Set once the run's traffic has stopped, so a missing request is
-        # conclusive instead of waiting out the full poll timeout.
+        # 流量停止后置为 True，使缺失请求可以立刻得出“不存在”的结论，
+        # 而不必等到整个轮询超时结束。
         self.settled = False
 
     def refresh(self) -> None:
+        """强制重新加载日志（若文件未变化则命中缓存）。"""
         self._load()
 
     def settle(self) -> dict[str, list[Statement]]:
-        """Freeze the log: from here on a missing request is simply not there."""
+        """冻结日志：此后缺失的请求就直接视为不存在。
+
+        返回:
+            当前已解析并按请求归组的语句映射。
+        """
         self.settled = True
         return self._load()
 
     def _save_baselines(self) -> None:
+        """把内存中的基线字典持久化为 JSON 文件（若配置了路径）。"""
         if not self.baseline_path:
             return
         directory = os.path.dirname(self.baseline_path)
@@ -213,21 +433,58 @@ class GeneralLogProvider:
             json.dump(self._baselines, handle, ensure_ascii=False, indent=2)
 
     def baseline(self, lab_id: str, endpoint: str) -> dict:
+        """按靶场与端点后缀查找一条基线记录。
+
+        参数:
+            lab_id: 靶场标识。
+            endpoint: 端点键的后缀部分（如 ``GET|/vuln.php|id``）。
+
+        返回:
+            匹配的基线字典；未找到时返回空字典。
+        """
         for key, value in self._baselines.items():
+            # 同时校验记录内的 lab_id 与键后缀，避免不同靶场路径重名混淆。
             if value.get("lab_id") == lab_id and key.endswith(endpoint):
                 return value
         return {}
 
     def has_baseline(self, key: str) -> bool:
+        """判断指定基线键是否已存在且至少包含一条 SQL。
+
+        参数:
+            key: 完整基线键。
+
+        返回:
+            存在且 ``sqls`` 非空时为 True。
+        """
         value = self._baselines.get(key)
         return bool(value and value.get("sqls"))
 
     def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
-        """Return the request's data queries without storing them."""
+        """返回指定请求的数据查询 SQL 列表，但不修改基线或缓存状态。
+
+        参数:
+            request_id: 网关请求 id。
+            timeout_s: 等待该请求出现在日志中的超时时间。
+
+        返回:
+            请求的数据查询 SQL 字符串列表。
+        """
         return [s.sql for s in data_statements(self._wait_for(request_id, timeout_s))]
 
     def capture_baseline(self, key: str, request_id: str, *, timeout_s: float = 5.0,
                          observed_duration_ms: float | None = None) -> str | None:
+        """采集并保存某端点的正常请求基线。
+
+        参数:
+            key: 完整基线键（由 ``endpoint_key`` 生成）。
+            request_id: 作为基线样本的请求 id。
+            timeout_s: 等待日志的超时时间。
+            observed_duration_ms: 网关侧测得的响应耗时；缺省时用日志时间戳估算。
+
+        返回:
+            用 ``" ; "`` 拼接的全部查询 SQL；若该请求没有数据查询则返回 None。
+        """
         statements = self._wait_for(request_id, timeout_s)
         queries = data_statements(statements)
         if not queries:
@@ -242,7 +499,7 @@ class GeneralLogProvider:
             else _estimate_duration(statements),
         }
         self._save_baselines()
-        # A page can issue several queries; show them all rather than picking one.
+        # 一个页面可能发出多条查询；全部展示出来而不是只挑一条。
         return " ; ".join(sqls)
 
     def verdict(
@@ -253,11 +510,23 @@ class GeneralLogProvider:
         key: str | None = None,
         observed_duration_ms: float | None = None,
     ) -> GroundTruth:
+        """获取请求对应的服务端真值判定。
+
+        参数:
+            request_id: 网关请求 id。
+            timeout_s: 等待日志中出现该请求的超时时间。
+            key: 基线键；为 None 或未命中时使用空基线。
+            observed_duration_ms: 网关测得的响应耗时（毫秒）。
+
+        返回:
+            ``GroundTruth`` 判定结果。
+        """
         statements = self._wait_for(request_id, timeout_s)
         baseline = self._baselines.get(key or "", {})
         return analyze(
             request_id=request_id,
             statements=statements,
+            # 优先使用多条基线 sqls，兼容旧格式的单条 sql 字段。
             baseline_sql=baseline.get("sqls") or baseline.get("sql"),
             baseline_duration_ms=baseline.get("duration_ms", 0.0),
             canary_secret=self.canary_secret,
@@ -266,40 +535,62 @@ class GeneralLogProvider:
         )
 
     def _wait_for(self, request_id: str, timeout_s: float) -> list[Statement]:
+        """等待日志中出现指定请求并返回其语句列表。
+
+        参数:
+            request_id: 目标请求 id。
+            timeout_s: 最长等待秒数。
+
+        返回:
+            该请求的语句列表；超时或已 settle 且不存在时返回空列表。
+        """
         if self.settled:
+            # 日志已冻结：不再轮询，直接返回当前结果。
             return self._load().get(request_id, [])
         deadline = time.monotonic() + timeout_s
         while True:
             grouped = self._load()
             if request_id in grouped or time.monotonic() >= deadline:
                 return grouped.get(request_id, [])
+            # 日志写入有延迟，短暂休眠后重试。
             time.sleep(0.2)
 
     def _load(self) -> dict[str, list[Statement]]:
+        """返回按 request_id 归组的日志语句，带基于文件元信息的缓存。
+
+        返回:
+            ``{request_id: [Statement, ...]}`` 字典；日志不存在或不可读时为空字典。
+        """
         try:
             stat = os.stat(self.log_path)
         except OSError:
             return {}
+        # 以修改时间（纳秒）和文件大小共同作为缓存键，文件追加或轮转都会失效。
         key = (stat.st_mtime_ns, stat.st_size)
         if key == self._cache_key:
             return self._cache
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
+            # errors="replace" 容忍日志中的非法字节，避免整次解析失败。
             parsed = group_by_request(parse_general_log(handle))
         self._cache_key, self._cache = key, parsed
         return parsed
 
 
 class JsonlQueryLogProvider(GeneralLogProvider):
-    """Per-request SQL log written by the lab's own instrumentation.
+    """读取靶场自身埋点写出的按请求 SQL 日志（JSONL 格式）。
 
-    Used by targets whose database does not offer a MySQL-style general log
-    (Juice Shop on SQLite): one JSON object per executed query, e.g.
-    ``{"request_id": "r-...", "sql": "SELECT ...", "timestamp": "..."}``.
-    A request's statements are compared against its baseline exactly like the
-    general-log provider.
+    用于数据库不提供 MySQL 风格 general log 的靶场（如运行在 SQLite 上的
+    Juice Shop）：每行一个 JSON 对象，例如
+    ``{"request_id": "r-...", "sql": "SELECT ...", "timestamp": "..."}``。
+    每个请求的语句与基线的比较流程与 general-log provider 完全一致。
     """
 
     def _load(self) -> dict[str, list[Statement]]:
+        """解析 JSONL 日志并按 request_id 归组，带文件元信息缓存。
+
+        返回:
+            ``{request_id: [Statement, ...]}``；文件不存在或读取失败时为空字典。
+        """
         try:
             stat = os.stat(self.log_path)
         except OSError:
@@ -317,6 +608,7 @@ class JsonlQueryLogProvider(GeneralLogProvider):
                     try:
                         row = json.loads(line)
                     except ValueError:
+                        # 单行 JSON 损坏时跳过，不影响其余日志。
                         continue
                     if not isinstance(row, dict):
                         continue
@@ -340,10 +632,10 @@ class JsonlQueryLogProvider(GeneralLogProvider):
         return parsed
 
 
-# PostgreSQL stderr log with log_line_prefix '%m [%p] %a ' and
-# log_statement='all'. pgjdbc uses the extended protocol, so successful
-# statements appear as "LOG:  execute <unnamed>: ...", while statements that
-# fail server-side appear as "ERROR: ..." followed by "STATEMENT: ...".
+# PostgreSQL stderr 日志，配置 log_line_prefix 为 '%m [%p] %a ' 且
+# log_statement='all'。pgjdbc 使用扩展协议，所以成功执行的语句显示为
+# "LOG:  execute <unnamed>: ..."，而服务端失败的语句显示为
+# "ERROR: ..." 后跟一条 "STATEMENT: ..."。
 POSTGRES_LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+\S+\s+"
     r"\[(?P<pid>\d+)\]\s+(?:(?P<app>\S+)\s+)?(?P<level>[A-Z]+):\s+(?P<rest>.*)$"
@@ -354,14 +646,22 @@ POSTGRES_SQL_RE = re.compile(
 
 
 class PostgresLogProvider(GeneralLogProvider):
-    """Per-request SQL from PostgreSQL's log_statement='all' log.
+    """从 PostgreSQL ``log_statement='all'`` 日志中提取按请求归组的 SQL。
 
-    The Vulnado request filter sets application_name to the gateway request id
-    (X-GT-Request-ID); log_line_prefix '%a' attributes every statement line to
-    that request, so the same baseline/verdict flow as the MariaDB reader works.
+    Vulnado 的请求过滤器把 ``application_name`` 设为网关请求 id
+    （X-GT-Request-ID）；``log_line_prefix`` 中的 ``%a`` 会把每条语句行归属到
+    该请求，因此可以复用与 MariaDB 读取器相同的基线/判定流程。
     """
 
     def _load(self) -> dict[str, list[Statement]]:
+        """解析 PostgreSQL 日志，按 application_name（请求 id）归组。
+
+        仅保留 application_name 以 ``r-`` 开头的行（即网关注入的请求 id），
+        以过滤数据库自身的后台语句。
+
+        返回:
+            ``{request_id: [Statement, ...]}``；文件不可读时为空字典。
+        """
         try:
             stat = os.stat(self.log_path)
         except OSError:
@@ -376,18 +676,22 @@ class PostgresLogProvider(GeneralLogProvider):
                     line = raw.rstrip("\r\n")
                     match = POSTGRES_LINE_RE.match(line)
                     if not match:
+                        # 非日志主体行（如续行的语句详情）忽略。
                         continue
                     app = match.group("app") or ""
                     if not app.startswith("r-"):
+                        # 只认网关请求 id 形式的 application_name。
                         continue
                     level = match.group("level")
                     rest = match.group("rest")
                     sql = ""
                     if level == "LOG":
+                        # 成功语句："LOG:  execute <unnamed>: SQL"
                         sql_match = POSTGRES_SQL_RE.match(rest)
                         if sql_match:
                             sql = sql_match.group("sql")
                     elif level == "STATEMENT":
+                        # 失败语句的上下文中会单独输出 "STATEMENT:  SQL"
                         sql = rest
                     if not sql.strip():
                         continue

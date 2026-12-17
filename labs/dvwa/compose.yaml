@@ -1,21 +1,39 @@
+# ============================================================================
+# DVWA 靶场 Docker Compose 定义（Compose 项目名由 labs-docker.sh 固定为 artex-dvwa）
+# ----------------------------------------------------------------------------
+# 拓扑：db（MariaDB 11.4，固定 digest）+ app（PHP/Apache DVWA 镜像）+ ingress（nginx）
+# 入口：宿主 127.0.0.1:18081 -> ingress:8080 -> app:80
+# 配置：app 通过只读挂载 config.inc.php.dist 到 /var/www/html/config/config.inc.php，
+#       由环境变量 DB_* 提供数据库连接，DEFAULT_SECURITY_LEVEL 默认 low。
+# 真值日志：
+#   - MariaDB 开启 general log=1，输出到 /var/log/mysql/general.log，挂载到宿主 labs/dvwa/gt；
+#   - 真值请求关联由镜像内的 PHP 插桩（gt-prepend / dvwaDatabaseConnect 插桩）通过
+#     X-GT-Request-ID 与 SET @gt_req 实现。
+# 数据卷：命名卷 artex-dvwa-data 持久化 DVWA 数据库。
+# ============================================================================
 services:
+  # 数据库服务：MariaDB 11.4。
   db:
     image: mariadb:11.4@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
     environment:
+      # root 密码与 DVWA 业务账号（密码中含 @，在 YAML 中按字符串处理）。
       MARIADB_ROOT_PASSWORD: dvwa-root
       MARIADB_DATABASE: dvwa
       MARIADB_USER: dvwa
       MARIADB_PASSWORD: p@ssw0rd
+    # 开启 general log 输出到共享目录；监听 0.0.0.0 以便 app 容器连接。
     command:
       - --general-log=1
       - --general-log-file=/var/log/mysql/general.log
       - --log-output=FILE
       - --bind-address=0.0.0.0
     volumes:
+      # 数据库数据卷、宿主 gt 日志目录（供控制台读取 general log）、首次初始化授权脚本。
       - dvwa-data:/var/lib/mysql
       - ./gt:/var/log/mysql
       - ../php-labs/mariadb-init-user.sh:/docker-entrypoint-initdb.d/20-grant-lab-user.sh:ro
     healthcheck:
+      # 通过 mariadb-admin ping 检查健康；$$ 由 Compose 转义为容器内 shell 变量引用。
       test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uroot -p\"$$MARIADB_ROOT_PASSWORD\" --silent"]
       interval: 3s
       timeout: 3s
@@ -25,9 +43,11 @@ services:
     networks:
       - lab
 
+  # 应用服务：PHP 8.3/Apache 运行 DVWA，监听容器 80 端口，仅内部网络可达。
   app:
     image: artex/dvwa:pilot
     build:
+      # 使用本目录 Dockerfile 构建；支持 DOCKER_BUILD_PROXY 注入构建代理。
       context: .
       dockerfile: Dockerfile
       args:
@@ -35,6 +55,8 @@ services:
         HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
         NO_PROXY: localhost,127.0.0.1,db
     environment:
+      # DVWA 配置通过环境变量注入（config.inc.php 中通过 getenv 读取）；
+      # 默认安全级别 low，供未指定 Cookie 时使用。
       DB_SERVER: db
       DB_DATABASE: dvwa
       DB_USER: dvwa
@@ -42,10 +64,12 @@ services:
       DB_PORT: "3306"
       DEFAULT_SECURITY_LEVEL: low
     volumes:
+      # 用仓库中的 dist 配置覆盖容器内配置（只读），便于统一由环境变量控制连接参数。
       - ./app/config/config.inc.php.dist:/var/www/html/config/config.inc.php:ro
     depends_on:
       db:
         condition: service_healthy
+    # 健康检查：GET /login.php 成功返回即视为就绪。
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/login.php >/dev/null"]
       interval: 5s
@@ -58,6 +82,7 @@ services:
     networks:
       - lab
 
+  # 入口反向代理：将宿主 127.0.0.1:18081 映射到容器 8080，并转发给 app。
   ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -87,10 +112,12 @@ services:
       - lab
       - host-ingress
 
+# 命名数据卷：固定名称 artex-dvwa-data。
 volumes:
   dvwa-data:
     name: artex-dvwa-data
 
+# 网络：lab 为内部隔离网络；host-ingress 承载 ingress 端口发布。
 networks:
   lab:
     internal: true

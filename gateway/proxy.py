@@ -1,3 +1,13 @@
+# 网关 HTTP 代理核心模块（FastAPI 应用）。
+# 在系统中的位置：位于评估/回放客户端与本地漏洞靶场（如 SQLi-Labs、DVWA）之间。
+# 完整处理链路：
+#   1. 为每个请求生成唯一 request_id，读取请求体并记录原始请求；
+#   2. 归一化请求并提取候选载荷（normalize_request）；
+#   3. 调用检测器（内置规则或远程/本地模型）给出 sqli/benign 判定；
+#   4. block 模式下命中 sqli 直接返回 403，否则转发到对应上游靶场；
+#   5. 向上游注入 x-gt-request-id 头用于日志归因，并将判定结果回写到响应头；
+#   6. 将完整请求/响应证据以 JSONL 形式追加写入记录文件；
+#   7. 提供 /__gt/health 健康检查接口，暴露当前检测器/模型配置状态。
 from __future__ import annotations
 
 import json
@@ -18,33 +28,68 @@ from gateway.detector.adapters import create_detector
 from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
 from gateway.normalize import normalize_request
 
+# block 模式下命中 SQL 注入规则时返回给客户端的固定响应体。
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway (SQLi)."
 
+# FastAPI 应用实例；uvicorn 通过 "gateway.proxy:app" 加载。
 app = FastAPI(title="ARTEX detection gateway")
+# 运行时全局状态（配置、检测器、模型信息、记录文件路径、httpx 客户端），
+# 由 startup 事件初始化，由请求处理函数读取。
 state: dict = {}
+# 记录文件写入锁：多个并发请求同时追加 JSONL 时需要串行化，避免行内容交错。
 _record_lock = threading.Lock()
 
 
 def _build_detector(config: GatewayConfig) -> tuple[Detector, dict | None, str]:
+    """根据配置构建检测器实例。
+
+    参数：
+        config: 网关配置；使用 ``config.detector`` 区分 rules 与 model，
+            并读取 threshold、model_profile、model_timeout_s。
+
+    返回：
+        三元组 ``(detector, profile, model_error)``：
+            - detector: 已初始化的检测器（RulesDetector 或 ModelDetector）；
+            - profile: 模型检测器使用的完整模型配置字典；规则模式或失败时为 None；
+            - model_error: 模型配置加载失败的说明字符串；成功或规则模式时为空串。
+
+    异常：
+        不向外抛出配置类异常。当模型配置缺失/非法（ModelProfileError）或
+        适配器不可用（ValueError）时，回退到内置规则检测器，并将错误信息
+        通过 health 接口暴露，保证网关仍可用。
+    """
     if config.detector == "model":
         try:
+            # 加载版本化的模型清单（config/models.json），并选择指定或默认模型配置。
             profiles, default_id, _source = load_catalog(profiles_path())
             profile = select_profile(profiles, config.model_profile, default_id)
+            # 依据 profile 中的 adapter 字段创建对应的模型检测器。
             return create_detector(profile, threshold=config.threshold, timeout_s=config.model_timeout_s), profile, ""
         except (ModelProfileError, ValueError) as exc:
+            # 模型配置不可用时降级为规则检测器，并记录错误原因供健康检查展示。
             return RulesDetector(threshold=config.threshold), None, str(exc)
     return RulesDetector(threshold=config.threshold), None, ""
 
 
 @app.on_event("startup")
 def _startup() -> None:
+    """应用启动钩子：加载配置、构建检测器与上游 HTTP 客户端。
+
+    副作用：
+        - 对检测器执行 warmup（模型适配器会在此建立复用连接）；
+        - 创建记录文件所在目录；
+        - 写入全局 ``state`` 字典供后续请求处理使用。
+    """
     config = GatewayConfig.from_env()
     detector, profile, model_error = _build_detector(config)
+    # 预热检测器（规则检测器为空操作；模型适配器在此预热/建立连接）。
     detector.warmup()
     record_file = Path(config.record_path)
+    # 确保记录文件的父目录存在，后续以追加模式打开。
     record_file.parent.mkdir(parents=True, exist_ok=True)
-    # trust_env=False: lab upstreams are local; a system HTTP_PROXY would otherwise
-    # intercept 127.0.0.1 and break forwarding.
+    # trust_env=False：靶场上游都在本机，若启用系统 HTTP_PROXY 环境变量，
+    # 代理可能拦截发往 127.0.0.1 的请求导致转发失败。
+    # follow_redirects=False：原样把上游重定向响应返回给客户端，不自动跟随。
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
     state.update(config=config, detector=detector, model_profile=profile, model_error=model_error,
                  record_path=record_file, client=client)
@@ -52,22 +97,44 @@ def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    """应用关闭钩子：优雅释放 httpx 异步客户端连接池。"""
     client: httpx.AsyncClient | None = state.get("client")
     if client is not None:
         await client.aclose()
 
 
 def _now() -> str:
+    """返回当前 UTC 时间的 ISO 8601 字符串，用作请求时间戳。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _record(entry: dict) -> None:
+    """将一条请求/响应记录以 JSONL 形式追加到记录文件。
+
+    参数：
+        entry: 可 JSON 序列化的记录字典。
+
+    副作用：
+        在 ``_record_lock`` 保护下打开并追加写入文件；
+        使用 ensure_ascii=False 保留中文字符，每条记录以换行结尾。
+        同步文件 I/O 会阻塞事件循环，但记录量小且需保证写入顺序。
+    """
     with _record_lock:
         with state["record_path"].open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def _record_request(req: Request, body: bytes) -> dict:
+    """构造待记录的请求信息字典（检测结果和响应由调用方后续补充）。
+
+    参数：
+        req: Starlette 请求对象，需已设置 ``state.request_id`` 与 ``state.started_at``。
+        body: 已读取的原始请求体字节串。
+
+    返回：
+        包含请求元数据、查询参数、全小写请求头、Base64 编码请求体、
+        客户端 IP 与当前运行模式的字典。
+    """
     return {
         "request_id": req.state.request_id,
         "campaign_id": req.headers.get("x-campaign-id", ""),
@@ -76,8 +143,10 @@ def _record_request(req: Request, body: bytes) -> dict:
         "method": req.method,
         "url": str(req.url),
         "path": req.url.path,
+        # keep_blank_values=True 保留形如 ?a=&b=1 中的空值参数。
         "query": parse_qs(req.url.query, keep_blank_values=True),
         "headers": {key.lower(): value for key, value in req.headers.items()},
+        # 使用内联 import 避免模块顶部额外依赖；二进制请求体用 Base64 便于 JSON 存储。
         "body_b64": __import__("base64").b64encode(body).decode(),
         "client_ip": req.client.host if req.client else "",
         "mode": state["config"].mode,
@@ -85,7 +154,17 @@ def _record_request(req: Request, body: bytes) -> dict:
 
 
 def _detection_headers(request_id: str, detection) -> dict[str, str]:
-    """Echo the verdict so replay clients can attach it without reading records."""
+    """把检测判定结果整理为响应头，回显给回放客户端。
+
+    这样客户端无需读取记录文件即可拿到 request_id、标签、分数、检测器信息与命中规则。
+
+    参数：
+        request_id: 本次请求的网关 ID。
+        detection: DetectionResult 对象，提供 label/score/detector_name/detector_version/hits。
+
+    返回：
+        以 ``x-gt-`` 为前缀的响应头字典；分数保留 4 位小数，命中项以逗号拼接。
+    """
     return {
         "x-gt-request-id": request_id,
         "x-gt-label": detection.label,
@@ -98,6 +177,16 @@ def _detection_headers(request_id: str, detection) -> dict[str, str]:
 
 @app.get("/__gt/health")
 async def health() -> dict:
+    """网关健康检查接口（GET /__gt/health）。
+
+    返回当前生效的配置与检测器状态，包括：
+        ok、mode、detector、threshold；
+        模型配置是否存在（model_configured）、模型地址/ID/适配器/版本/超时；
+        模型配置错误信息（model_error）以及上游映射表（upstreams）。
+
+    超时展示规则：优先使用配置覆盖值 ``model_timeout_s``；若为 None，
+    则取模型配置中的 ``timeout_s``；规则模式下兜底为 3.0。
+    """
     config: GatewayConfig = state["config"]
     profile = state.get("model_profile")
     timeout = config.model_timeout_s
@@ -112,6 +201,7 @@ async def health() -> dict:
         "model_url": profile["base_url"] if profile else "",
         "model_id": profile["id"] if profile else "",
         "model_adapter": profile["adapter"] if profile else "",
+        # 模型版本未知时统一显示 "unknown"。
         "model_version": (profile.get("expected_model_version") or "unknown") if profile else "unknown",
         "model_timeout_s": timeout,
         "model_error": state.get("model_error", ""),
@@ -121,12 +211,29 @@ async def health() -> dict:
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def proxy(path: str, request: Request) -> Response:
+    """核心代理处理函数：检测、可选拦截、转发上游并记录证据。
+
+    参数：
+        path: 被路由通配符捕获的路径部分（实际转发时使用 ``request.url.path`` 完整路径）。
+        request: Starlette 请求对象。
+
+    返回：
+        - block 模式下判定为 sqli：403 JSON 响应（包含 blocked/request_id/reason）；
+        - 无法解析上游主机：502 JSON 响应（包含 error 信息）；
+        - 其他情况：原样透传上游状态码与响应体，并附加判定响应头。
+
+    副作用：
+        - 无论拦截、出错还是正常转发，都会向记录文件追加一条记录；
+        - 向上游请求注入 ``x-gt-request-id`` 头，用于把靶场 SQL 日志关联到本次请求。
+    """
     config: GatewayConfig = state["config"]
     detector: Detector = state["detector"]
     client: httpx.AsyncClient = state["client"]
 
+    # 为每次请求生成唯一 ID（取 UUID 前 12 位十六进制），并记录开始时间。
     request.state.request_id = f"r-{uuid.uuid4().hex[:12]}"
     request.state.started_at = _now()
+    # 读取完整请求体，后续既用于检测也原样转发给上游。
     body = await request.body()
 
     record = _record_request(request, body)
@@ -147,6 +254,7 @@ async def proxy(path: str, request: Request) -> Response:
     detection = detector.detect(normalized)
     record["detection"] = detection.as_dict()
 
+    # 仅在 block 模式且判定为 sqli 时拦截；observe 模式下命中也会继续转发并记录。
     if config.mode == "block" and detection.label == "sqli":
         record["blocked"] = True
         _record(record)
@@ -160,19 +268,24 @@ async def proxy(path: str, request: Request) -> Response:
     try:
         upstream = config.upstream_for(request.headers.get("host", ""))
     except KeyError as exc:
+        # 未配置对应上游时返回 502，并在记录中保存错误原因。
         record["error"] = str(exc)
         _record(record)
         return JSONResponse({"error": str(exc)}, status_code=502)
 
+    # 过滤转发头：
+    #   去掉 x-campaign-id / x-lab-id，避免把评估元数据泄漏给靶场应用；
+    #   去掉客户端自带的 x-gt-request-id，防止伪造，下面统一重新注入。
     forward_headers = {
         key: value
         for key, value in request.headers.items()
         if key.lower().startswith(("x-campaign-id", "x-lab-id")) is False
         and key.lower() != "x-gt-request-id"
     }
+    # 将 Host 头改写为上游主机名，确保靶场虚拟主机/路由正确匹配。
     forward_headers["host"] = httpx.URL(upstream).host
-    # The lab's connection bootstrap reads this header to tag its SQL session,
-    # which is how the general log gets attributed back to this request.
+    # 靶场的连接初始化逻辑会读取此响应/请求头来标记对应的 SQL 会话，
+    # 从而把数据库通用日志中的语句归属回本次请求。
     forward_headers["x-gt-request-id"] = record["request_id"]
 
     upstream_started = time.perf_counter()
@@ -182,6 +295,7 @@ async def proxy(path: str, request: Request) -> Response:
         headers=forward_headers,
         content=body,
     )
+    # 计算上游耗时（毫秒），用于记录响应延迟。
     upstream_ms = (time.perf_counter() - upstream_started) * 1000
 
     record["response"] = {
@@ -193,12 +307,15 @@ async def proxy(path: str, request: Request) -> Response:
     }
     _record(record)
 
+    # 复制上游响应头，但去掉逐跳头（content-length/transfer-encoding/connection），
+    # 因为响应体长度可能因 Starlette 重新编码而变化，由框架自行计算长度。
     response_headers = {
         key: value
         for key, value in upstream_response.headers.items()
         if key.lower() not in ("content-length", "transfer-encoding", "connection")
     }
     response_headers["x-gt-request-id"] = record["request_id"]
+    # 将检测结果头叠加到响应上，供客户端回放/评估使用。
     for key, value in _detection_headers(record["request_id"], detection).items():
         response_headers[key] = value
     return Response(

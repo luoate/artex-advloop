@@ -1,17 +1,33 @@
+# ============================================================================
+# DVNA 靶场 Docker Compose 定义（Compose 项目名由 labs-docker.sh 固定为 artex-dvna）
+# ----------------------------------------------------------------------------
+# 拓扑：db（MariaDB 11.4，固定 digest）+ app（Node.js DVNA，监听 9090）+ ingress（nginx）
+# 入口：宿主 127.0.0.1:18082 -> ingress:8080 -> app:9090
+# 真值日志：
+#   - MariaDB 开启 general log，写入容器 /var/log/mysql/general.log（宿主 labs/dvna/gt）；
+#   - app 内通过 node -r ./gt-prepend.js 预加载插桩（位于镜像/构建上下文），
+#     从 X-GT-Request-ID 提取请求 ID，在 mysql2 查询前执行 SET @gt_req='<id>'，
+#     与 general log 关联实现请求级 SQL 真值。
+# 数据卷：命名卷 artex-dvna-data 持久化 DVNA 数据库。
+# ============================================================================
 services:
+  # 数据库服务：MariaDB 11.4，为 DVNA 提供 MySQL 协议数据库。
   db:
     image: mariadb:11.4@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
     environment:
+      # root 密码及业务库/账号凭据（本地靶场用途）。
       MARIADB_ROOT_PASSWORD: dvna-root
       MARIADB_DATABASE: dvna
       MARIADB_USER: dvna
       MARIADB_PASSWORD: dvna
+    # 开启 general log 并输出到文件；允许容器网络内 app 连接。
     command:
       - --general-log=1
       - --general-log-file=/var/log/mysql/general.log
       - --log-output=FILE
       - --bind-address=0.0.0.0
     volumes:
+      # 数据持久化、gt 日志共享挂载、首次初始化授权脚本（只读）。
       - dvna-data:/var/lib/mysql
       - ./gt:/var/log/mysql
       - ../php-labs/mariadb-init-user.sh:/docker-entrypoint-initdb.d/20-grant-lab-user.sh:ro
@@ -25,15 +41,18 @@ services:
     networks:
       - lab
 
+  # 应用服务：Node.js DVNA，生产模式监听 0.0.0.0:9090，不直接发布到宿主。
   app:
     image: artex/dvna:pilot
     build:
+      # 使用 labs/dvna/Dockerfile 构建；构建参数允许通过 DOCKER_BUILD_PROXY 指定代理。
       context: .
       dockerfile: Dockerfile
       args:
         HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
         HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
     environment:
+      # 数据库连接指向 db 服务；应用对外端口固定 9090（由 nginx 转发 8080 -> 9090）。
       MYSQL_HOST: db
       MYSQL_PORT: "3306"
       MYSQL_USER: dvna
@@ -45,6 +64,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # 健康检查：容器内使用 Node 内置 fetch 访问 /login，返回 2xx 视为健康。
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9090/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -52,12 +72,14 @@ services:
       retries: 24
       start_period: 20s
     restart: "no"
+    # init: true 使 PID 1 使用 tini，正确转发信号并回收僵尸进程。
     init: true
     security_opt:
       - no-new-privileges:true
     networks:
       - lab
 
+  # 入口反向代理：仅在宿主 127.0.0.1:18082 发布 DVNA。
   ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -87,10 +109,12 @@ services:
       - lab
       - host-ingress
 
+# 命名数据卷：固定名称 artex-dvna-data。
 volumes:
   dvna-data:
     name: artex-dvna-data
 
+# 网络：lab 内部隔离后端服务；host-ingress 用于 ingress 发布宿主回环端口。
 networks:
   lab:
     internal: true

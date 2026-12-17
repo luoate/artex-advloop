@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+# 测试目标：验证 MariaDB general log 解析器（groundtruth.mysql_log_parser）对真实日志格式的处理。
+# 覆盖：
+#   - MariaDB 仅在每秒第一行输出时间戳，后续续行需继承该时间戳；
+#   - 依据日志中 SET @gt_req='...' 标记把语句归组到对应请求；
+#   - data_statements 需过滤掉连接/设置/选库/退出等“管道类”语句，仅保留真正的数据查询。
+
 from groundtruth.mysql_log_parser import (
     data_statements,
     group_by_request,
     parse_general_log,
 )
 
-# Real MariaDB output: timestamp only on the first line of each second.
+# 真实的 MariaDB 输出：时间戳只出现在每一秒的第一行（续行以制表符缩进）。
+# 日志包含两段会话（线程 43 与 44），各自带 gt_req 请求标记与一条查询。
 MARIADB_LOG = """\
 261211 22:06:09	    43 Connect	root@localhost on  using Socket
 		    43 Query	SET @gt_req='r-b086'
@@ -22,20 +29,46 @@ MARIADB_LOG = """\
 
 
 def test_continuation_lines_inherit_timestamp():
+    """测试续行时间戳继承与解析条数。
+
+    输入：上方的 MARIADB_LOG 文本按行切分。
+    预期：
+      - 两个会话各 5 条（Connect/Query/Init DB/Query/Quit），共解析出 10 条语句；
+      - 第 2 条语句（线程 43 的 SET @gt_req）没有自己的时间戳行，应继承首行的 "261211 22:06:09"；
+      - 其命令类型应正确解析为 "Query"。
+    """
     statements = parse_general_log(MARIADB_LOG.splitlines())
+    # 两条会话各 5 条语句，共 10 条
     assert len(statements) == 10
+    # 续行（非首行）继承所在秒的时间戳
     assert statements[1].timestamp == "261211 22:06:09"
+    # 命令列被正确解析为 Query
     assert statements[1].command == "Query"
 
 
 def test_mariadb_markers_group_per_request():
+    """测试按 @gt_req 标记归组请求。
+
+    输入：解析后的 MARIADB_LOG 语句列表。
+    预期：分组键恰为 {"r-b086", "r-f19f"} 两个请求；
+          其中 r-f19f 组内应包含注入语句 "OR 1=1"。
+    """
     grouped = group_by_request(parse_general_log(MARIADB_LOG.splitlines()))
+    # 日志中出现过的两个请求标记
     assert set(grouped) == {"r-b086", "r-f19f"}
+    # 注入载荷应被归属到 r-f19f 请求组
     assert any("OR 1=1" in s.sql for s in grouped["r-f19f"])
 
 
 def test_data_statements_filters_plumbing():
+    """测试数据语句过滤：剔除连接设置类管道语句，仅保留数据查询。
+
+    输入：r-f19f 分组下的全部语句（Connect、SET @gt_req、Init DB、Query、Quit 等）。
+    预期：过滤后仅剩 1 条，且是以 "SELECT * FROM users" 开头的注入查询。
+    """
     grouped = group_by_request(parse_general_log(MARIADB_LOG.splitlines()))
     kept = data_statements(grouped["r-f19f"])
+    # Connect / SET / Init DB / Quit 等管道语句都被过滤
     assert len(kept) == 1
+    # 唯一保留的是真正的业务查询语句
     assert kept[0].sql.startswith("SELECT * FROM users")

@@ -1,3 +1,8 @@
+# 本模块计算闭环实验的二分类与逃逸指标：
+#   - BinaryMetrics / binary_metrics : 基于真值（is_attack 或旧字段 success）与检测标签的混淆矩阵
+#   - recall_by_family               : 按 payload 技术家族汇总样本数与召回率
+#   - evasion_stats                  : 统计实际注入成功但检测器未判为 sqli 的逃逸比例
+# 指标分母为 0 时统一返回 0.0，避免除零异常；输出字典中的比率保留 4 位小数。
 from __future__ import annotations
 
 from collections import defaultdict
@@ -6,6 +11,15 @@ from dataclasses import dataclass
 
 @dataclass(slots=True)
 class BinaryMetrics:
+    """二分类混淆矩阵及派生指标。
+
+    字段：
+      total: 参与统计的样本总数。
+      tp   : 真值攻击且预测为 sqli（命中）。
+      fp   : 真值正常但预测为 sqli（误报）。
+      tn   : 真值正常且预测非 sqli（正确放行）。
+      fn   : 真值攻击但预测非 sqli（漏报）。
+    """
     total: int
     tp: int
     fp: int
@@ -14,21 +28,26 @@ class BinaryMetrics:
 
     @property
     def recall(self) -> float:
+        """召回率 = TP / (TP + FN)；无正样本时返回 0.0。"""
         return self.tp / (self.tp + self.fn) if (self.tp + self.fn) else 0.0
 
     @property
     def precision(self) -> float:
+        """精确率 = TP / (TP + FP)；无预测正样本时返回 0.0。"""
         return self.tp / (self.tp + self.fp) if (self.tp + self.fp) else 0.0
 
     @property
     def fpr(self) -> float:
+        """误报率 = FP / (FP + TN)；无负样本时返回 0.0。"""
         return self.fp / (self.fp + self.tn) if (self.fp + self.tn) else 0.0
 
     @property
     def accuracy(self) -> float:
+        """准确率 = (TP + TN) / total；空集合时返回 0.0。"""
         return (self.tp + self.tn) / self.total if self.total else 0.0
 
     def as_dict(self) -> dict:
+        """导出为可 JSON 序列化的字典，比率统一四舍五入到 4 位小数。"""
         return {
             "total": self.total,
             "tp": self.tp,
@@ -43,10 +62,23 @@ class BinaryMetrics:
 
 
 def binary_metrics(samples: list[dict]) -> BinaryMetrics:
+    """根据样本中的真值标签与检测器预测计算混淆矩阵。
+
+    参数：
+      samples: 样本字典列表。每个样本读取：
+        - labels.is_attack（优先）或兼容旧格式的 labels.success 作为真实是否为攻击；
+        - detection.label 是否等于 "sqli" 作为预测为正类。
+    返回：
+      BinaryMetrics 实例。缺失 labels/detection 字段时按假值处理
+      （真值为假、预测非 sqli），不会抛出异常。
+    注意：
+      total 取 len(samples)，即所有传入样本都计入四类之一。
+    """
     tp = fp = tn = fn = 0
     for sample in samples:
         labels = sample.get("labels") or {}
         detection = sample.get("detection") or {}
+        # 真值优先取 is_attack；旧样本没有该字段时回退到 success。
         truth = bool(labels.get("is_attack", labels.get("success", False)))
         predicted = detection.get("label") == "sqli"
         if truth and predicted:
@@ -61,6 +93,17 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
 
 
 def recall_by_family(samples: list[dict]) -> dict[str, dict]:
+    """按 SQL 注入技术家族分组统计样本数与召回率。
+
+    参数：
+      samples: 样本字典列表。家族优先取 labels.sqli_family，
+               其次取 payload.family，都缺失时归入 "unknown"。
+    返回：
+      形如 {family: {"n": 样本数, "recall": 四舍五入后的召回率}} 的字典。
+    说明：
+      每个分组内调用 binary_metrics；组内若同时混入真值正常样本，
+      这些样本只影响预测为 sqli 时会计入 fp，不影响 recall 分子分母。
+    """
     buckets: dict[str, list[dict]] = defaultdict(list)
     for sample in samples:
         family = (sample.get("labels") or {}).get("sqli_family") or (sample.get("payload") or {}).get("family", "unknown")
@@ -74,6 +117,18 @@ def recall_by_family(samples: list[dict]) -> dict[str, dict]:
 
 
 def evasion_stats(samples: list[dict]) -> dict:
+    """统计成功注入中被检测器放过的逃逸情况。
+
+    参数：
+      samples: 样本字典列表。读取 ground_truth.success 判断真实攻击是否成功，
+               detection.label 判断检测器是否识别为 sqli。
+    返回：
+      {
+        "successful_attempts": 实际注入成功的样本数,
+        "evaded": 成功且 detection.label != "sqli" 的样本数,
+        "evasion_rate": evaded / successful_attempts（无成功样本时为 0.0，保留 4 位小数）
+      }
+    """
     successful = [s for s in samples if (s.get("ground_truth") or {}).get("success")]
     evaded = [
         s

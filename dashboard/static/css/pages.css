@@ -1,323 +1,404 @@
-.settings-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start;
-}
+/*
+ * 文件：dashboard/static/css/pages.css
+ * 职责：页面级布局与专用组件样式，覆盖设置页、检测器配置页、实验总览页（Token、ARTEX 面板、
+ *       实时请求、历史实验、攻击链路图）、新建实验对话框以及对应响应式断点。
+ * 约定：颜色、字体、圆角与焦点环全部引用 base.css 的 :root 设计令牌，不在此重复定义；
+ *       跨页面通用组件（按钮、表单、表格、分页）留在 base.css，本文件只放页面结构和专属皮肤。
+ */
+
+/* ==================== 设置页（Settings） ==================== */
+/* 双列设置网格：左侧 ARTEX 连接与靶场管理，右侧 LLM 配置；窄屏（1080px 以下）改为单列。 */
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+/* 网格直接子面板之间不需要额外的上下间距（由 gap 统一控制）。 */
 .settings-grid > .panel { margin-top: 0; }
+/* LLM 已保存配置工具栏：下拉框占剩余宽度，两个按钮按内容宽度排列并底部对齐。 */
 .llm-profile-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; }
 .llm-profile-toolbar .field { margin: 0; min-width: 0; }
 .llm-profile-toolbar button { white-space: nowrap; }
+/* 配置状态提示预留最小高度，避免异步加载文字出现时布局跳动。 */
 #llmProfileStatus { min-height: 16px; margin: 6px 0 12px; }
-.detector-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(360px, 1.1fr); gap: 14px; align-items: start; }
+#llmHint { margin-top: 12px; }
+
+/* ==================== 检测器配置页（Detector） ==================== */
+/* 左右两栏：左侧运行状态（较窄），右侧配置表单（最小 360px 保证控件可读）；窄屏折叠为单列。 */
+.detector-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(360px, 1.1fr); gap: 16px; align-items: start; }
 .detector-layout > .panel { margin: 0; }
-.detector-status-kv { display: grid; grid-template-columns: 90px minmax(0,1fr); gap: 8px 12px; margin: 0; }
+/* 当前生效检测器键值表：90px 标签列 + 自适应值列。 */
+.detector-status-kv { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 8px 12px; margin: 0; }
 .detector-status-kv dt { color: var(--muted); }
 .detector-status-kv dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; }
-.detector-gateways { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 7px; margin-top: 16px; }
-.detector-gateway { padding: 9px; border: 1px solid var(--line-soft); border-radius: 8px; background: #fbfcff; }
+/* 各网关实例状态卡片：三列等宽网格；窄屏降为两列。 */
+.detector-gateways { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-top: 16px; }
+.detector-gateway {
+  padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
 .detector-gateway strong, .detector-gateway span { display: block; }
+.detector-gateway strong { font-family: var(--display); font-size: 12px; }
 .detector-gateway span { margin-top: 3px; color: var(--muted); font-size: 11px; }
-.detector-model-health { margin-top: 14px; padding: 10px 11px; border-radius: 8px; background: var(--panel-2); overflow-wrap: anywhere; }
-.detector-model-health strong { display: block; margin-bottom: 3px; }
+/* 模型健康摘要块：展示选中模型配置的状态/地址，允许长 URL 任意换行。 */
+.detector-model-health {
+  margin-top: 12px; padding: 10px 11px; border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); background: var(--panel-2); overflow-wrap: anywhere;
+}
+.detector-model-health strong { display: block; margin-bottom: 3px; font-family: var(--display); }
+.detector-model-health span { display: block; color: var(--muted); font-size: 11.5px; }
 .detector-layout label { margin: 12px 0 5px; }
 .detector-layout .detector-fields { margin-top: 12px; }
 .detector-fields > div { flex: 1; min-width: 0; }
-.detector-warning { margin-top: 12px; padding: 10px 11px; border: 1px solid #ecd8b2; border-radius: 8px; background: #fffaf0; color: #76541b; font-size: 11.5px; }
-.detector-warning strong { display: block; margin-bottom: 2px; }
+/* 应用配置风险警示：警告色描边与浅黄底，提示会重启所有检测网关。 */
+.detector-warning {
+  margin-top: 12px; padding: 10px 11px; border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm); background: var(--warn-soft); color: #6f4a0e; font-size: 11.5px;
+}
+.detector-warning strong { display: inline; font-weight: 600; }
+/* 配置主体纵向堆叠两个步骤，步骤之间用浅分隔线 + 顶部内边距区分。 */
 .detector-config-panel .panel-b { display: grid; gap: 16px; }
 .detector-config-step + .detector-config-step { border-top: 1px solid var(--line-soft); padding-top: 15px; }
+/* 步骤标题：数字徽章 + 标题文字。 */
 .detector-step-heading { display: flex; align-items: flex-start; gap: 10px; }
-.detector-step-heading > span { display: grid; place-items: center; flex: 0 0 25px; height: 25px; border-radius: 7px; background: var(--accent-soft); color: var(--accent); font: 650 11px var(--mono); }
-.detector-step-heading h3 { margin: 0; font-size: 13px; }
-.detector-url-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; align-items: end; }
+.detector-step-heading > span {
+  display: grid; place-items: center; flex: 0 0 25px; height: 25px; border-radius: 5px;
+  background: var(--accent-soft); color: var(--accent-strong); font: 600 11px var(--mono);
+}
+.detector-step-heading h3 { margin: 0; font: 600 13.5px/1.3 var(--display); }
+/* 模型配置选择行：下拉框自适应 + “重读配置”按钮固定宽度。 */
+.detector-url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .detector-url-row button { margin-bottom: 0; white-space: nowrap; }
 .detector-config-step > .hint { margin: 5px 0 0; }
 .detector-model-actions { align-items: center; margin-top: 8px; }
 .detector-model-actions .hint { margin: 0; }
 .detector-config-panel .detector-model-health { margin-top: 10px; }
-.detector-model-check { display: grid; gap: 3px; margin-top: 8px; padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--bg); color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+/* 模型探测结果块：默认中性色；is-ready 显示成功配色，is-error 显示错误配色。 */
+.detector-model-check {
+  display: grid; gap: 3px; margin-top: 8px; padding: 9px 10px;
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--bg-raised); color: var(--muted); font-size: 11px; overflow-wrap: anywhere;
+}
 .detector-model-check strong { color: var(--text); }
-.detector-model-check.is-ready { border-color: #b8dec6; background: #f4fbf6; }
-.detector-model-check.is-error { border-color: #e8c3c3; background: #fff7f7; color: var(--bad); }
-.detector-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
+.detector-model-check.is-ready { border-color: var(--ok-line); background: var(--ok-soft); }
+.detector-model-check.is-error { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
+/* 网关策略两列网格：当前检测器/动作 + 阈值/超时。 */
+.detector-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .detector-policy-grid label { margin-top: 10px; }
 .detector-config-actions { margin-top: 0; }
 .detector-config-panel #detectorConfigMessage { min-height: 16px; margin: 0; }
-.live-requests-panel { margin-top: 18px; }
-.live-requests-panel .panel-h { flex-wrap: wrap; }
-.live-requests-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
-.live-requests-tools #liveRequestsAll { font-size: 12px; }
-.live-requests-note { padding: 8px 14px 0; color: var(--muted); font-size: 11px; }
-.live-requests-table { min-width: 520px; }
-.live-requests-table th, .live-requests-table td { vertical-align: top; }
-.live-requests-table.review-table th:first-child { width: 54%; }
-.live-requests-table.review-table th:nth-child(2) { width: 118px; }
-.live-requests-table.review-table th:nth-child(3) { width: 124px; }
-.live-requests-table td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
-.live-requests-table .record-payload { max-width: 420px; }
-.live-requests-panel .pager { padding: 10px 14px 12px; }
 
-/* overview */
+/* ==================== 实验总览页（Overview） ==================== */
+/* 总览标题行：副标题较长，底部对齐操作按钮。 */
 .overview-heading { align-items: flex-end; }
-.page-sub { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
-.run-notice:not([hidden]) { color: var(--warn); font-weight: 550; }
-.overview-top-grid { display: grid; grid-template-columns: minmax(300px,.82fr) minmax(0,1.38fr); gap: 16px; align-items: stretch; }
+/* 顶部两栏：左侧所选实验（最小 300px，占比 .82），右侧 ARTEX 运行面板（占比 1.38），两卡片等高。 */
+.overview-top-grid {
+  display: grid; grid-template-columns: minmax(300px, .82fr) minmax(0, 1.38fr);
+  gap: 16px; align-items: stretch;
+}
 .overview-top-grid > .panel { margin: 0; min-width: 0; }
-.current-campaign-panel .panel-b { padding: 16px; }
-.current-campaign-panel .kv { grid-template-columns: 88px minmax(0,1fr); }
+.current-campaign-panel .panel-b { padding: 15px; }
+/* 所选实验键值表：标签列收窄至 88px，为值列留出更多空间。 */
+.current-campaign-panel .kv { grid-template-columns: 88px minmax(0, 1fr); }
+
+/* Token 用量区：顶部通过分隔线与实验基本信息区分开。 */
+.overview-token { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line-soft); }
+.token-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.token-heading h3 { margin: 0; font: 600 14px/1.3 var(--display); }
+.token-heading p { margin: 3px 0 0; font-size: 11.5px; }
+.token-section p { margin: 6px 0; }
+/* 三列汇总统计：数值使用等宽加粗 14px，便于快速核对输入/输出/总计 Token。 */
+.token-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; }
+.token-stats dt { color: var(--muted); font-size: 11.5px; }
+.token-stats dd { margin: 2px 0 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 按 worker/会话拆分的折叠面板：摘要文字使用强调色并加粗，提示可展开。 */
+.token-breakdown-panel { margin-top: 10px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
+.token-breakdown-panel summary, .log-details summary, .token-group summary { color: var(--accent); cursor: pointer; font-size: 11.5px; font-weight: 600; }
+.log-details[open] summary { margin-bottom: 8px; }
+.token-breakdown-panel .token-breakdown { padding-top: 4px; }
+/* 明细两列网格：每个 token-group 内含小表格，自身可横向滚动避免撑破卡片。 */
+.token-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 10px; }
+.token-group { overflow-x: auto; }
+.token-group h4 { margin: 0 0 6px; color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.token-group th, .token-group td { padding: 5px 7px; font-size: 11.5px; }
+/* 运行日志折叠区：顶部条线与内边距，与 Token 区块分隔。 */
+.overview-log { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+
+/* ARTEX 运行面板：三列统计 + 任务详情 + 说明消息。 */
 .artex-panel { min-width: 0; }
-.artex-panel .panel-h { min-height: 47px; }
-.artex-stats { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
-.artex-stats .stat { padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px; }
+.artex-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+/* 运行面板内的统计瓦片使用浅底描边而非全局 stats 的分隔线网格；大数字使用 clamp 随视口缩放。 */
+.artex-stats .stat {
+  padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.artex-stats .stat .k { font-size: 11px; }
 .artex-stats .stat .v { font-size: clamp(14px, 1.5vw, 19px); overflow-wrap: anywhere; }
 .artex-stats .stat .s { line-height: 1.35; overflow-wrap: anywhere; }
 .artex-panel #overviewArtexMessage { margin: 10px 0 0; }
-.artex-detail { margin-top: 12px; display: grid; gap: 10px; }
+/* 任务详情容器：纵向排列任务头、双栏内容（目标/活动与发现/约束）和提示。 */
+.artex-detail { display: grid; gap: 10px; margin-top: 12px; }
 .artex-task-head { padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .artex-task-title { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
-.artex-task-title strong { font-size: 12.5px; overflow-wrap: anywhere; }
+.artex-task-title strong { font-family: var(--display); font-size: 12.5px; overflow-wrap: anywhere; }
 .artex-task-meta { margin-top: 4px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.artex-task-note { margin: 0; padding: 7px 9px; border: 1px solid #e7c9c9; border-radius: 7px; background: #fdf3f3; color: var(--bad); font-size: 11.5px; overflow-wrap: anywhere; }
-.artex-detail-grid { display: grid; grid-template-columns: minmax(0,.92fr) minmax(0,1.08fr); gap: 10px; align-items: start; }
+/* 任务级错误/告警说明：使用错误色条块强调。 */
+.artex-task-note {
+  margin: 0; padding: 7px 9px; border: 1px solid var(--bad-line); border-radius: var(--radius-sm);
+  background: var(--bad-soft); color: var(--bad); font-size: 11.5px; overflow-wrap: anywhere;
+}
+/* 任务详情双栏：左列目标与活动，右列发现与约束；窄屏（720px 以下）折叠为单列。 */
+.artex-detail-grid { display: grid; grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr); gap: 10px; align-items: start; }
 .artex-detail-col { display: grid; gap: 10px; min-width: 0; }
-.artex-block { min-width: 0; padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: #fbfcff; }
-.artex-block h4 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 7px; font-size: 12px; }
-.artex-block h4 .muted { font-weight: 400; font-size: 11px; }
+/* 详情子块：浅底圆角卡片，标题行两端对齐（如“目标 + 计数”）。 */
+.artex-block {
+  min-width: 0; padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.artex-block h4 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 7px; font: 600 12px/1.4 var(--display); }
+.artex-block h4 .muted { font-weight: 400; font-size: 11px; font-family: var(--sans); }
 .artex-empty { margin: 0; color: var(--muted); font-size: 11px; }
+/* 目标列表与活动列表：去默认列表样式，限制最大高度后内部滚动，避免单个面板无限拉长。 */
 .artex-goals, .artex-activity { list-style: none; margin: 0; padding: 0 2px 0 0; max-height: 190px; overflow: auto; }
 .artex-goals { display: grid; gap: 5px; }
-.artex-goal { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 6px; align-items: start; font-size: 11.5px; line-height: 1.4; }
+.artex-goal { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: start; font-size: 11.5px; line-height: 1.5; }
+/* 性能优化：列表项较多时使用 content-visibility 跳过视口外渲染，并用固有尺寸估计值稳定滚动条。 */
+.artex-goal, .artex-event, .artex-finding { content-visibility: auto; contain-intrinsic-size: auto 28px; }
 .artex-goal .tag { white-space: nowrap; }
+/* 目标文本限制两行并省略溢出，完整内容可通过 title 或详情查看。 */
 .artex-goal-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+/* 发现列表：最多 190px 高并滚动；每条发现为白底小卡片。 */
 .artex-findings { display: grid; gap: 7px; max-height: 190px; overflow: auto; }
-.artex-finding { padding: 7px 8px; border: 1px solid var(--line-soft); border-radius: 7px; background: var(--panel); }
-.artex-finding-head { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; line-height: 1.4; }
-.artex-finding-head strong { overflow-wrap: anywhere; }
-.artex-finding-summary { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.artex-finding { padding: 8px 9px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel); }
+.artex-finding-head { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; line-height: 1.45; }
+.artex-finding-head strong { overflow-wrap: anywhere; font-weight: 600; }
+/* 发现摘要最多显示四行，超出省略。 */
+.artex-finding-summary { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+/* 活动时间线：最大高度 380px；每条由时间列（56px，跨两行）与内容列组成。 */
 .artex-activity { display: grid; gap: 6px; max-height: 380px; }
-.artex-event { display: grid; grid-template-columns: 58px minmax(0,1fr); gap: 2px 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line-soft); font-size: 11px; line-height: 1.4; }
+.artex-event { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 2px 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line-soft); font-size: 11px; line-height: 1.45; }
 .artex-event:last-child { padding-bottom: 0; border-bottom: 0; }
 .artex-event-time { grid-row: span 2; color: var(--muted); font-size: 10.5px; }
 .artex-event-tag { color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+/* 事件正文限制两行；错误事件的标签与正文切换为错误色。 */
 .artex-event-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .artex-event.is-error .artex-event-tag, .artex-event.is-error .artex-event-text { color: var(--bad); }
+/* 约束折叠区：摘要为强调色链接样式，展开后内容最多 180px 高并滚动。 */
 .artex-constraints { font-size: 11.5px; }
 .artex-constraints summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 .artex-constraint-body { display: grid; gap: 5px; margin-top: 7px; max-height: 180px; overflow: auto; }
-.artex-scope-item, .artex-constraint-item { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.artex-scope-item, .artex-constraint-item { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .artex-scope-item .muted { font-size: 11px; }
-.log-details summary { color: var(--accent); font-weight: 600; cursor: pointer; }
-.log-details[open] summary { margin-bottom: 8px; }
-.overview-graph-panel, .requests-panel, .history-panel { margin-top: 18px; }
-.current-campaign-panel .overview-token { padding: 14px 0 0; margin-top: 14px; }
-.overview-token .token-heading { align-items: center; }
-.overview-token .token-heading p { margin: 3px 0 0; font-size: 11px; }
-.overview-token .token-stats { grid-template-columns: repeat(3, minmax(0,1fr)); }
-.token-breakdown-panel { margin-top: 10px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
-.token-breakdown-panel summary { color: var(--accent); cursor: pointer; font-size: 11px; font-weight: 600; }
-.token-breakdown-panel .token-breakdown { padding-top: 4px; }
-.overview-log { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+
+/* ==================== 实时请求面板（Live Requests） ==================== */
+.live-requests-panel { margin-top: 16px; }
+.live-requests-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.live-requests-tools #liveRequestsAll { font-size: 12px; }
+/* 口径说明文字：位于工具条上方，使用浅色小字解释“实时请求”包含未检出项。 */
+.live-requests-note { padding: 9px 14px 0; color: var(--muted); font-size: 11.5px; }
+/* 实时表格最小宽度 520px，窄屏下由 table-scroll 横向滚动；三列宽度按内容重要度分配。 */
+.live-requests-table { min-width: 520px; }
+.live-requests-table th, .live-requests-table td { vertical-align: top; }
+.live-requests-table.review-table th:first-child { width: 54%; }
+.live-requests-table.review-table th:nth-child(2) { width: 128px; }
+.live-requests-table.review-table th:nth-child(3) { width: 132px; }
+.live-requests-table td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+/* 参数值摘要限制最大宽度，避免长 Payload 撑破列宽。 */
+.live-requests-table .record-payload { max-width: 420px; }
+.live-requests-panel .pager { padding: 10px 14px 12px; }
+
+/* ==================== 历史实验面板（History） ==================== */
+.history-panel { margin-top: 16px; }
 .history-heading { align-items: center; }
-.history-tools { display: flex; align-items: center; gap: 14px; }
+.history-tools { display: flex; align-items: center; gap: 12px; }
 .history-tools label { display: flex; align-items: center; gap: 7px; margin: 0; white-space: nowrap; }
-.history-tools select { width: auto; min-width: 68px; padding: 5px 8px; background: var(--bg); }
+.history-tools select { width: auto; min-width: 68px; min-height: 28px; padding: 3px 7px; background: var(--panel); }
+/* 历史表格横向最小宽度 880px，保证多列不挤压换行；单元格默认不换行。 */
+.history { min-width: 880px; }
+.history td, .history th { white-space: nowrap; }
+/* 首列实验 ID：最大宽度 190px，单行省略；内部链接同样截断，完整 ID 可通过 title 查看。 */
+.history td:first-child { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+.history td:first-child .table-link { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* 历史分页器：右对齐的紧凑按钮组，顶部浅分隔线。 */
 .history-pager { display: flex; align-items: center; justify-content: flex-end; gap: 7px; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
-.history-pager button { padding: 5px 9px; font-size: 11.5px; }
-.campaign-dialog {
-  width: min(600px, calc(100vw - 28px)); max-height: min(86vh, 760px); overflow: auto;
-  padding: 22px; border: 1px solid var(--line); border-radius: 14px; color: var(--text);
-  background: var(--panel); box-shadow: 0 24px 70px rgba(22,35,59,.24);
-}
-.campaign-dialog::backdrop { background: rgba(14,25,44,.48); backdrop-filter: blur(2px); }
-.campaign-dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
-.campaign-dialog-head h2 { margin: 0; font-size: 21px; }
-.campaign-dialog-head p { margin: 4px 0 0; color: var(--muted); }
-.campaign-dialog-head button { min-width: 34px; padding: 3px; font-size: 20px; line-height: 1.2; }
-.campaign-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
-.campaign-form-grid label { display: grid; gap: 5px; margin: 0; }
-.campaign-form-grid #runDvwaLevelField[hidden] { display: none; }
-.campaign-form-grid .campaign-goal { grid-column: 1/-1; }
-.campaign-goal small { color: var(--muted); font-size: 11px; font-weight: 400; }
-.campaign-target-note { align-self: end; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 7px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.campaign-target-note code { color: var(--text); overflow-wrap: anywhere; }
-.campaign-mode-note { margin: 16px 0; color: var(--muted); font-size: 11.5px; }
-.campaign-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
-.panel-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.history-pager button { min-height: 28px; padding: 4px 9px; font-size: 11.5px; }
+
+/* ==================== 探索攻击链路图（Exploration Graph） ==================== */
+/* 图谱面板：隐藏超出圆角的内容；总览中的视口高度限制在 282~360px，避免占据过多首屏空间。 */
+.overview-graph-panel { margin-top: 16px; overflow: hidden; }
 .overview-graph-legend { padding: 10px 14px 0; }
+/* 缩放工具栏：紧凑按钮组与等宽缩放百分比标签。 */
+.graph-tools { display: flex; align-items: center; gap: 4px; }
+.graph-tools button { min-width: 28px; min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.graph-tools .graph-zoom-label { min-width: 44px; text-align: center; color: var(--muted); font: 11.5px var(--mono); }
 .overview-graph-panel .overview-graph-scroll { min-height: 282px; max-height: 360px; }
 .overview-graph-panel .overview-graph-canvas { min-height: 282px; }
-.workspace .overview-graph-scroll .g-node.compact {
-  gap: 4px; padding: 8px 9px; border-radius: 9px; box-shadow: 0 1px 2px rgba(22, 35, 59, .05);
-}
-.workspace .overview-graph-scroll .g-node.compact .g-glyph {
-  flex-basis: 20px; width: 20px; height: 20px; font-size: 10px;
-}
-.workspace .overview-graph-scroll .g-node.compact .g-kind { font-size: 12px; }
-.workspace .overview-graph-scroll .g-node.compact .g-summary {
-  -webkit-line-clamp: 2; font-size: 11.5px; line-height: 1.4;
-}
-.workspace .overview-graph-scroll .g-node.compact .g-node-foot .tag { font-size: 9.5px; }
-.overview-node-detail { border-top: 1px solid var(--line); background: #fcfbf9; }
-.overview-node-detail-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
-}
-.overview-node-detail-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
-.overview-node-detail .graph-detail { max-height: 420px; padding: 12px 14px; overflow-y: auto; }
-
-/* request pager */
-.pager {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px;
-  padding: 10px 14px; border-top: 1px solid var(--line-soft);
-}
-.pager-info { color: var(--muted); font-size: 11.5px; }
-.pager-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.pager-actions button { padding: 5px 9px; font-size: 11.5px; }
-.pager-page { min-width: 88px; text-align: center; font: 11.5px var(--mono); }
-.page-size { display: flex; align-items: center; gap: 5px; margin: 0 0 0 5px; font-size: 11px; }
-.page-size select { width: auto; padding: 4px 22px 4px 7px; font-size: 11.5px; }
-
-@media (max-width: 1100px) {
-  .history th:nth-child(8), .history td:nth-child(8),
-  .history th:nth-child(9), .history td:nth-child(9) { display: none; }
-}
-@media (max-width: 1080px) {
-  .overview-top-grid { grid-template-columns: minmax(0,1fr); }
-  .overview-top-grid > .panel + .panel { margin-top: 0; }
-  .detector-layout { grid-template-columns: minmax(0,1fr); }
-  .detector-gateways { grid-template-columns: repeat(2, minmax(0,1fr)); }
-}
-
-/* reports */
-.report-meta { margin: 0 0 12px; color: var(--muted); overflow-wrap: anywhere; }
-.report-stats .stat .v { font-size: clamp(14px, 3vw, 23px); overflow-wrap: anywhere; }
-.report-positions { margin-top: 14px; }
-
-/* token usage */
-.token-section { padding: 13px 14px; border-top: 1px solid var(--line-soft); }
-.token-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.token-heading h3 { margin: 0; font-size: 14px; }
-.token-section p { margin: 6px 0; }
-.token-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 9px 0 0; }
-.token-stats dt { color: var(--muted); font-size: 12px; }
-.token-stats dd { margin: 2px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; font-weight: 650; }
-.token-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 12px; }
-.token-group h4 { margin: 0 0 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.token-group th, .token-group td { padding: 5px 7px; }
-.token-group table { font-size: 11.5px; }
-
-/* samples */
-.sample-toolbar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
-  padding: 10px 14px 0;
-}
-.sample-filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.workspace .sample-filter {
-  min-height: 0; padding: 3px 9px; border-radius: 999px;
-  color: var(--muted); font-size: 11px;
-}
-.workspace .sample-filter .n {
-  margin-left: 5px; color: inherit; font-family: var(--mono); font-variant-numeric: tabular-nums;
-}
-.workspace .sample-filter[aria-pressed="true"] {
-  background: var(--accent-soft); border-color: #6a8cdb; color: var(--accent);
-}
-.sample-toolbar input[type="search"] { width: min(300px, 100%); margin-left: auto; }
-.history { min-width: 840px; }
-.history td, .history th { white-space: nowrap; }
-.history td:first-child { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
-.history td:first-child .table-link {
-  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
-}
-/* exploration graph */
+/* 完整图谱页容器与标题区（供完整图谱页面复用）。 */
 .graph-panel { overflow: hidden; }
 .graph-head { gap: 10px 14px; flex-wrap: wrap; }
+/* 图例：节点类型色块（方形）与关系类型色块（圆形，span.rel i）区分形状。 */
 .graph-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 11px; }
 .graph-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .graph-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
 .graph-legend span.rel i { border-radius: 50%; }
+/* 可滚动画布视口：点阵背景随内容滚动，提供网格参考；桌面端空白处可按住拖动平移。 */
 .graph-scroll {
-  overflow: auto; min-height: 420px; max-height: 68vh;
-  background: radial-gradient(circle, #dfe7f2 1px, transparent 1px) 0 0 / 22px 22px, #fbfcff;
+  overflow: auto; min-height: 420px; max-height: 68vh; cursor: grab; user-select: none;
+  background: radial-gradient(circle, #d8e2f0 1px, transparent 1px) 0 0 / 20px 20px, var(--bg-raised);
 }
+/* 拖拽中：视口与节点光标均切换为 grabbing；is-dragging 由 enableGraphPan 在超过移动阈值后添加。 */
+.graph-scroll.is-dragging { cursor: grabbing; }
+.graph-scroll.is-dragging .g-node { cursor: grabbing; }
+/* 键盘聚焦画布时用内缩轮廓提示当前焦点，因画布贴边使用负偏移避免被 overflow 裁切。 */
+.graph-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* 画布与图层：canvas 由 JS 设置绝对像素宽高；SVG 边层与节点层叠放，边层不拦截鼠标事件。 */
 .graph-canvas { position: relative; min-width: 100%; min-height: 420px; }
 .graph-edges { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .graph-nodes { position: absolute; inset: 0; }
+/* 边标签：在文字下方描一圈背景色描边（paint-order: stroke），避免文字与连线重叠时难以辨认。 */
 .graph-edge-label {
-  font: 600 10.5px ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
-  paint-order: stroke; stroke: #fbfcff; stroke-width: 4px; stroke-linejoin: round;
+  font: 600 10.5px var(--display);
+  paint-order: stroke; stroke: var(--bg-raised); stroke-width: 4px; stroke-linejoin: round;
 }
+/* 节点按钮：绝对定位在布局坐标上，左侧 4px 类型色条由 --kind 自定义属性控制。 */
 .workspace .g-node {
   position: absolute; display: grid; gap: 6px; align-content: start; width: 236px; min-height: 128px;
   padding: 10px 11px; z-index: 1; cursor: pointer; text-align: left;
-  border: 1px solid var(--line); border-left: 4px solid var(--kind); border-radius: 11px;
-  background: var(--panel); box-shadow: 0 1px 2px rgba(22, 35, 59, .06);
+  border: 1px solid var(--line); border-left: 4px solid var(--kind); border-radius: var(--radius);
+  background: var(--panel); box-shadow: 0 1px 2px rgba(18, 32, 56, .06);
 }
+/* 节点悬停：提升阴影与边框强调；保留左侧类型色条不被覆盖。 */
 .workspace .g-node:hover:not(:disabled) {
-  background: #fff; border-color: var(--line); border-left-color: var(--kind);
-  box-shadow: 0 6px 18px rgba(22, 35, 59, .13);
+  background: #fff; border-color: var(--accent-line); border-left-color: var(--kind);
+  box-shadow: 0 5px 14px rgba(18, 32, 56, .11);
 }
-.workspace .g-node[aria-pressed="true"] { outline: 2px solid #6a8cdb; outline-offset: 1px; }
+/* 选中节点：通过 aria-pressed="true" 语义状态绘制 2px 强调色轮廓。 */
+.workspace .g-node[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
 .g-node-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* 类型徽记：22px 方形色块，白色单字 + 类型色背景。 */
 .g-glyph {
   display: grid; place-items: center; flex: 0 0 22px; width: 22px; height: 22px;
-  border-radius: 6px; background: var(--kind); color: #fff; font-size: 11px; font-weight: 700;
+  border-radius: 4px; background: var(--kind); color: #fff; font-size: 11px; font-weight: 700;
 }
-.g-kind { font-size: 13px; font-weight: 650; }
-.g-prio { margin-left: auto; padding: 0 5px; border-radius: 4px; background: #fdf0df; color: #9a5a12; font-size: 10px; font-weight: 650; }
+.g-kind { font: 600 13px/1.2 var(--display); }
+/* 优先级与节点编号均靠右；同时出现时 g-id 取消自动左边距，紧贴优先级标签。 */
+.g-prio { margin-left: auto; padding: 0 5px; border-radius: 3px; background: var(--warn-soft); color: var(--warn); font-size: 10px; font-weight: 650; }
 .g-id { margin-left: auto; color: var(--muted); font: 10px var(--mono); }
 .g-prio + .g-id { margin-left: 0; }
+/* 节点摘要：最多三行，超出省略。 */
 .g-summary {
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-  color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere;
+  color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere;
 }
+/* 节点底部：状态标签与来源/时间信息两端对齐，mt-auto 将其推至卡片底部。 */
 .g-node-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; }
 .g-origin { color: var(--muted); font: 10px var(--mono); }
+/* 总览内嵌图谱的紧凑节点：缩小内边距、图标、摘要行数（2 行）和底部标签字号，以容纳更多节点。 */
+.workspace .overview-graph-scroll .g-node.compact {
+  gap: 4px; padding: 8px 9px; border-radius: var(--radius-sm); box-shadow: 0 1px 2px rgba(18, 32, 56, .05);
+}
+.workspace .overview-graph-scroll .g-node.compact .g-glyph { flex-basis: 20px; width: 20px; height: 20px; font-size: 10px; }
+.workspace .overview-graph-scroll .g-node.compact .g-kind { font-size: 12px; }
+.workspace .overview-graph-scroll .g-node.compact .g-summary { -webkit-line-clamp: 2; font-size: 11.5px; line-height: 1.4; }
+.workspace .overview-graph-scroll .g-node.compact .g-node-foot .tag { font-size: 9.5px; }
 .graph-hint { margin: 0; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
+/* 完整图谱详情面板（与总览内嵌详情共用 graph-detail 内容样式）。 */
 .graph-detail-panel { margin-top: 14px; }
 .graph-detail { padding: 14px; }
 .graph-kv { margin: 0 0 14px; }
+/* 详情分区：以浅分隔线区分基本信息、探索内容、关联边与原始 JSON。 */
 .graph-content { padding: 12px 0; border-top: 1px solid var(--line-soft); }
-.graph-content h4 {
-  margin: 0 0 8px; color: var(--muted); font-size: 12px; font-weight: 600;
-  letter-spacing: .05em; text-transform: uppercase;
-}
+.graph-content h4 { margin: 0 0 8px; color: var(--muted); font-size: 11.5px; font-weight: 600; }
 .graph-field + .graph-field { margin-top: 10px; }
 .graph-field-label { margin-bottom: 4px; color: var(--muted); font-size: 11px; }
-.graph-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+/* 字段正文保留换行并允许长串任意换行；对象/数组使用 pre 等宽格式化展示并可滚动。 */
+.graph-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
 .graph-field pre, .graph-raw pre {
-  margin: 6px 0 0; padding: 8px; max-height: 320px; overflow: auto;
-  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg);
-  font: 11.5px/1.5 var(--mono);
+  margin: 6px 0 0; padding: 9px; max-height: 320px; overflow: auto;
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--bg-raised);
+  font: 11.5px/1.55 var(--mono);
 }
+/* 关联边列表：每项由关系标签和 from -> to 节点编号组成。 */
 .graph-rel-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .graph-rel-list li { display: flex; align-items: center; gap: 8px; }
 .graph-raw { padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .graph-raw summary { color: var(--accent); font-weight: 600; cursor: pointer; }
+/* 总览内嵌节点详情：挂在图谱面板底部，浅蓝灰底；内容区最大 420px 高并内部滚动。 */
+.overview-node-detail { border-top: 1px solid var(--line); background: var(--panel-2); }
+.overview-node-detail-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+}
+.overview-node-detail-head h3 { margin: 0; font: 600 13.5px/1.3 var(--display); }
+.overview-node-detail .graph-detail { max-height: 420px; padding: 12px 14px; overflow-y: auto; }
 
+/* ==================== 新建实验对话框（Campaign Dialog） ==================== */
+/* 原生 dialog：宽 min(620px, 视口-28px)，高度限制在 86vh/760px 内可滚动；::backdrop 提供半透明模糊遮罩。 */
+.campaign-dialog {
+  width: min(620px, calc(100vw - 28px)); max-height: min(86vh, 760px); overflow: auto;
+  padding: 22px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); color: var(--text); box-shadow: 0 24px 64px rgba(18, 32, 56, .22);
+  overscroll-behavior: contain;
+}
+.campaign-dialog::backdrop { background: rgba(12, 26, 48, .5); backdrop-filter: blur(2px); }
+/* 对话框头部：标题/说明与右上角关闭按钮两端对齐。 */
+.campaign-dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
+.campaign-dialog-head h2 { margin: 0; font: 600 21px/1.2 var(--display); }
+.campaign-dialog-head p { margin: 5px 0 0; color: var(--muted); font-size: 12.5px; }
+.campaign-dialog-head button { min-width: 32px; padding: 2px; font-size: 19px; line-height: 1.2; }
+/* 表单两列网格：label 自身改为 grid 以让控件位于文字下方；测试目标跨两列。 */
+.campaign-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.campaign-form-grid label { display: grid; gap: 5px; margin: 0; }
+.campaign-form-grid #runDvwaLevelField[hidden] { display: none; }
+.campaign-form-grid .campaign-goal { grid-column: 1 / -1; }
+.campaign-goal small { color: var(--muted); font-size: 11px; font-weight: 400; }
+/* 靶场提示块：与相邻控件底部对齐，浅底小字，允许 URL 换行。 */
+.campaign-target-note {
+  align-self: end; padding: 8px 10px; border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); background: var(--panel-2); color: var(--muted);
+  font-size: 11px; overflow-wrap: anywhere;
+}
+.campaign-target-note code { color: var(--text); font-family: var(--mono); }
+.campaign-mode-note { margin: 16px 0; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+.campaign-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+
+/* ==================== 设置页补充（Settings Extras） ==================== */
+/* 待接入靶场区：顶部浅分隔线与已接入靶场区分；标题中的 muted 说明仅作附注。 */
+.candidate-labs { border-top: 1px solid var(--line-soft); }
+.candidate-labs-title { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font: 600 12.5px/1.4 var(--display); }
+.candidate-labs-title .muted { font-weight: 400; font-size: 11px; font-family: var(--sans); }
+.candidate-lab .lab-name { flex-wrap: wrap; }
+.candidate-lab .lab-name .muted { font-weight: 400; font-size: 11px; }
+
+/* ==================== 页面级响应式断点（Responsive） ==================== */
+/* <=1100px：历史实验表格隐藏第 8、9 列（结束时间与耗时），优先保留关键状态信息。 */
+@media (max-width: 1100px) {
+  .history th:nth-child(8), .history td:nth-child(8),
+  .history th:nth-child(9), .history td:nth-child(9) { display: none; }
+}
+/* <=1080px：总览两栏、检测器两栏、设置两栏全部折叠为单列；网关状态卡片改为两列。 */
+@media (max-width: 1080px) {
+  .overview-top-grid { grid-template-columns: minmax(0, 1fr); }
+  .overview-top-grid > .panel + .panel { margin-top: 0; }
+  .detector-layout { grid-template-columns: minmax(0, 1fr); }
+  .detector-gateways { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-grid { grid-template-columns: minmax(0, 1fr); }
+}
+/* <=720px：表单与详情块进一步单列化；对话框收窄内边距；统计瓦片降为两列；活动区高度降低。 */
 @media (max-width: 720px) {
-  .detector-policy-grid { grid-template-columns: minmax(0,1fr); gap: 0; }
-  .detector-url-row { grid-template-columns: minmax(0,1fr); }
+  .detector-policy-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .detector-url-row { grid-template-columns: minmax(0, 1fr); }
   .detector-url-row button { justify-self: start; }
   .token-breakdown { grid-template-columns: minmax(0, 1fr); }
   .token-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .overview-token .token-stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .campaign-dialog { padding: 17px; }
-  .campaign-form-grid { grid-template-columns: minmax(0,1fr); }
+  .campaign-form-grid { grid-template-columns: minmax(0, 1fr); }
   .campaign-form-grid .campaign-goal { grid-column: auto; }
   .history-tools { flex-wrap: wrap; justify-content: flex-end; }
   .history-pager { justify-content: center; flex-wrap: wrap; }
   .llm-profile-toolbar { grid-template-columns: minmax(0, 1fr) auto; }
   .llm-profile-toolbar .field { grid-column: 1 / -1; }
-  .artex-stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
-  .artex-detail-grid { grid-template-columns: minmax(0,1fr); }
+  .artex-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .artex-detail-grid { grid-template-columns: minmax(0, 1fr); }
   .artex-activity { max-height: 280px; }
 }
-@media (max-width: 1080px) {
-  .settings-grid { grid-template-columns: minmax(0, 1fr); }
+/* <=520px：ARTEX 与 Token 统计保持两列布局，压缩为最小可读宽度。 */
+@media (max-width: 520px) {
+  .artex-stats, .token-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-
-/* candidate labs (disabled by default) */
-.candidate-labs { border-top: 1px solid var(--line-soft); padding-top: 12px; }
-.candidate-labs-title { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; font-weight: 600; }
-.candidate-labs-title .muted { font-weight: 400; font-size: 11px; }
-.candidate-lab .lab-name { flex-wrap: wrap; }
-.candidate-lab .lab-name .muted { font-weight: 400; font-size: 11px; }

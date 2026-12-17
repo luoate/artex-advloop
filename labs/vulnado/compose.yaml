@@ -1,10 +1,30 @@
+# ============================================================================
+# OWASP Vulnado 靶场 Docker Compose 定义（Compose 项目名 artex-vulnado）
+# ----------------------------------------------------------------------------
+# 拓扑：
+#   db            PostgreSQL 16（固定 digest），Vulnado 的业务数据库；
+#   internal-site nginx 静态站，提供内网目标文件（供 SSRF 等场景访问）；
+#   vulnado       Spring Boot 应用（镜像 artex/vulnado:pilot），容器内监听 8080；
+#   vulnado-ingress nginx 入口反代，将宿主 127.0.0.1:18085 转发到 vulnado:8080。
+# 真值日志：
+#   - PostgreSQL 开启 logging_collector=on 与 log_statement=all，日志写入容器
+#     /var/log/postgresql/postgres.log，挂载到宿主 labs/vulnado/gt；
+#     记录所有 SQL 语句（含参数化查询），供控制台/评测按请求关联真值。
+# 数据卷：匿名/命名卷 vulnado-data 持久化 PostgreSQL 数据目录。
+# 网络：lab 为 internal 网络隔离后端服务；host-ingress 仅 ingress 使用以发布宿主端口。
+# ============================================================================
 services:
+  # 数据库服务：PostgreSQL 16，启用全量语句日志。
   db:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
+      # 初始化数据库名、用户与密码（仅本地靶场使用）。
       POSTGRES_DB: vulnado
       POSTGRES_USER: vulnado
       POSTGRES_PASSWORD: vulnado
+    # 通过多个 -c 参数覆盖 PostgreSQL 配置：
+    # 收集 stderr 日志到 /var/log/postgresql/postgres.log，关闭轮转（age/size=0），
+    # 日志前缀包含时间、PID、应用名，并记录所有 SQL 语句（log_statement=all）。
     command:
       - postgres
       - -c
@@ -26,8 +46,10 @@ services:
       - -c
       - log_statement=all
     volumes:
+      # 数据目录持久化；宿主 gt 目录挂载为容器日志目录，保存 postgres.log 真值日志。
       - vulnado-data:/var/lib/postgresql/data
       - ./gt:/var/log/postgresql
+    # 健康检查：pg_isready 检查 vulnado 数据库是否可接受连接。
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vulnado -d vulnado"]
       interval: 3s
@@ -38,6 +60,7 @@ services:
     networks:
       - lab
 
+  # 内部站点：只读提供 labs/vulnado/app/internal_site 静态文件，供应用/攻击场景访问。
   internal-site:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -46,15 +69,19 @@ services:
     networks:
       - lab
 
+  # 应用服务：Spring Boot Vulnado，环境变量指定 PostgreSQL 连接和 8080 端口。
   vulnado:
     image: artex/vulnado:pilot
     build:
+      # 构建上下文为 ./app（包含 pom.xml/Dockerfile）；支持通过 DOCKER_BUILD_PROXY 注入代理。
       context: ./app
       args:
         HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
         HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
         NO_PROXY: localhost,127.0.0.1,db,internal-site
     environment:
+      # PostgreSQL 连接参数指向内部 db 服务；SERVER_PORT 为容器内 Spring Boot 监听端口；
+      # VULNADO_RESET=0 表示保留现有数据（由 labs-docker.sh reset 决定是否重置）。
       PGHOST: db:5432
       PGDATABASE: vulnado
       PGUSER: vulnado
@@ -62,10 +89,12 @@ services:
       SERVER_PORT: 8080
       VULNADO_RESET: "0"
     depends_on:
+      # 等待数据库健康、内部站点启动后再启动应用。
       db:
         condition: service_healthy
       internal-site:
         condition: service_started
+    # 健康检查：GET 客户端登录页返回成功即视为就绪。
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/client/login.html >/dev/null"]
       interval: 5s
@@ -76,11 +105,13 @@ services:
     init: true
     security_opt:
       - no-new-privileges:true
+    # 丢弃全部 capabilities，应用无需特权。
     cap_drop:
       - ALL
     networks:
       - lab
 
+  # 入口反向代理：仅绑定宿主回环 127.0.0.1:18085，转发到 vulnado:8080。
   vulnado-ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -111,9 +142,11 @@ services:
       - lab
       - host-ingress
 
+# 数据卷：vulnado-data 使用 Compose 默认命名（带项目前缀），仅 db 使用。
 volumes:
   vulnado-data:
 
+# 网络：lab 内部隔离后端服务；host-ingress 用于 ingress 发布宿主端口。
 networks:
   lab:
     internal: true

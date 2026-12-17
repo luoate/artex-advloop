@@ -188,14 +188,14 @@ dashboard/static/
 ├─ index.html        # 只保留页面骨架
 ├─ css/
 │  ├─ base.css       # 主题、侧栏、表单、表格等通用组件
-│  └─ pages.css      # 总览 / 实时请求 / 检测器配置 / 报告
+│  └─ pages.css      # 总览（含请求复核）/ 检测器配置
 └─ js/
    ├─ app.js         # 启动、轮询、顶栏状态、注册页面
    ├─ core/          # api、store、router、dom、campaigns、exploration、toast
-   └─ views/         # overview / trace / reports / detector / settings
+   └─ views/         # overview / detector / settings（review.js 为总览内嵌的请求复核面板）
 ```
 
-页面按“实验总览 → 请求复核 → 评估与数据集 → 检测器配置 → 环境与设置”组织；
+页面按“实验总览（内嵌请求复核面板）→ 检测器配置 → 环境与设置”组织；
 共享状态由 `core/store.js` 维护，快速实验状态与环境健康检查分开轮询，路由和页面渲染由 `core/router.js` 与 `views/*.js` 负责。
 界面时间统一按北京时间（`Asia/Shanghai`，UTC+8）显示；归档文件仍保存 UTC ISO 时间，便于跨时区比较。
 
@@ -241,15 +241,14 @@ dashboard/static/
    点击请求可在「请求 / 响应报文」区查看该请求的完整请求报文、响应报文、成功标志与依据；
    「真值证据」区列出数据库日志中的基线 SQL 与实际执行 SQL（高亮载荷部分）和证据类型，
    因为 401/500 等 HTTP 响应本身无法证明注入是否生效。
-   「请求复核」页的「导出当前筛选样本」按钮直接导出当前筛选结果（分类、路由、搜索词、是否仅含 Payload 与列表所见一致），
+   总览内请求复核面板的「导出当前筛选样本」按钮直接导出当前筛选结果（分类、路由、搜索词、是否仅含 Payload 与列表所见一致），
    下载 JSONL（含 `attack_success` 攻击成功标志、请求报文与原始响应报文、Payload、检测判定与真值证据等），
    用于平台外的标注与模型训练。接口为 `GET /api/campaigns/<id>/export?category=...&route=...&status=...&q=...&payload_only=...`，
    单条报文明细为 `GET /api/campaigns/<id>/samples/<request_id>`。
-6. **实时观察**：总览的「实时请求」默认显示网关收到的全部请求，包括未检出请求；可按分类、关键词、Payload 筛选并分页：
-   「全部 / 未检出 / 已检出」分类 + 搜索框 + 「仅显示有参数值」+ 分页（默认每页 10 条）。
-   实验运行中直接读网关日志，未检出请求也会显示观察到的参数值；未检出不代表绕过；
-   运行中约每 2 秒刷新。ARTEX 探索图在任务运行时约每 4.5 秒刷新。
-   点请求 ID 或「查看全部请求 →」进入请求复核页，可查看完整链路并做独立标注。
+6. **实时观察**：总览内嵌的「请求复核」面板已替代原实时请求页，默认勾选「仅含 Payload」，可按分类、路由、状态码、关键词筛选并分页：
+   「全部 / 未检出 / 成功注入 / 已检出」分类；实验运行中直接读网关日志并约每 2 秒静默刷新，未检出请求也会显示观察到的参数值，未检出不代表绕过；
+   运行中的行可点击查看请求/响应报文（来自网关原始录制，HTML 响应支持 Raw/渲染页面切换），实验结束后自动切换为归档视图，可做独立标注并导出当前筛选样本。
+   ARTEX 探索图在任务运行时约每 4.5 秒刷新。
 7. **检测器配置**：可选择 Rules v0 或配置文件中的模型配置，设置阈值、观察/阻断模式和模型超时。
    模型配置统一写在 `config/models.json`（含适配器、服务地址、期望版本、失败策略与本地启动命令，支持多个模型 profile；不再使用 `.local/models.json` 覆盖），在页面点击「重读配置」。
    详见[模型配置清单](docs/model-profiles.md)。
@@ -273,8 +272,9 @@ ARTEX 只在 BaseURL 后追加 `/chat/completions`，不会补 `/v1`。控制台
 自动补 `/v1`：填 `http://192.168.38.36` 实际保存为 `http://192.168.38.36/v1`。
 
 快速状态来自 `GET /api/campaign-live`，实验运行时约每 1.2 秒轮询；环境健康与 ARTEX 配置约每 20 秒刷新。
-实时请求面板走 `GET /api/campaigns/<id>/live-review?category=all|undetected|detected|blocked&q=&offset=0&limit=10&payload_only=0`，
-默认返回全部请求并给出分类计数；归档存在时按复核投影，否则回退到网关原始记录。
+总览请求复核面板走 `GET /api/campaigns/<id>/live-review?category=all|undetected|success|detected&q=&route=&status=&request_id=&offset=0&limit=10&payload_only=1`，
+返回分类计数、路由/状态码候选与当前页数据；归档存在时返回完整复核投影（含 revision/summary），否则回退到网关原始记录。
+实时轮次的单条报文详情 `GET /api/campaigns/<id>/samples/<request_id>` 在归档生成前回退到网关原始录制。
 底层增量接口 `GET /api/campaigns/<id>/live-requests?cursor=<byte-offset>` 仍保留。campaign 记录在
 `reports/campaigns/<id>.json`，样本在 `dataset/samples/<id>.jsonl`。
 单轮请求列表走 `GET /api/campaigns/<id>/requests?filter=all|evaded|attack|blocked|benign&q=<关键词>&offset=0&limit=200`，

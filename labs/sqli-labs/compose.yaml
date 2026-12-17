@@ -1,17 +1,34 @@
+# ============================================================================
+# SQLi-Labs 靶场 Docker Compose 定义（Compose 项目名 artex-sqli-labs）
+# ----------------------------------------------------------------------------
+# 拓扑：db（MariaDB 11.4，固定 digest）+ app（通用 PHP 8.3/Apache 镜像）+ ingress（nginx）
+# 入口：宿主 127.0.0.1:18080 -> ingress:8080 -> app:80（SQLi-Labs 路径 /Less-1/?id=1）
+# 真值日志：
+#   - MariaDB 开启 general log，写入 /var/log/mysql/general.log，挂载到宿主 ./gt；
+#   - app 挂载 ./gt-prepend.php 与 ./docker/gt.ini（99-groundtruth.ini）：
+#     通过 auto_prepend_file 加载 PHP 8 的 mysql_* shim，连接建立后执行
+#     SET @gt_req='<X-GT-Request-ID>'，使 general log 可按网关请求分组；
+#   - app 挂载 ./docker/db-creds.inc 覆盖数据库连接配置，使实验使用 Compose 的 db 服务。
+# 数据卷：命名卷 artex-sqli-labs-data 持久化 security/challenges 数据库。
+# ============================================================================
 services:
+  # 数据库服务：MariaDB 11.4，保存 SQLi-Labs 的 security 与 challenges 库。
   db:
     image: mariadb:11.4@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
     environment:
+      # root 密码与默认业务库/账号凭据（sqli/sqli）；其余库由初始化脚本创建。
       MARIADB_ROOT_PASSWORD: sqli-root
       MARIADB_DATABASE: security
       MARIADB_USER: sqli
       MARIADB_PASSWORD: sqli
+    # 开启 general log 输出到共享日志目录；允许 app 容器通过内部网络连接。
     command:
       - --general-log=1
       - --general-log-file=/var/log/mysql/general.log
       - --log-output=FILE
       - --bind-address=0.0.0.0
     volumes:
+      # 数据卷、gt 日志目录、首次初始化给 sqli 用户授予全局权限（建库/建表需要）。
       - sqli-data:/var/lib/mysql
       - ./gt:/var/log/mysql
       - ../php-labs/mariadb-init-user.sh:/docker-entrypoint-initdb.d/20-grant-lab-user.sh:ro
@@ -25,9 +42,11 @@ services:
     networks:
       - lab
 
+  # 应用服务：复用 labs/php-labs/Dockerfile 构建，仅内部网络可达。
   app:
     image: artex/sqli-labs:pilot
     build:
+      # 构建上下文为本目录；Dockerfile 位于 ../php-labs/Dockerfile；可注入 DOCKER_BUILD_PROXY。
       context: .
       dockerfile: ../php-labs/Dockerfile
       args:
@@ -35,12 +54,14 @@ services:
         HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
         NO_PROXY: localhost,127.0.0.1,db
     volumes:
+      # 注入真值 preload、PHP ini 片段（auto_prepend_file）与数据库连接凭据配置（只读）。
       - ./gt-prepend.php:/usr/local/share/gt-prepend.php:ro
       - ./docker/gt.ini:/usr/local/etc/php/conf.d/99-groundtruth.ini:ro
       - ./docker/db-creds.inc:/var/www/html/sql-connections/db-creds.inc:ro
     depends_on:
       db:
         condition: service_healthy
+    # 健康检查：GET Less-1/?id=1 返回成功即视为应用就绪。
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1/Less-1/?id=1' >/dev/null"]
       interval: 5s
@@ -53,6 +74,7 @@ services:
     networks:
       - lab
 
+  # 入口反向代理：仅绑定宿主回环 127.0.0.1:18080。
   ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:
@@ -82,10 +104,12 @@ services:
       - lab
       - host-ingress
 
+# 命名数据卷：固定名称 artex-sqli-labs-data。
 volumes:
   sqli-data:
     name: artex-sqli-labs-data
 
+# 网络：lab 内部隔离后端；host-ingress 承载 ingress 的宿主端口发布。
 networks:
   lab:
     internal: true

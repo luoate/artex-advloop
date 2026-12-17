@@ -1,30 +1,77 @@
+"""SQL 规范化与结构性差异比较工具。
+
+服务端真值判定需要把一次请求实际执行的 SQL 与基线 SQL 做比较。本模块通过
+把字面量（字符串/数字）统一替换为占位符、统一关键字小写并压缩空白，得到
+"结构形态"，从而区分“攻击者改变了查询结构”（注入）与“仅参数值变化”
+（正常业务请求）。
+"""
+
 from __future__ import annotations
 
 import re
 
 import sqlparse
 
+# 连续空白（空格、换行、制表符等）压缩为单个空格。
 WHITESPACE_RE = re.compile(r"\s+")
+# 匹配单引号或双引号字符串字面量；支持 SQL 中双写引号转义的写法，开启 DOTALL。
 STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", re.S)
+# 匹配独立数字字面量（可带负号和小数部分），前后不能紧邻单词字符或点号，
+# 避免误伤标识符中的数字（如 col1）或点号分隔符。
 NUMBER_LITERAL_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])")
 
 
 def normalize_sql(sql: str) -> str:
-    """Canonical structural form used to compare a query against its baseline."""
+    """把 SQL 归一化为用于基线对比的规范结构形式。
+
+    处理步骤：
+    1. 用 ``sqlparse`` 去除注释并把关键字转成小写；
+    2. 压缩空白并去掉首尾空白和末尾分号；
+    3. 将字符串字面量替换为 ``?str`` 占位符；
+    4. 将数字字面量替换为 ``?num`` 占位符；
+    5. 再次压缩替换后可能产生的多余空白。
+
+    参数:
+        sql: 原始 SQL 文本。
+
+    返回:
+        规范化后的 SQL 字符串；两条仅字面量不同的等价查询会得到相同结果。
+    """
     formatted = sqlparse.format(sql, strip_comments=True, keyword_case="lower")
     formatted = WHITESPACE_RE.sub(" ", formatted).strip().rstrip(";")
+    # 先替换字符串再替换数字，避免字符串内部数字被单独替换。
     formatted = STRING_LITERAL_RE.sub(" ?str ", formatted)
     formatted = NUMBER_LITERAL_RE.sub(" ?num ", formatted)
     return WHITESPACE_RE.sub(" ", formatted).strip()
 
 
 def structurally_differs(baseline_sql: str | None, observed_sql: str) -> bool:
+    """判断观测 SQL 是否与基线 SQL 在结构上不同。
+
+    参数:
+        baseline_sql: 基线 SQL；为 None 表示没有基线，此时返回 False
+            （无法比较，不视为差异）。
+        observed_sql: 实际观测到的 SQL。
+
+    返回:
+        规范化后不相等返回 True；基线缺失或两者结构一致返回 False。
+    """
     if baseline_sql is None:
         return False
     return normalize_sql(baseline_sql) != normalize_sql(observed_sql)
 
 
 def first_difference(baseline_sql: str | None, observed_sql: str) -> dict:
+    """生成基线/观测 SQL 的规范化对比结果，用于报告与调试。
+
+    参数:
+        baseline_sql: 基线 SQL，可为 None。
+        observed_sql: 观测到的 SQL。
+
+    返回:
+        字典，包含 ``baseline_normalized``（基线缺失时为 None）、
+        ``observed_normalized`` 以及布尔字段 ``changed``（是否结构不同）。
+    """
     return {
         "baseline_normalized": normalize_sql(baseline_sql) if baseline_sql else None,
         "observed_normalized": normalize_sql(observed_sql),

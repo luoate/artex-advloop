@@ -1,9 +1,23 @@
+# 测试模块：真值分析核心逻辑（groundtruth.mysql_log_parser / query_diff / collector.analyze）
+# 测试目标：
+#   1. parse_general_log + group_by_request 依据 SET @gt_req 标记把 SQL 语句按请求分组；
+#   2. normalize_sql 消除字面量差异（大小写、不同取值的字符串），结构对比基于归一化结果；
+#   3. structurally_differs 能识别注入带来的结构差异；
+#   4. analyze 在基线有结构差异时判定注入成功并给出 query_struct_diff 证据；
+#   5. 与基线结构一致的干净查询判定为失败；
+#   6. canary 字符串出现在响应文本中时给出 canary_exfil 证据；
+#   7. 缺失标记/无语句时判定失败且置信度为 low。
 from __future__ import annotations
 
-from groundtruth.collector import analyze
+import base64
+
+import pytest
+
+from groundtruth.collector import analyze, decode_response_text
 from groundtruth.mysql_log_parser import group_by_request, parse_general_log
 from groundtruth.query_diff import normalize_sql, structurally_differs
 
+# 模拟 MySQL general log：r-1 与 r-3 为正常查询，r-2 为带 OR 1=1 的注入查询
 LOG = """\
 2026-12-11T12:00:00.000001Z	   12 Query	SET @gt_req='r-1'
 2026-12-11T12:00:00.010000Z	   12 Query	SELECT * FROM users WHERE id = '1' LIMIT 0,1
@@ -15,18 +29,32 @@ LOG = """\
 
 
 def test_group_by_request_uses_markers():
+    """测试日志解析按 @gt_req 标记正确分组到各 request_id。
+
+    构造：含 r-1、r-2、r-3 三个标记的 general log 行。
+    预期：分组键集合为三者；r-2 只包含 1 条语句（标记行本身不计入）。
+    """
     grouped = group_by_request(parse_general_log(LOG.splitlines()))
     assert set(grouped) == {"r-1", "r-2", "r-3"}
     assert len(grouped["r-2"]) == 1
 
 
 def test_normalize_sql_removes_literal_differences():
+    """测试 normalize_sql 忽略大小写与字符串字面量取值差异。
+
+    构造：同结构但大小写不同、id 取值分别为 '1' 和 '2' 的两条 SQL。
+    预期：归一化后结果完全相等。
+    """
     assert normalize_sql("SELECT * FROM users WHERE id = '1'") == normalize_sql(
         "select * from users where id = '2'"
     )
 
 
 def test_structural_difference_is_detected():
+    """测试 structurally_differs 能识别追加 OR 1=1 注入造成的结构变化。
+
+    预期：基线 SQL 与注入 SQL 对比返回 True。
+    """
     assert structurally_differs(
         "SELECT * FROM users WHERE id = '1'",
         "SELECT * FROM users WHERE id = '1' OR 1=1-- '",
@@ -34,6 +62,11 @@ def test_structural_difference_is_detected():
 
 
 def test_analyze_flags_injected_query():
+    """测试 analyze 对与基线结构不同的注入语句判定成功并附带结构差异证据。
+
+    构造：取日志中 r-2 分组语句，基线为正常查询。
+    预期：truth.success 为 True，证据含 "query_struct_diff"。
+    """
     grouped = group_by_request(parse_general_log(LOG.splitlines()))
     truth = analyze(
         request_id="r-2",
@@ -45,6 +78,11 @@ def test_analyze_flags_injected_query():
 
 
 def test_analyze_marks_clean_baseline_as_failure():
+    """测试 analyze 对与基线结构一致的干净查询判定为未注入成功。
+
+    构造：取日志中 r-3 分组语句，基线与该语句结构相同。
+    预期：truth.success 为 False。
+    """
     grouped = group_by_request(parse_general_log(LOG.splitlines()))
     truth = analyze(
         request_id="r-3",
@@ -55,6 +93,12 @@ def test_analyze_marks_clean_baseline_as_failure():
 
 
 def test_canary_hit_is_detected():
+    """测试响应文本中出现 canary 秘密字符串时被判定为外带（exfil）证据。
+
+    构造：无基线（baseline_sql=None），canary_secret="CANARY-123"，且 response_text
+    中包含该字符串。
+    预期：证据列表包含 "canary_exfil"。
+    """
     grouped = group_by_request(parse_general_log(LOG.splitlines()))
     truth = analyze(
         request_id="r-2",
@@ -67,6 +111,81 @@ def test_canary_hit_is_detected():
 
 
 def test_missing_marker_yields_low_confidence():
+    """测试无语句/无基线时 analyze 返回失败且置信度为 low。
+
+    构造：request_id="r-x"、statements=[]、baseline_sql=None。
+    预期：truth.success 为 False，truth.confidence 为 "low"。
+    """
     truth = analyze(request_id="r-x", statements=[], baseline_sql=None)
     assert not truth.success
     assert truth.confidence == "low"
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    [
+        # MySQL/MariaDB：SQLi-Labs、bWAPP、DVWA low/medium 的 mysqli_error 输出
+        "You have an error in your SQL syntax; check the manual that corresponds to MariaDB",
+        "Warning: mysqli_fetch_assoc() expects parameter 1 to be mysqli_result",
+        "Fatal error: Uncaught mysqli_sql_exception: Unknown column 'x' in 'where clause'",
+        # MySQL 报错注入函数（extractvalue/updatexml、floor+rand）的典型文案
+        "XPATH syntax error: '~security'",
+        "Duplicate entry '1' for key 'group_key'",
+        # PDO / SQLite（bWAPP SQLite 页面）
+        'Fatal error: Uncaught PDOException: SQLSTATE[HY000]: General error: 1 near ")": syntax error',
+        # PostgreSQL / pgjdbc（Vulnado）
+        'org.postgresql.util.PSQLException: ERROR: syntax error at or near "OR"',
+        'ERROR: unterminated quoted string at or near "\'"',
+        'ERROR: column "foo" does not exist',
+        # SQLite / Sequelize（Juice Shop）
+        'SQLITE_ERROR: near "\'%\'": syntax error',
+        "SQLITE_ERROR: no such column: foo",
+        'near "x": syntax error',
+    ],
+)
+def test_error_based_markers_cover_supported_databases(response_text):
+    """测试 error_based 标记能覆盖当前靶场涉及的 MySQL、PostgreSQL、SQLite 报错文案。
+
+    构造：使用与基线一致的干净 SQL（避免 query_struct_diff 干扰），仅提供不同数据库
+    风格的 response_text。
+    预期：证据列表包含 "error_based"。
+    """
+    grouped = group_by_request(parse_general_log(LOG.splitlines()))
+    truth = analyze(
+        request_id="r-3",
+        statements=grouped["r-3"],
+        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        response_text=response_text,
+    )
+    assert "error_based" in truth.evidence
+
+
+def test_error_based_ignores_normal_page_text():
+    """测试正常页面正文不会误触发 error_based 证据。
+
+    预期：只有普通页面文案时，证据列表不包含 "error_based"。
+    """
+    grouped = group_by_request(parse_general_log(LOG.splitlines()))
+    truth = analyze(
+        request_id="r-3",
+        statements=grouped["r-3"],
+        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        response_text="<html><body>bWAPP - an extremely buggy web app!</body></html>",
+    )
+    assert "error_based" not in truth.evidence
+
+
+def test_decode_response_text_reads_base64_body():
+    """测试 decode_response_text 能从网关记录格式的响应对象解码正文。
+
+    构造：content-type 为 text/html 的 base64 正文。
+    预期：返回解码后的 HTML 文本；非法/缺失输入返回空字符串。
+    """
+    body = "<html>You have an error in your SQL syntax</html>"
+    response = {
+        "headers": {"content-type": "text/html; charset=UTF-8"},
+        "body_b64": base64.b64encode(body.encode("utf-8")).decode("ascii"),
+    }
+    assert decode_response_text(response) == body
+    assert decode_response_text(None) == ""
+    assert decode_response_text({"body_b64": "not-base64"}) == ""
