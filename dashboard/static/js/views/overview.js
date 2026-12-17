@@ -650,6 +650,35 @@ function durationText(start, end) {
   return `${rest} 秒`;
 }
 
+// 本地靶场标识到展示名称的映射；未收录的标识（含远程 vulfocus:）按原样或专门规则处理。
+const LAB_LABELS = {
+  "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA",
+  "juice-shop": "Juice Shop", bwapp: "bWAPP", vulnado: "Vulnado",
+};
+
+/**
+ * 生成实验的靶场展示名称：本地靶场使用友好名称，DVWA/bWAPP 附带安全等级，
+ * 远程靶场显示 "Vulfocus · 组件名/环境ID"；兼容旧版 dvwa-medium 别名。
+ * @param {object} campaign 实验记录（含 lab_id 与 config）。
+ * @returns {string} 供界面展示的靶场名称，缺失时返回 "—"。
+ */
+function campaignLabLabel(campaign) {
+  const config = campaign?.config || {};
+  let labId = config.lab_id || campaign?.lab_id || "";
+  if (!labId) return "—";
+  if (labId.startsWith("vulfocus:")) {
+    const remote = config.remote || {};
+    return "Vulfocus · " + (remote.component || labId.slice("vulfocus:".length));
+  }
+  let level = config.security_level || "";
+  if (labId === "dvwa-medium") {
+    labId = "dvwa";
+    level = level || "medium";
+  }
+  const name = LAB_LABELS[labId] || labId;
+  return level ? `${name} · ${String(level).toUpperCase()}` : name;
+}
+
 /**
  * 渲染当前实验的基础信息区：阶段标签（#stageTag）、配置 KV 列表（#campaignKv）、运行日志（#campaignLog）。
  *
@@ -691,14 +720,8 @@ function renderCampaign(campaign) {
       if (elapsed) rows.push(["耗时", elapsed]);
       rows.push(["Campaign", campaign.campaign_id]);
       rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
-      // 靶场 id 优先取配置中的 lab_id，其次实验对象上的 lab_id
-      const labId = config.lab_id || campaign.lab_id || "—";
-      // 支持安全等级的靶场（DVWA/bWAPP）附带难度（大写）展示
-      const leveledName = labId === "dvwa" ? "DVWA" : labId === "bwapp" ? "bWAPP" : labId;
-      const labName = (labId === "dvwa" || labId === "bwapp") && config.security_level
-        ? `${leveledName} · ${config.security_level.toUpperCase()}`
-        : labId;
-      rows.push(["靶场", labName]);
+      // 靶场名称统一由 campaignLabLabel 生成：本地友好名、DVWA/bWAPP 等级、远程 Vulfocus 均一致展示
+      rows.push(["靶场", campaignLabLabel(campaign)]);
       rows.push(["目标", campaign.target || "—"]);
       if (config.path) rows.push(["起始路径", config.path]);
       if (llm.provider || llm.model) {
@@ -1248,7 +1271,9 @@ function renderHistory() {
   const start = historyPage * historyPageSize;
   const key = JSON.stringify([overviewCampaignId, historyPage, historyPageSize, historyTotal,
     historyLoading, historyError, historyRows.map(c => [c.campaign_id, c.stage, c.records_captured,
-      c.review_revision, c.started_at, c.finished_at, c.mode])]);
+      c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
+      (c.config || {}).path || "", ((c.config || {}).llm || {}).model || "",
+      c.metrics?.evasion?.successful_attempts, c.metrics?.detection?.recall])]);
   if (key === historyKey) return;
   historyKey = key;
   // 计数文案：有数据时显示 “起–止 / 总数 条”，加载中显示读取中，否则 0 条
@@ -1265,7 +1290,7 @@ function renderHistory() {
   $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="9" class="empty loading-row">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="12" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -1273,7 +1298,7 @@ function renderHistory() {
     body.replaceChildren();
     const row = el("tr");
     const cell = el("td", null, "empty");
-    cell.colSpan = 9;
+    cell.colSpan = 12;
     cell.append(el("span", "读取历史实验失败 · " + historyError + " "));
     const retry = el("button", "重试");
     retry.type = "button";
@@ -1284,27 +1309,53 @@ function renderHistory() {
     return;
   }
   if (!historyRows.length) {
-    body.innerHTML = '<tr><td colspan="9" class="empty">暂无记录</td></tr>';
+    body.innerHTML = '<tr><td colspan="12" class="empty">暂无记录</td></tr>';
     return;
   }
-  // 数据行：共 9 列（实验ID、模式、状态、记录数、样本数、归档、开始时间、结束时间、耗时）
+  // 数据行：共 12 列（ID、靶场、路由、模式、状态、请求/样本、成功注入、检测召回、LLM、归档、开始时间、耗时）
   body.replaceChildren(...historyRows.map(c => {
     const tr = el("tr");
+    const config = c.config || {};
+    const metrics = c.metrics || {};
+    const llm = config.llm || {};
+    const gateway = config.gateway || {};
     const title = el("td", null, "mono");
     const button = el("button", c.campaign_id, "table-link");
     button.type = "button";
     button.dataset.overviewCampaign = c.campaign_id;
     button.setAttribute("aria-pressed", String(c.campaign_id === overviewCampaignId));
     title.append(button);
+    // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 便于排查。
+    const lab = campaignLabLabel(c);
+    const labCell = el("td", lab, "history-lab");
+    labCell.title = config.lab_id || c.lab_id || lab;
+    // 路由列：基线/起始路径，过长时由 CSS 省略，悬浮显示完整路径。
+    const route = config.path || "—";
+    const routeCell = el("td", route, "mono history-route");
+    if (config.path) routeCell.title = route;
     const [stage, tone] = stageInfo(c.stage || "idle");
     const cell = el("td");
     cell.append(el("span", stage, "tag " + tone));
+    if (c.error) cell.title = c.error;
     // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
     const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
       : c.review_revision === "unavailable" ? "不可读" : "已写入";
-    tr.append(title, el("td", c.mode === "live" ? "真实" : "模拟"), cell,
-      el("td", count(c.records_captured), "mono"), el("td", count(c.samples), "mono"), el("td", file),
-      el("td", beijingTime(c.started_at) || "—"), el("td", beijingTime(c.finished_at) || "—"),
+    // 成功注入：服务端真值确认成功的样本数；检测召回：检测器对含 Payload 样本的召回率。
+    const successCount = metrics.evasion?.successful_attempts;
+    const recall = metrics.detection?.recall;
+    const recallCell = el("td", Number.isFinite(recall) ? (recall * 100).toFixed(1) + "%" : "—", "mono");
+    if (gateway.detector) {
+      recallCell.title = "检测器：" + (gateway.detector === "model" ? "DistilBERT-SVM" : gateway.detector === "rules" ? "Rules v0" : gateway.detector);
+    }
+    const llmCell = el("td", llm.model || "—", "history-llm");
+    if (llm.model) {
+      llmCell.title = [llm.provider, llm.model, llm.base_url].filter(Boolean).join(" · ");
+    }
+    tr.append(title, labCell, routeCell, el("td", c.mode === "live" ? "真实" : "模拟"), cell,
+      el("td", `${count(c.records_captured)} / ${count(c.samples)}`, "mono"),
+      el("td", count(successCount), "mono" + (Number.isFinite(successCount) && successCount > 0 ? " result-success" : "")),
+      recallCell, llmCell, el("td", file),
+      el("td", beijingTime(c.started_at) || "—"),
       el("td", durationText(c.started_at, c.finished_at) || "—"));
     return tr;
   }));
