@@ -14,7 +14,7 @@
 <!-- 文档级元信息：统一 UTF-8 编码、响应式视口、浅色主题与内联空图标（避免额外请求 favicon.ico）。 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f1f5fb">
+<meta name="theme-color" content="#ffffff">
 <meta name="color-scheme" content="light">
 <link rel="icon" href="data:,">
 <!-- 浏览器标签页标题，面向用户显示，不参与脚本逻辑。 -->
@@ -27,15 +27,13 @@
 <body>
 <!-- 可访问性：键盘用户聚焦后可跳过侧栏导航，直接到达主内容区 #main。 -->
 <a class="skip-link" href="#main">跳到主要内容</a>
-<!-- 应用壳层采用两栏网格：左侧固定宽度导航栏，右侧自适应主内容区。 -->
+<!-- 应用壳层：顶部横向仪器栏导航 + 主内容区。 -->
 <div class="workspace">
-  <!-- 侧栏导航：data-view 的值必须与 router.js 中 register 的视图 id 一致，aria-current 由 showView 同步。 -->
+  <!-- 顶部导航栏：data-view 的值必须与 router.js 中 register 的视图 id 一致，aria-current 由 showView 同步。 -->
   <aside class="sidebar">
-    <div class="sidebar-brand"><span aria-hidden="true">A</span>ARTEX 实验台</div>
+    <div class="sidebar-brand"><span aria-hidden="true">A</span><span class="brand-name">ARTEX<small>实验台</small></span></div>
     <nav aria-label="工作区">
-      <div class="nav-group-label">实验</div>
       <button type="button" data-view="overview" aria-current="page">实验总览</button>
-      <div class="nav-group-label nav-group-spaced">系统</div>
       <button type="button" data-view="detector">检测器配置</button>
       <button type="button" data-view="settings">环境与设置</button>
     </nav>
@@ -69,7 +67,6 @@
       <div class="page-heading overview-heading">
         <div>
           <h2 id="overviewHeading">实验总览</h2>
-          <p class="page-sub">查看实验状态、ARTEX 运行面板、攻击链路、请求复核和 Token 用量。</p>
           <!-- 运行提示条：实验运行期间显示注意事项，默认由 hidden 隐藏。 -->
           <p class="page-sub run-notice" id="overviewRunNotice" role="status" hidden></p>
         </div>
@@ -240,8 +237,6 @@
           <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
         </label>
       </div>
-      <!-- 模式说明文案：向用户解释真实攻击与模拟回放的差异及记录内容。 -->
-      <p class="campaign-mode-note">真实攻击会向所选靶场发送请求；模拟回放使用预设 Payload。实验会记录网关流量和可用的服务端证据。默认目标会引导 ARTEX 轮换多种注入技术，收集不同技术族的成功样本。</p>
       <!-- 启动进度提示区：提交启动请求后显示，aria-live 让读屏及时获知进度或错误。 -->
       <div id="campaignLaunchProgress" class="operation-progress" role="status" aria-live="polite" hidden></div>
       <div class="campaign-dialog-actions">
@@ -265,8 +260,6 @@
             <button type="button" id="exportSamples" disabled title="导出当前筛选结果的样本（JSONL：请求报文、响应报文、攻击成功标志等）">导出当前筛选样本</button>
           </div>
         </div>
-        <!-- 口径说明：明确“未检出”仅代表当前检测器判定，不等于攻击失败，成功与否需结合靶场证据。 -->
-        <div class="live-requests-note">实时显示本轮网关收到的请求，包括未检出项。参数值是观察到的请求输入；未检出只代表当前检测器判为正常，攻击是否成功要结合靶场证据确认。</div>
         <!-- 筛选工具条：sampleFilters 中的状态按钮由 review.js 动态生成。 -->
         <div class="sample-toolbar">
           <div class="sample-filters" id="sampleFilters" role="group" aria-label="按复核状态筛选"></div>
@@ -476,7 +469,7 @@
           <section class="panel">
             <div class="panel-h"><h2>靶场运行与重置</h2><span class="tag" id="labTag"></span></div>
             <div class="panel-b">
-              <div class="hint lab-management-hint">所有已接入靶场默认关闭。启动/关闭只控制服务；“重置”会清空靶场数据并恢复初始数据。</div>
+              <div class="hint lab-management-hint">启动/关闭只控制服务；重置会清空靶场数据并恢复初始数据。</div>
               <div id="labList"></div>
             </div>
             <div class="panel-b candidate-labs">

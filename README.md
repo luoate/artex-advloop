@@ -249,8 +249,9 @@ MSYS_NO_PATHCONV=1 .venv/Scripts/artex-loop.exe pipeline `
 dashboard/static/
 ├─ index.html        # 只保留页面骨架
 ├─ css/
-│  ├─ base.css       # 主题、侧栏、表单、表格等通用组件
-│  └─ pages.css      # 总览（含请求复核）/ 检测器配置
+│  ├─ base.css       # 设计令牌、顶部导航、表单、表格等通用组件
+│  ├─ pages.css      # 总览 / 检测器配置 / 环境与设置
+│  └─ review.css     # 请求复核面板与请求详情
 └─ js/
    ├─ app.js         # 启动、轮询、顶栏状态、注册页面
    ├─ core/          # api、store、router、dom、campaigns、exploration、toast
@@ -260,6 +261,7 @@ dashboard/static/
 页面按“实验总览（内嵌请求复核面板）→ 检测器配置 → 环境与设置”组织；
 共享状态由 `core/store.js` 维护，快速实验状态与环境健康检查分开轮询，路由和页面渲染由 `core/router.js` 与 `views/*.js` 负责。
 界面时间统一按北京时间（`Asia/Shanghai`，UTC+8）显示；归档文件仍保存 UTC ISO 时间，便于跨时区比较。
+界面只保留操作所需的提示；检测判定口径、运行方式差异与真值证据说明见 `docs/adversarial-loop-design.md`。
 
 1. **连接 ARTEX**：控制台启动时会自动读取本机凭据并登录，界面不再要求输入密码。
    凭据保存在 `~/.artex-advloop/credentials.json`（权限尽量收紧），重启后自动复用。

@@ -17,25 +17,25 @@ import { beijingTime } from "./dom.js";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 // 图节点类型元数据：key 为节点类型，label 为中文类型名，glyph 为节点左上角单字徽记，color 为类型主题色。
-// 颜色与 base.css/review.css 的状态色系保持一致：goal 绿、intent 蓝、fact 橙棕、finding 红、hint 紫、digest 蓝绿。
+// 颜色与 base.css 的蓝白仪器色板一致：以钴蓝为基线，绿/橙/红/紫用于区分语义类型。
 export const GRAPH_KINDS = {
-  task: { label: "根任务", glyph: "任", color: "#546a8c" },
-  begin: { label: "起点", glyph: "起", color: "#7183a3" },
-  goal: { label: "目标", glyph: "标", color: "#1d7a50" },
-  intent: { label: "意图", glyph: "意", color: "#2559c9" },
-  fact: { label: "事实", glyph: "事", color: "#a35a12" },
-  finding: { label: "漏洞", glyph: "漏", color: "#b03a32" },
-  hint: { label: "提示", glyph: "提", color: "#6a5a8a" },
-  digest: { label: "归并", glyph: "归", color: "#337ba0" },
+  task: { label: "根任务", glyph: "任", color: "#3f5d86" },
+  begin: { label: "起点", glyph: "起", color: "#6d86a8" },
+  goal: { label: "目标", glyph: "标", color: "#1b7a55" },
+  intent: { label: "意图", glyph: "意", color: "#1b4fc4" },
+  fact: { label: "事实", glyph: "事", color: "#995812" },
+  finding: { label: "漏洞", glyph: "漏", color: "#b13a31" },
+  hint: { label: "提示", glyph: "提", color: "#65568c" },
+  digest: { label: "归并", glyph: "归", color: "#25708f" },
 };
 
 // 边关系元数据：spawns（派生）、derived_from（意图链）、yields（产出）、proves（证明）。
 // color 同时用于 SVG 连线/箭头填充、边标签文字颜色与详情中的关系标签颜色。
 export const GRAPH_RELS = {
-  spawns: { label: "派生", color: "#1d7a50" },
-  derived_from: { label: "意图链", color: "#5d6f9f" },
-  yields: { label: "产出", color: "#a35a12" },
-  proves: { label: "证明", color: "#b03a32" },
+  spawns: { label: "派生", color: "#1b7a55" },
+  derived_from: { label: "意图链", color: "#56709e" },
+  yields: { label: "产出", color: "#995812" },
+  proves: { label: "证明", color: "#b13a31" },
 };
 
 // 节点状态到中文文案的映射表，按节点类型分组（不同类型的状态枚举含义不同）。
