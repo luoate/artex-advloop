@@ -200,18 +200,32 @@
         <!-- 右上角关闭按钮，同时也可通过 Esc 关闭原生对话框。 -->
         <button type="button" id="campaignDialogClose" aria-label="关闭">×</button>
       </div>
-      <!-- 表单两列网格：靶场、DVWA 难度、运行方式、超时时间、靶场提示与测试目标。 -->
+      <!-- 表单两列网格：靶场来源/靶场、DVWA 难度、运行方式、超时时间、靶场提示与测试目标。 -->
       <div class="campaign-form-grid">
-        <!-- 靶场选择：改变选择时脚本会联动显示 DVWA 难度并刷新运行提示。 -->
-        <label for="runLab">靶场
+        <!-- 靶场来源：本地 Docker 靶场，或读取 Vulfocus 123 管理服务的远程环境列表。 -->
+        <label for="runSource">靶场来源
+          <select id="runSource">
+            <option value="local">本地靶场</option>
+            <option value="remote">远程靶场 · Vulfocus</option>
+          </select>
+        </label>
+        <!-- 本地靶场选择：改变选择时脚本会联动显示 DVWA 难度并刷新运行提示。 -->
+        <label for="runLab" id="runLabField">靶场
           <select id="runLab">
             <option value="sqli-labs">SQLi-Labs</option>
             <option value="dvna">DVNA</option>
             <option value="dvwa">DVWA</option>
           </select>
         </label>
-        <!-- DVWA 专属难度选择，仅在 runLab 选择 dvwa 时显示。 -->
-        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>DVWA 难度
+        <!-- 远程环境选择：打开弹窗时从 /api/remote-labs 读取并填充。 -->
+        <label for="runRemoteLab" id="runRemoteLabField" hidden>远程环境
+          <select id="runRemoteLab"></select>
+        </label>
+        <label for="runRemoteSearch" id="runRemoteSearchField" hidden>筛选远程环境
+          <input id="runRemoteSearch" type="search" autocomplete="off" placeholder="名称 / 编号 / 类别">
+        </label>
+        <!-- 安全等级选择：仅在所选靶场支持分级（DVWA/bWAPP）时显示。 -->
+        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>安全等级
           <select id="runDvwaLevel">
             <option value="low">Low</option>
             <option value="medium">Medium</option>
@@ -244,6 +258,27 @@
         <button type="button" class="primary" id="runStart">确认并启动</button>
       </div>
     </dialog>
+
+    <!-- 响应页面全屏预览层：由响应报文区的“全屏”按钮打开，点击退出/背景或按 Esc 关闭。 -->
+    <div class="response-lightbox" id="responseLightbox" hidden role="dialog" aria-modal="true" aria-labelledby="responseLightboxTitle">
+      <div class="response-lightbox-bar">
+        <strong id="responseLightboxTitle">HTML 响应页面预览</strong>
+        <button type="button" id="responseLightboxClose">退出全屏</button>
+      </div>
+      <!-- 全屏预览顶部的注入 Payload 信息条：展示参数、位置、攻击家族与原始/解码后内容。 -->
+      <div class="response-lightbox-payload" id="responseLightboxPayload" hidden>
+        <div class="response-lightbox-payload-head">
+          <span class="response-lightbox-payload-label">注入 Payload</span>
+          <span class="response-lightbox-payload-meta" id="responseLightboxPayloadMeta"></span>
+        </div>
+        <code id="responseLightboxPayloadRaw"></code>
+        <div class="response-lightbox-payload-decoded" id="responseLightboxPayloadDecodedRow" hidden>
+          <span class="response-lightbox-payload-label">解码后</span>
+          <code id="responseLightboxPayloadDecoded"></code>
+        </div>
+      </div>
+      <iframe id="responseLightboxFrame" class="response-lightbox-frame" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="HTML 响应全屏预览"></iframe>
+    </div>
 
     <!-- 请求复核面板模板：使用 template 延迟解析，总览页首次渲染时克隆到 #traceArchive，避免重复维护两套 DOM。 -->
     <template id="archiveTemplate">
@@ -344,14 +379,18 @@
                   <!-- HTML 响应专属的 Raw/渲染切换条：非 HTML 响应或加载中时隐藏。 -->
                   <div class="response-view-bar" id="traceResponseView" hidden>
                     <span class="response-view-label">HTML 响应视图</span>
-                    <div class="response-switch" role="group" aria-label="响应报文显示方式">
-                      <button type="button" id="traceResponseRaw" aria-pressed="true">Raw</button>
-                      <button type="button" id="traceResponseRendered" aria-pressed="false">渲染页面</button>
+                    <div class="response-view-actions">
+                      <div class="response-switch" role="group" aria-label="响应报文显示方式">
+                        <button type="button" id="traceResponseRaw" aria-pressed="true">Raw</button>
+                        <button type="button" id="traceResponseRendered" aria-pressed="false">渲染页面</button>
+                      </div>
+                      <!-- 仅在渲染页面模式下显示：点击后在整屏预览层中查看页面。 -->
+                      <button type="button" id="traceResponseExpand" class="response-expand" hidden title="全屏查看渲染页面">全屏</button>
                     </div>
                   </div>
                   <pre id="traceResponseText"></pre>
-                  <!-- 渲染预览：srcdoc + sandbox 禁止脚本、表单、同源访问与弹窗，仅用于查看页面效果。 -->
-                  <iframe id="traceResponseFrame" class="response-frame" sandbox="" referrerpolicy="no-referrer" title="HTML 响应渲染预览" hidden></iframe>
+                  <!-- 渲染预览：srcdoc + sandbox 禁止脚本、表单、弹窗与顶层跳转；allow-same-origin 让同源 CSS/图片可加载。 -->
+                  <iframe id="traceResponseFrame" class="response-frame" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="HTML 响应渲染预览" hidden></iframe>
                 </details>
               </section>
               <!-- 独立标注编辑器：与检测器判定分离，供人工复核记录标签、复核人和依据编号。 -->

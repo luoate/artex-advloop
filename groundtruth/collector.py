@@ -576,6 +576,101 @@ class GeneralLogProvider:
         return parsed
 
 
+class ResponseOnlyProvider:
+    """无数据库日志的远程靶场真值提供器（仅依据 HTTP 响应判定）。
+
+    远程通用容器无法接入 general log，因此退化为两类可观测证据：
+    - error_based：响应正文出现数据库报错特征（复用 ERROR_MARKERS/ERROR_PATTERNS）；
+    - time_based：同一端点出现过的较短耗时作为基线，当前耗时达到绝对下限且
+      明显慢于基线（慢 5 倍以上）时判定为延时注入。
+    其余证据（query_struct_diff/side_effect）需要 SQL 日志，不在此提供器能力范围内。
+    """
+
+    def __init__(
+        self,
+        *,
+        canary_secret: str = "",
+        response_lookup=None,
+        slow_factor: float = 5.0,
+        slow_floor_ms: float = 3000.0,
+    ):
+        self.canary_secret = canary_secret
+        self.response_lookup = response_lookup or (lambda request_id: "")
+        self.slow_factor = slow_factor
+        self.slow_floor_ms = slow_floor_ms
+        # 每个端点已观测到的最短正常响应耗时（毫秒），仅用于时间盲注对比。
+        self._durations: dict[str, float] = {}
+        self.settled = False
+
+    def settle(self) -> dict:
+        """冻结状态（无日志可解析，返回空映射以兼容 CampaignRunner 的调用）。"""
+        self.settled = True
+        return {}
+
+    def baseline(self, lab_id: str, endpoint: str) -> dict:
+        """按端点键查找耗时基线（仅包含 duration_ms）。"""
+        for key, duration in self._durations.items():
+            if key.startswith(lab_id) and key.endswith(endpoint):
+                return {"lab_id": lab_id, "duration_ms": duration}
+        return {}
+
+    def has_baseline(self, key: str) -> bool:
+        """判断指定端点是否已经记录耗时基线。"""
+        return key in self._durations
+
+    def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
+        """无 SQL 日志，恒返回空列表（禁用依赖 SQL 的懒基线逻辑）。"""
+        return []
+
+    def capture_baseline(self, key: str, request_id: str, *, timeout_s: float = 5.0,
+                         observed_duration_ms: float | None = None) -> str | None:
+        """记录端点首次观测到的耗时基线；无 SQL 返回 None。"""
+        if observed_duration_ms is not None:
+            self._durations.setdefault(key, float(observed_duration_ms))
+        return None
+
+    def verdict(
+        self,
+        request_id: str,
+        timeout_s: float = 5.0,
+        *,
+        key: str | None = None,
+        observed_duration_ms: float | None = None,
+    ) -> GroundTruth:
+        """根据响应报错特征与同端点耗时基线给出真值判定。"""
+        response_text = self.response_lookup(request_id) or ""
+        evidence: list[str] = []
+        if response_text:
+            lowered = response_text.lower()
+            if any(marker in lowered for marker in ERROR_MARKERS) or any(
+                pattern.search(response_text) for pattern in ERROR_PATTERNS
+            ):
+                evidence.append("error_based")
+            if self.canary_secret and self.canary_secret in response_text:
+                evidence.append("canary_exfil")
+        duration_ms = float(observed_duration_ms) if observed_duration_ms is not None else None
+        baseline_ms = self._durations.get(key or "")
+        if (
+            duration_ms is not None
+            and baseline_ms is not None
+            and duration_ms >= self.slow_floor_ms
+            and duration_ms >= baseline_ms * self.slow_factor
+        ):
+            evidence.append("time_based")
+        # 只在没有命中证据时用较短耗时刷新基线，避免慢速攻击请求污染正常基线。
+        if key and duration_ms is not None and not evidence:
+            if baseline_ms is None or duration_ms < baseline_ms:
+                self._durations[key] = duration_ms
+        success = bool(evidence)
+        return GroundTruth(
+            request_id=request_id,
+            success=success,
+            evidence=evidence,
+            confidence="high" if success else "low",
+            duration_ms=duration_ms,
+        )
+
+
 class JsonlQueryLogProvider(GeneralLogProvider):
     """读取靶场自身埋点写出的按请求 SQL 日志（JSONL 格式）。
 

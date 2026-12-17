@@ -141,9 +141,13 @@ bash scripts/labs-docker.sh bwapp start
 - `sqli_1.php` 的 GET 参数 `title` 拼进 `SELECT * FROM movies WHERE title LIKE '%<title>%'`；
   基线 `title=Iron&action=search`，`labs/bwapp/payloads.jsonl` 预置 boolean / union / error /
   stacked / time 样本（`Iron%' ...` 保证查询命中行，`SLEEP(2)` 可被测量到）。
-- 默认账号 `bee / bug`（低安全级别 `security_level=0`），setup 脚本登录后把
-  `PHPSESSID` + `security_level` 写入 `labs/bwapp/session.json`（运行时会话，已忽略提交）；
-  会话过期后重新执行 setup 脚本刷新。
+- bWAPP 原生支持 low / medium / high 三档安全等级（Cookie `security_level=0/1/2`），
+  控制台新建实验时可选择；三档共用 `sqli_1.php` 目标与基线/载荷，但 `sqli_1.php`
+  分别以 no_check、addslashes、mysql_real_escape_string 处理输入。
+- 默认账号 `bee / bug`，setup 脚本登录后把 `PHPSESSID` + 各档 `security_level` 写入
+  `labs/bwapp/session-low.json`、`session-medium.json`、`session-high.json`
+  （运行时会话，已忽略提交，同时保留 `session.json` 兼容旧配置）；会话过期后重新执行
+  setup 脚本刷新。
 
 ## Vulnado（Docker Compose：Java + Spring Boot + PostgreSQL）
 

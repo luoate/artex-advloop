@@ -16,13 +16,13 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from gateway.config import GatewayConfig
+from gateway.config import GatewayConfig, read_dynamic_upstream
 from gateway.detector import Detector, RulesDetector
 from gateway.detector.adapters import create_detector
 from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
@@ -153,6 +153,25 @@ def _record_request(req: Request, body: bytes) -> dict:
     }
 
 
+def _rewrite_location(location: str, upstream: str, request_host: str) -> str:
+    """把指向上游自身源站的绝对 Location 重定向改写为经由检测网关访问。
+
+    远程靶场 WAAP 入口会返回绝对地址（如 http://172.18.37.238:10001/...），
+    若原样返回，客户端会绕过网关直连靶场。仅当 Location 的协议与主机端口
+    与上游完全一致时改写；相对地址与其他第三方地址保持不变。
+    """
+    if not location or not request_host:
+        return location
+    try:
+        parts = urlsplit(location)
+        upstream_parts = urlsplit(upstream)
+    except ValueError:
+        return location
+    if not parts.scheme or parts.netloc != upstream_parts.netloc:
+        return location
+    return urlunsplit((parts.scheme, request_host, parts.path, parts.query, parts.fragment))
+
+
 def _detection_headers(request_id: str, detection) -> dict[str, str]:
     """把检测判定结果整理为响应头，回显给回放客户端。
 
@@ -173,6 +192,26 @@ def _detection_headers(request_id: str, detection) -> dict[str, str]:
         "x-gt-detector-version": detection.detector_version,
         "x-gt-hits": ",".join(detection.hits),
     }
+
+
+def _dynamic_upstream(config: GatewayConfig) -> str:
+    """读取动态上游文件（远程靶场入口），按文件元信息缓存，空结果表示未启用。"""
+    if not config.dynamic_upstream_file:
+        return ""
+    path = Path(config.dynamic_upstream_file)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent.parent / path
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = state.get("dynamic_upstream_cache")
+    if isinstance(cached, tuple) and cached[0] == key:
+        return cached[1]
+    url = read_dynamic_upstream(str(path))
+    state["dynamic_upstream_cache"] = (key, url)
+    return url
 
 
 @app.get("/__gt/health")
@@ -266,7 +305,7 @@ async def proxy(path: str, request: Request) -> Response:
 
     record["blocked"] = False
     try:
-        upstream = config.upstream_for(request.headers.get("host", ""))
+        upstream = _dynamic_upstream(config) or config.upstream_for(request.headers.get("host", ""))
     except KeyError as exc:
         # 未配置对应上游时返回 502，并在记录中保存错误原因。
         record["error"] = str(exc)
@@ -282,19 +321,28 @@ async def proxy(path: str, request: Request) -> Response:
         if key.lower().startswith(("x-campaign-id", "x-lab-id")) is False
         and key.lower() != "x-gt-request-id"
     }
-    # 将 Host 头改写为上游主机名，确保靶场虚拟主机/路由正确匹配。
-    forward_headers["host"] = httpx.URL(upstream).host
+    # 将 Host 头改写为上游主机名（保留非默认端口，兼容按端口分发的 WAAP 入口）。
+    upstream_url = httpx.URL(upstream)
+    upstream_host = upstream_url.host + (f":{upstream_url.port}" if upstream_url.port else "")
+    forward_headers["host"] = upstream_host
     # 靶场的连接初始化逻辑会读取此响应/请求头来标记对应的 SQL 会话，
     # 从而把数据库通用日志中的语句归属回本次请求。
     forward_headers["x-gt-request-id"] = record["request_id"]
 
     upstream_started = time.perf_counter()
-    upstream_response = await client.request(
-        request.method,
-        upstream.rstrip("/") + request.url.path + (f"?{request.url.query}" if request.url.query else ""),
-        headers=forward_headers,
-        content=body,
-    )
+    try:
+        upstream_response = await client.request(
+            request.method,
+            upstream.rstrip("/") + request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+            headers=forward_headers,
+            content=body,
+        )
+    except httpx.HTTPError as exc:
+        # 上游不可达/超时时返回 502 并落盘错误记录，避免 500 堆栈与无记录可查。
+        message = f"上游请求失败: {exc}"
+        record["error"] = message
+        _record(record)
+        return JSONResponse({"error": message}, status_code=502)
     # 计算上游耗时（毫秒），用于记录响应延迟。
     upstream_ms = (time.perf_counter() - upstream_started) * 1000
 
@@ -307,13 +355,16 @@ async def proxy(path: str, request: Request) -> Response:
     }
     _record(record)
 
-    # 复制上游响应头，但去掉逐跳头（content-length/transfer-encoding/connection），
-    # 因为响应体长度可能因 Starlette 重新编码而变化，由框架自行计算长度。
+    # 复制上游响应头，但去掉逐跳头（content-length/transfer-encoding/connection）与
+    # content-encoding：httpx 已自动解压上游响应体，若保留该头会让下游客户端二次解压失败。
     response_headers = {
         key: value
         for key, value in upstream_response.headers.items()
-        if key.lower() not in ("content-length", "transfer-encoding", "connection")
+        if key.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding")
     }
+    if "location" in response_headers:
+        request_host = request.headers.get("host", "") or request.url.netloc
+        response_headers["location"] = _rewrite_location(response_headers["location"], upstream, request_host)
     response_headers["x-gt-request-id"] = record["request_id"]
     # 将检测结果头叠加到响应上，供客户端回放/评估使用。
     for key, value in _detection_headers(record["request_id"], detection).items():

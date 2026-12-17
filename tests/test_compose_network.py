@@ -41,7 +41,7 @@ def test_root_compose_defines_core_services_and_network():
     assert "172.16.254.0/24" in subnet
     gateway = data["services"]["gateway"]
     assert gateway["environment"]["ADVLOOP_NETWORK_MODE"] == "compose"
-    assert any("8080-8085" in str(port) for port in gateway["ports"])
+    assert any("8080-8086" in str(port) for port in gateway["ports"])
     assert "advloop" in gateway["networks"]
     assert "advloop" in data["services"]["dashboard"]["networks"]
     assert data["services"]["model"]["profiles"] == ["model"]

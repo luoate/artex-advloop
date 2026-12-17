@@ -4,6 +4,9 @@
 - ``HOST_GATEWAYS``：宿主运行模式下的上游地址（靶场入口映射到 127.0.0.1:1808x）；
 - ``COMPOSE_GATEWAYS``：统一 Compose 网络中的上游地址（靶场 ingress 服务名:8080）。
 
+8086 端口为远程靶场（Vulfocus）专用网关：静态上游仅作占位与健康校验，
+实际转发目标从控制台写入的动态上游文件 ``.local/remote-upstream.json`` 读取。
+
 调用方可通过 ``gateway_definitions(mode)`` 按 ``ADVLOOP_NETWORK_MODE``
 （``compose`` 或其他）选择定义。
 """
@@ -15,6 +18,11 @@ import os
 # 网关进程命令行中用于识别归属的标记（uvicorn 启动参数包含它）。
 GATEWAY_MARKER = "gateway.proxy:app"
 
+# 远程靶场专用检测网关端口与动态上游文件（控制台在实验开始前写入入口 URL）。
+REMOTE_GATEWAY_PORT = 8086
+REMOTE_GATEWAY_LABEL = "remote"
+REMOTE_DYNAMIC_UPSTREAM_FILE = ".local/remote-upstream.json"
+
 # 宿主模式：每项为 (监听端口, 网关/靶场标识, GATEWAY_UPSTREAMS, GATEWAY_DEFAULT_UPSTREAM)。
 HOST_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8080, "sqli-labs", "sqli-labs=http://127.0.0.1:18080,dvna=http://127.0.0.1:18082", "http://127.0.0.1:18080"),
@@ -23,6 +31,8 @@ HOST_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8083, "juice-shop", "juice-shop=http://127.0.0.1:18083", "http://127.0.0.1:18083"),
     (8084, "bwapp", "bwapp=http://127.0.0.1:18084", "http://127.0.0.1:18084"),
     (8085, "vulnado", "vulnado=http://127.0.0.1:18085", "http://127.0.0.1:18085"),
+    (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
+     "remote=http://127.0.0.1:18086", "http://127.0.0.1:18086"),
 )
 
 # Compose 模式：所有靶场 ingress 接入共享网络 advloop 并设置服务别名，
@@ -34,6 +44,8 @@ COMPOSE_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8083, "juice-shop", "juice-shop=http://juice-shop:8080", "http://juice-shop:8080"),
     (8084, "bwapp", "bwapp=http://bwapp:8080", "http://bwapp:8080"),
     (8085, "vulnado", "vulnado=http://vulnado:8080", "http://vulnado:8080"),
+    (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
+     "remote=http://remote:8080", "http://remote:8080"),
 )
 
 

@@ -3,6 +3,7 @@
 # 不可变的 GatewayConfig 数据对象，并提供按 Host 头查找上游靶场地址的能力。
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,28 @@ def _parse_upstreams(raw: str) -> dict[str, str]:
     return upstreams
 
 
+def read_dynamic_upstream(path: str) -> str:
+    """读取动态上游文件中的入口 URL（格式 ``{"url": "http://..."}``）。
+
+    文件缺失、JSON 非法、字段缺失或协议不是 http/https 时返回空串，
+    由调用方回退到静态上游配置。
+    """
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    url = data.get("url") if isinstance(data, dict) else ""
+    if not isinstance(url, str):
+        return ""
+    url = url.strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        return ""
+    return url
+
+
 @dataclass(slots=True)
 class GatewayConfig:
     """网关运行配置的只读式数据载体。
@@ -55,6 +78,8 @@ class GatewayConfig:
         record_path: 请求/响应证据 JSONL 记录文件路径。
         model_profile: 模型检测器选用的模型配置 ID，空串表示使用清单默认模型。
         model_timeout_s: 模型推理超时覆盖值（秒），None 表示使用模型配置中的默认超时。
+        dynamic_upstream_file: 动态上游 JSON 文件路径；文件存在时其 url 优先于
+            静态 upstreams/default_upstream（远程靶场网关使用）。
     """
 
     mode: str = "block"
@@ -65,6 +90,7 @@ class GatewayConfig:
     record_path: str = "dataset/raw/requests.jsonl"
     model_profile: str = ""
     model_timeout_s: float | None = None
+    dynamic_upstream_file: str = ""
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "GatewayConfig":
@@ -79,6 +105,7 @@ class GatewayConfig:
             - record_path: ``GATEWAY_RECORD``，未设置时默认 ``dataset/raw/requests.jsonl``。
             - model_profile: ``GATEWAY_MODEL_PROFILE`` 非空时优先，否则取设置文件的 ``model_id``。
             - model_timeout_s: 仅来自设置文件（不提供环境变量覆盖）。
+            - dynamic_upstream_file: 仅来自 ``GATEWAY_DYNAMIC_UPSTREAM_FILE``（远程靶场网关）。
 
         参数：
             root: 项目根目录，用于定位 .local/detector.json；None 表示按模块位置推断。
@@ -106,6 +133,7 @@ class GatewayConfig:
             record_path=os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
             model_profile=os.getenv("GATEWAY_MODEL_PROFILE", "") or saved["model_id"],
             model_timeout_s=saved["model_timeout_s"],
+            dynamic_upstream_file=os.getenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", ""),
         )
 
     def upstream_for(self, host: str) -> str:

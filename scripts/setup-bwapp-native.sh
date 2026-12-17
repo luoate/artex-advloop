@@ -87,8 +87,9 @@ else
     echo "[db] existing bWAPP database kept"
 fi
 
-# --- 登录演示账号 bee/bug（安全级别 0，即 low）并保存会话 Cookie ---
+# --- 登录演示账号 bee/bug 并保存 low/medium/high 会话 Cookie ---
 # 使用临时 cookie jar 完成 POST 登录，提取 PHPSESSID；失败时输出日志尾部并退出 1。
+# 三档共用同一登录会话，仅 Cookie 中的 security_level（0/1/2）不同。
 JAR=/tmp/bwapp-cookie.txt
 rm -f "$JAR"
 curl -s -o /dev/null -c "$JAR" -b "$JAR" -X POST "$BASE/login.php" \
@@ -99,9 +100,14 @@ if [ -z "$SID" ]; then
     tail -20 /tmp/bwapp.log >&2 || true
     exit 1
 fi
-# 写入会话文件，供控制台/CLI 发起带认证的基线请求与重放请求。
-printf '{"headers": {"Cookie": "PHPSESSID=%s; security_level=0"}}\n' "$SID" \
-    > "$ROOT/labs/bwapp/session.json"
+# 写入各等级会话文件，供控制台/CLI 发起带认证的基线请求与重放请求。
+for pair in low:0 medium:1 high:2; do
+    level="${pair%%:*}"
+    code="${pair##*:}"
+    printf '{"headers": {"Cookie": "PHPSESSID=%s; security_level=%s"}}\n' "$SID" "$code" \
+        > "$ROOT/labs/bwapp/session-$level.json"
+done
+cp "$ROOT/labs/bwapp/session-low.json" "$ROOT/labs/bwapp/session.json"
 
 # --- 验证：访问 SQL 注入第 1 关并检查返回页面与日志 ---
 curl -s -o /tmp/bwapp-check.html -w "bwapp http %{http_code}\n" \

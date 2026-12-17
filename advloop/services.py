@@ -1,6 +1,6 @@
 """项目服务生命周期：启动、停止与状态检查。
 
-``up`` 负责按顺序准备检测器、启动六个检测网关与控制台，并在需要时拉起
+``up`` 负责按顺序准备检测器、启动检测网关（含远程靶场 8086）与控制台，并在需要时拉起
 ARTEX 与 WSL 保持会话；``down`` 反向停止这些服务与 Docker 域内的容器；
 ``status`` 汇总各服务的实时健康状态。所有进程与 Docker 操作都复用
 ``advloop.process`` 与 ``advloop.docker``，不再依赖 PowerShell 脚本或
@@ -20,7 +20,12 @@ import urllib.request
 from pathlib import Path
 
 from project_config import ROOT, check_config, load_dotenv, wsl_distro
-from gateway.ports import GATEWAY_MARKER, HOST_GATEWAYS
+from gateway.ports import (
+    GATEWAY_MARKER,
+    HOST_GATEWAYS,
+    REMOTE_DYNAMIC_UPSTREAM_FILE,
+    REMOTE_GATEWAY_LABEL,
+)
 
 from .docker import DockerUnavailable, advloop_subnet, detect_docker
 from .process import (
@@ -31,7 +36,7 @@ from .process import (
     stop_wsl_keepalive,
 )
 
-# 宿主模式下六个检测网关的固定端口与上游映射（定义在 gateway/ports.py，
+# 宿主模式下检测网关的固定端口与上游映射（含远程靶场 8086，定义在 gateway/ports.py，
 # 与 Compose 网络模式的网关定义共用同一组端口和靶场标识）。
 GATEWAYS = HOST_GATEWAYS
 GATEWAY_PORTS = tuple(item[0] for item in GATEWAYS)
@@ -111,7 +116,7 @@ def resolve_model_id(root: Path, model_id: str = "") -> str:
 
 def _gateway_env(root: Path, settings: dict, item: tuple[int, str, str, str]) -> dict[str, str]:
     """构造单个检测网关进程的环境变量（继承当前环境并叠加 GATEWAY_* 覆盖）。"""
-    port, _lab, upstreams, default_upstream = item
+    port, lab, upstreams, default_upstream = item
     env = os.environ.copy()
     env.update({
         "GATEWAY_MODE": str(settings.get("mode", "block")),
@@ -122,6 +127,8 @@ def _gateway_env(root: Path, settings: dict, item: tuple[int, str, str, str]) ->
         "GATEWAY_DEFAULT_UPSTREAM": default_upstream,
         "GATEWAY_RECORD": os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
     })
+    if lab == REMOTE_GATEWAY_LABEL:
+        env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE
     return env
 
 
@@ -187,7 +194,7 @@ def _wait_gateways(settings: dict, timeout: float = 30.0, host: str | None = Non
 
 def restart_gateways(root: Path, settings: dict | None = None, log=_log_default,
                      timeout: float = 30.0) -> dict[str, dict]:
-    """以给定设置重启六个检测网关并等待健康检查通过。
+    """以给定设置重启全部检测网关并等待健康检查通过。
 
     步骤：停止端口上的旧网关进程（校验命令行标记）→ 后台启动 uvicorn →
     写 PID 文件 → 轮询 ``/__gt/health`` 确认 detector/mode/threshold/模型一致。
@@ -340,7 +347,7 @@ def stop_dashboard(root: Path, log=_log_default) -> bool:
 
 
 def stop_gateways(root: Path, log=_log_default) -> None:
-    """停止六个检测网关并清理 PID 文件；端口被其他程序占用时抛 RuntimeError。"""
+    """停止全部检测网关并清理 PID 文件；端口被其他程序占用时抛 RuntimeError。"""
     root = Path(root).resolve()
     for port in GATEWAY_PORTS:
         if stop_listener(port, GATEWAY_MARKER):
@@ -410,7 +417,7 @@ def up(root: Path = ROOT, *, open_browser: bool = False, with_artex: bool = True
     """启动整套服务。
 
     顺序：WSL 保持会话（Windows）→ ARTEX Compose → 模型服务/规则回退 →
-    六个检测网关 → 控制台。失败时清理本次已启动的网关与控制台进程并抛出异常。
+    检测网关（含远程靶场 8086）→ 控制台。失败时清理本次已启动的网关与控制台进程并抛出异常。
     """
     root = Path(root).resolve()
     load_dotenv(root=root)
@@ -478,6 +485,7 @@ def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
     """停止全部服务（控制台、网关、模型、靶场、ARTEX、统一 Compose 栈与 WSL 保持会话）。
 
     先处理 Docker 侧（靶场、ARTEX、根目录 compose.yaml 定义的 gateway/dashboard/model 容器），
+    gateway 端口 8086 为远程靶场动态上游网关。
     再停止宿主模式进程与模型服务，避免容器发布的端口被误判为非本项目进程占用。
     每一步失败只记录错误并继续清理其余服务；返回 0 表示全部成功，1 表示有失败。
     """

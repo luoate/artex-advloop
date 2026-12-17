@@ -9,7 +9,7 @@
 #
 # 参数（位置参数，均由 gateways.sh 传入）：
 #   project_root     项目根目录（Windows 路径），用于定位 .venv 与运行目录。
-#   port             监听端口（8080-8085 对应六个靶场网关）。
+#   port             监听端口（8080-8086；8086 为远程靶场动态上游网关）。
 #   listen_host      监听地址（当前均为 0.0.0.0，便于 WSL/宿主访问）。
 #   upstreams        上游靶场映射字符串，写入 GATEWAY_UPSTREAMS。
 #   default_upstream 默认上游 URL，写入 GATEWAY_DEFAULT_UPSTREAM。
@@ -63,6 +63,9 @@ def main() -> int:
             "GATEWAY_RECORD": args.record_path,
         }
     )
+    if args.port == 8086:
+        # 远程靶场网关：从 .local/remote-upstream.json 动态读取入口 URL。
+        env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = ".local/remote-upstream.json"
 
     # 确保日志文件所在目录（logs/gateways）存在；以追加二进制模式打开，保留历史日志。
     stdout_path = Path(args.stdout_path)

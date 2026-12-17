@@ -3,7 +3,7 @@
 子命令：
     preflight   启动前检查（Python/虚拟环境/磁盘/配置/Docker 传输/端口）
     bootstrap   创建虚拟环境、安装依赖、生成 .env、自检并可选构建靶场镜像
-    up          启动 ARTEX、模型服务、六个检测网关与控制台
+    up          启动 ARTEX、模型服务、检测网关与控制台
     down        停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
     status      查看各服务当前健康状态
     smoke       Docker 冒烟测试（SQLi-Labs + gateway + dashboard + 真值校验）

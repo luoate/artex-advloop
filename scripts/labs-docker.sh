@@ -304,10 +304,10 @@ refresh_dvwa_sessions() {
 
 # 初始化/刷新 bWAPP 会话：
 # - 若 bWAPP.users 不存在（首次启动），调用 install.php?install=yes 让应用自行建表；
-# - 以 bee/bug、security_level=0（low）登录，提取 PHPSESSID 写入 labs/bwapp/session.json，
-#   Cookie 同时包含 security_level=0。
+# - 以 bee/bug 登录，提取 PHPSESSID，分别为 low/medium/high 写入 session-<level>.json，
+#   Cookie 中的 security_level 对应 0/1/2；同时保留 session.json 作为 low 会话兼容旧配置。
 refresh_bwapp_session() {
-  local jar sid
+  local jar sid level code
   if ! compose exec -T db sh -c 'mariadb -ubwapp -p"$MARIADB_PASSWORD" -Nse "SELECT 1 FROM bWAPP.users LIMIT 1"' >/dev/null 2>&1; then
     curl -fsS -o /dev/null 'http://127.0.0.1:18084/install.php?install=yes'
   fi
@@ -317,8 +317,12 @@ refresh_bwapp_session() {
   sid="$(awk '$6=="PHPSESSID"{print $7}' "$jar" | tail -1)"
   rm -f "$jar"
   if [[ -z "$sid" ]]; then echo "bWAPP login did not return a session cookie." >&2; return 1; fi
-  printf '{"headers": {"Cookie": "PHPSESSID=%s; security_level=0"}}\n' "$sid" \
-    > "$ROOT/labs/bwapp/session.json"
+  for level in low medium high; do
+    case "$level" in low) code=0 ;; medium) code=1 ;; high) code=2 ;; esac
+    printf '{"headers": {"Cookie": "PHPSESSID=%s; security_level=%s"}}\n' "$sid" "$code" \
+      > "$ROOT/labs/bwapp/session-$level.json"
+  done
+  cp "$ROOT/labs/bwapp/session-low.json" "$ROOT/labs/bwapp/session.json"
 }
 
 # 启动靶场完整流程：

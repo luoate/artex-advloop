@@ -45,15 +45,15 @@ python -m advloop status        # 查看各服务健康状态（--json 可机读
 
 ## 统一 Compose（容器化部署）
 
-根目录 `compose.yaml` 把控制台与检测网关容器化，并通过共享网络 `advloop` 与六个靶场及 ARTEX 互联：
+根目录 `compose.yaml` 把控制台与检测网关容器化，并通过共享网络 `advloop` 与六个本地靶场、远程靶场及 ARTEX 互联：
 
 ```bash
-docker compose up -d --build            # gateway（8080-8085）与 dashboard（8090）
+docker compose up -d --build            # gateway（8080-8086）与 dashboard（8090）
 docker compose --profile model up -d    # 可选：额外启动本地模型服务（8091）
 docker compose down                     # 停止核心容器（保留挂载的数据目录）
 ```
 
-- **gateway**：镜像内 `python -m gateway.multi` 在同一容器里启动 8080-8085 六个网关进程，上游使用靶场服务名（`sqli-labs`/`dvna`/`dvwa`/`juice-shop`/`bwapp`/`vulnado:8080`），不再依赖宿主机 `127.0.0.1:1808x`。
+- **gateway**：镜像内 `python -m gateway.multi` 在同一容器里启动 8080-8086 七个网关进程，前六个的上游使用靶场服务名（`sqli-labs`/`dvna`/`dvwa`/`juice-shop`/`bwapp`/`vulnado:8080`），8086 为远程靶场动态上游网关（入口地址由控制台写入 `.local/remote-upstream.json`），不再依赖宿主机 `127.0.0.1:1808x`。
 - **dashboard**：容器内通过 `http://gateway:808x` 访问网关、`http://artex:8787` 访问 ARTEX；检测器配置从挂载的 `.local/detector.json` 读取，应用配置时通过 Docker Socket 重启 `gateway` 容器。`ARTEX_TARGET` 默认设为 `172.30.0.1`（`ADVLOOP_ARTEX_TARGET_HOST` 可覆盖），用于沙箱访问宿主机发布的网关端口。
 - **labs**：六个 `labs/<lab>/compose.yaml` 的 ingress 以服务别名加入外部网络 `advloop`；单独启动靶场前需先创建该网络（根 compose、`advloop up` 或 `scripts/labs-docker.sh` 会自动创建）。
 - **artex**：`artex/docker-compose.yml` 的 `artex` 服务加入外部网络 `advloop`；使用 `advloop up` 会自动创建网络并启动 ARTEX，手动启动前需先执行 `docker network create advloop`。
@@ -196,6 +196,12 @@ bash scripts/labs-docker.sh sqli-labs reset
 - 每个靶场一个网关端口，因为 ARTEX 用 IP 访问、Host 头无法选上游。
 - 细节见 [labs/README.md](labs/README.md)。
 
+### 远程靶场（Vulfocus 123）
+
+在 `.env` 中配置 `VULFOCUS_URL=http://<管理服务地址>:18091` 后，重启控制台，在「新建实验」弹窗选择「远程靶场 · Vulfocus」即可读取 `/api/catalog` 与 `/api/status` 的环境列表（支持按名称/编号/类别筛选）。
+实验开始时控制台会自动调用 `/api/start?id=<环境ID>`（若未运行）、轮询 `/api/status` 获取 WAAP 入口 `url`，并写入 `.local/remote-upstream.json`，由 8086 检测网关动态转发；实验结束后调用 `/api/stop?id=<环境ID>` 并清理动态上游文件。
+远程环境仅支持真实攻击模式（`live`）；由于没有数据库真值日志，判定改为基于响应报错特征（`error_based`）与同端点耗时基线（`time_based`），其余证据类型不适用。
+
 ## 3. 检测网关与闭环
 
 ```powershell
@@ -205,7 +211,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-六个网关端口（8080/8081/8082/8083/8084/8085）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
+七个网关端口（8080/8081/8082/8083/8084/8085/8086，8086 用于远程靶场动态上游）统一启动，默认 `block` 模式；观察模式用 `GATEWAY_MODE=observe`：
 
 ```bash
 GATEWAY_MODE=block bash scripts/gateways.sh restart

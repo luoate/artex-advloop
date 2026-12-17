@@ -135,7 +135,7 @@ def test_restart_gateways_spawns_all_ports_with_mocked_processes(tmp_path, monke
     result = services.restart_gateways(tmp_path, settings, log=lambda _message: None)
     assert result == {"ok": True}
     assert stopped_ports == list(services.GATEWAY_PORTS)
-    assert len(spawned) == 6
+    assert len(spawned) == len(services.GATEWAY_PORTS)
     assert all("gateway.proxy:app" in " ".join(argv) for argv in spawned)
     for port in services.GATEWAY_PORTS:
         assert (tmp_path / "logs" / "gateways" / "pids" / f"{port}.pid").is_file()

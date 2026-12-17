@@ -21,11 +21,22 @@
 .search-tools input[type="search"] { width: 205px; }
 
 /* ==================== 双栏布局与请求列表 ==================== */
-/* 列表顶部与面板头分隔；容器带 detailed 类时（存在选中记录并显示详情）启用左宽右窄双栏布局。 */
+/* 列表顶部与面板头分隔；容器带 detailed 类时（存在选中记录并显示详情）启用左宽右窄双栏布局。
+ * 双栏在视口高度内各自内部滚动：列表与详情高度始终一致，不会因右栏很长导致左栏下方大片留白。 */
 .review-columns { border-top: 1px solid var(--line); }
-.detailed .review-columns { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(285px, 1fr); align-items: start; }
+.detailed .review-columns {
+  display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(285px, 1fr);
+  height: clamp(420px, calc(100vh - 180px), 900px);
+}
 .requests-list { min-width: 0; }
-.detailed .requests-list { border-right: 1px solid var(--line); }
+.detailed .requests-list {
+  display: flex; flex-direction: column; height: 100%; min-height: 0;
+  overflow: hidden; border-right: 1px solid var(--line);
+}
+/* 左栏表格区域占满剩余高度并内部滚动，表头 sticky 固定在滚动区顶部。 */
+.detailed .requests-list .table-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.detailed .requests-list .review-table thead th { position: sticky; top: 0; z-index: 1; }
+.detailed .requests-list .pager { flex: none; }
 /* 复核表格使用固定表格布局，以便列宽百分比和溢断可控。 */
 .review-table { table-layout: fixed; }
 .review-table th:first-child { width: 39%; }
@@ -56,8 +67,9 @@
 }
 
 /* ==================== 右侧请求详情栏 ==================== */
-/* 详情栏在宽屏下粘性吸附在顶部导航栏下方，阅读长列表时保持选中记录详情可见。 */
-#reviewDetail { position: sticky; top: 60px; min-width: 0; padding: 15px 18px 18px; }
+/* 详情栏占满双栏工作区高度并独立纵向滚动，滚动列表时详情保持在原位可见。 */
+#reviewDetail { min-width: 0; padding: 15px 18px 18px; }
+.detailed #reviewDetail { height: 100%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .detail-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
 .detail-heading h3 { margin: 0; font: 650 15px/1.3 var(--display); }
 /* 请求标识：等宽强调色文字，允许任意换行。 */
@@ -122,6 +134,7 @@
   padding: 6px 10px; border-top: 1px solid var(--line-soft);
 }
 .response-view-label { color: var(--muted); font-size: 11.5px; }
+.response-view-actions { display: inline-flex; align-items: center; gap: 6px; }
 .response-switch {
   display: inline-flex; padding: 1px; border: 1px solid var(--line);
   border-radius: var(--radius-sm); background: var(--panel);
@@ -135,11 +148,49 @@
   background: var(--accent-soft); color: var(--accent-strong); font-weight: 600;
   box-shadow: inset 0 -2px 0 var(--accent);
 }
+/* 全屏按钮：仅在渲染页面模式下显示，样式与切换按钮协调。 */
+.response-expand {
+  min-height: 0; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--panel); color: var(--muted); font-size: 11.5px;
+}
+.response-expand:hover { background: var(--accent-soft); color: var(--accent-strong); }
 /* 渲染预览 iframe：固定高度并可纵向拖拽调整，白底模拟浏览器视口，沙箱属性由 HTML 设置。 */
 .response-frame {
   display: block; width: 100%; height: 300px; resize: vertical; overflow: auto;
   border: 0; border-top: 1px solid var(--line-soft); background: #fff;
 }
+/* 全屏预览层：覆盖整个视口，顶部工具栏 + 占满剩余高度的白色页面区域。 */
+.response-lightbox {
+  position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--text);
+}
+.response-lightbox-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.response-lightbox-bar strong { font: 600 13px/1.4 var(--display); }
+.response-lightbox-bar button {
+  min-height: 0; padding: 5px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--panel); color: var(--text); font-size: 12px;
+}
+.response-lightbox-bar button:hover { background: var(--accent-soft); color: var(--accent-strong); }
+/* 全屏预览 Payload 信息条：位于工具栏下方、页面区域上方，内容过长时内部滚动。 */
+.response-lightbox-payload {
+  display: flex; flex-direction: column; gap: 4px; max-height: 160px; overflow: auto;
+  padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+}
+.response-lightbox-payload-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.response-lightbox-payload-label { color: var(--muted); font-size: 11.5px; font-weight: 600; flex: none; }
+.response-lightbox-payload-meta { color: var(--muted); font-size: 11.5px; }
+.response-lightbox-payload code {
+  display: block; padding: 4px 6px; border: 1px solid var(--signal-line); border-radius: 2px;
+  background: var(--signal-soft); color: var(--signal); font: 11.5px/1.55 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.response-lightbox-payload-decoded { display: flex; align-items: baseline; gap: 8px; }
+.response-lightbox-payload-decoded code { flex: 1; min-width: 0; }
+.response-lightbox-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
+body.lightbox-open { overflow: hidden; }
 
 /* ==================== 独立标注编辑器 ==================== */
 .annotation-editor { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
@@ -160,10 +211,13 @@
 }
 /* <=920px：双栏改为纵向 flex，详情栏置顶（order: -1）并取消粘性定位与列表右边框。 */
 @media (max-width: 920px) {
-  .detailed .review-columns { display: flex; flex-direction: column; }
-  .detailed .requests-list { width: 100%; border: 0; }
-  .detailed .requests-list { border-right: 0; }
-  #reviewDetail { position: static; order: -1; width: 100%; border-bottom: 1px solid var(--line); }
+  /* 窄屏恢复纵向堆叠与自然高度，不再限定双栏视口高度，也不在内部滚动。 */
+  .detailed .review-columns { display: flex; flex-direction: column; height: auto; }
+  .detailed .requests-list { width: 100%; height: auto; overflow: visible; border-right: 0; }
+  .detailed .requests-list .table-scroll { flex: none; overflow: visible; }
+  .detailed .requests-list .review-table thead th { position: static; }
+  .detailed #reviewDetail { height: auto; overflow: visible; }
+  #reviewDetail { order: -1; width: 100%; border-bottom: 1px solid var(--line); }
   #traceDetails { gap: 6px 14px; }
 }
 /* <=760px：状态码筛选不再拉伸；表格统一隐藏第 6 列并缩小边距。 */

@@ -109,6 +109,12 @@ let responseMode = "raw";
 let currentResponse = null;
 /** 当前请求的 URL；构造 HTML 预览的 <base> 时让相对资源按原请求地址解析。 */
 let currentRequestUrl = "";
+/** 当前样本所属靶场；本地靶场预览资源改由控制台静态路由提供，避免经网关访问已关闭的靶场。 */
+let currentLabId = "";
+/** 当前样本的 Payload 信息（raw/decoded/param/location/family），用于全屏预览顶部展示。 */
+let currentPayload = null;
+/** 控制台可代理本地静态资源的靶场 ID 集合。 */
+const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado"]);
 /** 最近一次成功渲染的响应 JSON 签名；后台轮询结果未变化时跳过整页 DOM 重建。 */
 let resultSignature = "";
 /** 当前详情区已渲染的行签名；轮询刷新列表但选中行内容未变时不重复加载报文。 */
@@ -263,17 +269,29 @@ function isHtmlResponse(response) {
 
 /**
  * 构造用于 iframe.srcdoc 的 HTML 预览文档。
- * 在 <head>（或 <html> 开头）注入 <base>，让相对路径的 CSS/图片按原请求地址解析；
- * 同时禁止发送 Referer。响应正文不做其他改写，脚本执行由 iframe 的 sandbox="" 阻断。
+ * 本地靶场的相对路径与根路径资源改写到控制台的 /api/lab-assets/<lab>/ 路由，
+ * 避免每次渲染都经网关请求已关闭的靶场而长时间等待；其他靶场仍以原请求地址为 <base>。
+ * 同时禁止发送 Referer，脚本执行由 iframe 的 sandbox="" 阻断。
  * @param {object} response 响应对象。
  * @param {string} requestUrl 原始请求 URL（可能为相对路径或空）。
+ * @param {string} [labId=""] 样本所属靶场 ID。
  * @returns {string} 可赋给 iframe.srcdoc 的 HTML 文本。
  */
-function responsePreviewDocument(response, requestUrl) {
+function responsePreviewDocument(response, requestUrl, labId = "") {
   let html = String(response?.body_text || "");
   let baseHref = "";
+  const local = LOCAL_LAB_IDS.has(labId);
+  let assetBase = "";
   try {
-    if (requestUrl) {
+    if (local) {
+      // srcdoc iframe 的文档地址是 about:srcdoc，相对 base 无法解析，必须拼上控制台源站。
+      assetBase = window.location.origin + "/api/lab-assets/" + encodeURIComponent(labId) + "/";
+      const url = new URL(requestUrl || "/", window.location.href);
+      const dir = url.pathname.slice(0, url.pathname.lastIndexOf("/") + 1) || "/";
+      baseHref = assetBase + dir.replace(/^\//, "");
+      // 根路径引用（如 DVWA 的 /dvwa/css/main.css）不受 <base> 影响，改写到同一静态路由。
+      html = html.replace(/(\s(?:href|src)\s*=\s*)(["'])\/(?!\/)/gi, (match, attr, quote) => attr + quote + assetBase);
+    } else if (requestUrl) {
       const url = new URL(requestUrl, window.location.href);
       if (url.protocol === "http:" || url.protocol === "https:") baseHref = url.href;
     }
@@ -288,6 +306,63 @@ function responsePreviewDocument(response, requestUrl) {
 }
 
 /**
+ * 在全屏预览顶部展示当前样本的注入 Payload 与参数/位置/家族信息；无 Payload 时隐藏该栏。
+ * @returns {void}
+ */
+function renderLightboxPayload() {
+  const box = $("responseLightboxPayload");
+  if (!box) return;
+  const payload = currentPayload && typeof currentPayload === "object" ? currentPayload : {};
+  const raw = payload.raw || payload.decoded || "";
+  if (!raw) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const meta = [
+    payload.param ? "参数 " + payload.param : "",
+    payload.location || "",
+    payload.family ? "家族 " + payload.family : "",
+  ].filter(Boolean);
+  text("responseLightboxPayloadMeta", meta.join(" · "));
+  text("responseLightboxPayloadRaw", raw);
+  const decoded = payload.decoded && payload.decoded !== payload.raw ? payload.decoded : "";
+  $("responseLightboxPayloadDecodedRow").hidden = !decoded;
+  text("responseLightboxPayloadDecoded", decoded);
+}
+
+/**
+ * 打开响应页面全屏预览层：把当前 HTML 预览文档复制到占满视口的 iframe 中显示。
+ * @returns {void}
+ */
+function openResponseLightbox() {
+  if (!isHtmlResponse(currentResponse)) return;
+  const overlay = $("responseLightbox");
+  const frame = $("responseLightboxFrame");
+  if (!overlay || !frame) return;
+  renderLightboxPayload();
+  frame.srcdoc = responsePreviewDocument(currentResponse, currentRequestUrl, currentLabId);
+  overlay.hidden = false;
+  document.body.classList.add("lightbox-open");
+  $("responseLightboxClose").focus();
+}
+
+/**
+ * 关闭响应页面全屏预览层，并清空全屏 iframe 的 srcdoc、恢复页面滚动。
+ * @returns {void}
+ */
+function closeResponseLightbox() {
+  const overlay = $("responseLightbox");
+  if (!overlay || overlay.hidden) return;
+  const frame = $("responseLightboxFrame");
+  if (frame) frame.removeAttribute("srcdoc");
+  overlay.hidden = true;
+  document.body.classList.remove("lightbox-open");
+  const trigger = $("traceResponseExpand");
+  if (trigger && !trigger.hidden) trigger.focus();
+}
+
+/**
  * 根据当前 responseMode 刷新响应报文区域：Raw 显示 pre 原始报文，渲染显示沙箱 iframe。
  * 非 HTML 响应隐藏切换条，只保留 Raw 文本；渲染模式下才按需写入 srcdoc，切回 Raw 时清空预览。
  * @returns {void}
@@ -299,13 +374,15 @@ function renderResponseView() {
   $("traceResponseView").hidden = !html;
   $("traceResponseRaw").setAttribute("aria-pressed", String(responseMode === "raw"));
   $("traceResponseRendered").setAttribute("aria-pressed", String(rendered));
+  $("traceResponseExpand").hidden = !rendered;
+  if (!rendered) closeResponseLightbox();
   text("traceResponseText", responseMessageText(response));
   $("traceResponseText").hidden = rendered;
   const frame = $("traceResponseFrame");
   frame.hidden = !rendered;
   if (rendered) {
     if (!frame.getAttribute("srcdoc")) {
-      frame.srcdoc = responsePreviewDocument(response, currentRequestUrl);
+      frame.srcdoc = responsePreviewDocument(response, currentRequestUrl, currentLabId);
     }
   } else {
     // 切回 Raw 或新请求加载中时清空 srcdoc，避免隐藏的 iframe 继续加载外部资源。
@@ -321,7 +398,11 @@ function resetResponseView() {
   responseMode = "raw";
   currentResponse = null;
   currentRequestUrl = "";
+  currentLabId = "";
+  currentPayload = null;
+  closeResponseLightbox();
   $("traceResponseView").hidden = true;
+  $("traceResponseExpand").hidden = true;
   $("traceResponseText").hidden = false;
   $("traceResponseFrame").hidden = true;
   $("traceResponseFrame").removeAttribute("srcdoc");
@@ -414,6 +495,8 @@ function renderTraffic(detail) {
   // 每次加载新样本都回到 Raw 视图；仅当响应为 HTML 时才显示 Raw/渲染页面切换条。
   currentResponse = response;
   currentRequestUrl = detail.request?.url || detail.request?.path || "";
+  currentLabId = detail.lab_id || "";
+  currentPayload = detail.payload && typeof detail.payload === "object" ? detail.payload : null;
   responseMode = "raw";
   renderResponseView();
 }
@@ -888,6 +971,15 @@ function bind() {
     if (!isHtmlResponse(currentResponse)) return;
     responseMode = "rendered";
     renderResponseView();
+  });
+  // 全屏预览：按钮打开占满视口的预览层；退出按钮、点击遮罩或按 Esc 关闭。
+  $("traceResponseExpand").addEventListener("click", openResponseLightbox);
+  $("responseLightboxClose").addEventListener("click", closeResponseLightbox);
+  $("responseLightbox").addEventListener("click", event => {
+    if (event.target === $("responseLightbox")) closeResponseLightbox();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeResponseLightbox();
   });
   // 搜索框输入做 250ms 防抖：输入期间先中止在途请求并展示“正在筛选”，避免每次按键都发请求。
   $("sampleQuery").addEventListener("input", () => {

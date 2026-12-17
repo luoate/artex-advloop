@@ -168,7 +168,7 @@ def capture_baseline(
             follow_response = client.request(follow_method, follow_url, params=follow_params)
         follow_up_status = follow_response.status_code
         observed_ms += follow_response.elapsed.total_seconds() * 1000
-    key = endpoint_key(lab_id, method, path, [param])
+    key = endpoint_key(lab_id, method, path, [param, *(extra_params or {}).keys()])
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
     return {
         "key": key,

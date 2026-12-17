@@ -1,7 +1,7 @@
 """检测网关多端口进程管理器（用于统一 Compose 的单服务部署）。
 
-容器内一个 ``gateway`` 服务需要同时监听 8080-8085 六个端口，每个端口对应
-不同的上游靶场映射。本模块为每个端口启动一个 ``uvicorn gateway.proxy:app``
+容器内一个 ``gateway`` 服务需要同时监听 8080-8086 七个端口，前六个端口对应
+不同的本地上游靶场映射，8086 为远程靶场动态上游网关。本模块为每个端口启动一个 ``uvicorn gateway.proxy:app``
 子进程，注入该端口专属的 ``GATEWAY_UPSTREAMS`` / ``GATEWAY_DEFAULT_UPSTREAM``，
 并继承容器环境中的检测器配置（GATEWAY_MODE/DETECTOR/THRESHOLD/MODEL_PROFILE）。
 
@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from gateway.ports import gateway_definitions
+from gateway.ports import REMOTE_DYNAMIC_UPSTREAM_FILE, REMOTE_GATEWAY_LABEL, gateway_definitions
 
 # 全局停止标志：由信号处理器置位，主循环据此优雅退出。
 _STOP = False
@@ -37,13 +37,15 @@ def build_child_env(base_env: dict[str, str], definition: tuple[int, str, str, s
         base_env: 父进程环境（包含检测器与模型配置）。
         definition: ``(端口, 网关标识, 上游映射, 默认上游)``。
     """
-    port, _lab, upstreams, default_upstream = definition
+    port, lab, upstreams, default_upstream = definition
     env = dict(base_env)
     env.update({
         "GATEWAY_UPSTREAMS": upstreams,
         "GATEWAY_DEFAULT_UPSTREAM": default_upstream,
         "GATEWAY_RECORD": env.get("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
     })
+    if lab == REMOTE_GATEWAY_LABEL:
+        env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE
     return env
 
 

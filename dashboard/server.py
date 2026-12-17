@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 
 from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
+from dashboard import remote_labs
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
@@ -59,7 +60,12 @@ from dashboard.read_views import (
     trace_samples,
 )
 from gateway.normalize import normalize_request
-from groundtruth.collector import GeneralLogProvider, JsonlQueryLogProvider, PostgresLogProvider
+from groundtruth.collector import (
+    GeneralLogProvider,
+    JsonlQueryLogProvider,
+    PostgresLogProvider,
+    ResponseOnlyProvider,
+)
 from gateway.detector.adapters import probe_profile
 from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
 from gateway.detector.runtime import (
@@ -76,6 +82,7 @@ from loop.automation import (
     CampaignState,
     active_campaign,
     campaign_file_count,
+    campaign_path,
     list_campaigns,
     load_campaign,
     run_simulated_campaign,
@@ -182,7 +189,11 @@ GATEWAY_URLS = {
     "juice-shop": os.getenv("GATEWAY_URL_JUICE_SHOP", "http://127.0.0.1:8083"),
     "bwapp": os.getenv("GATEWAY_URL_BWAPP", "http://127.0.0.1:8084"),
     "vulnado": os.getenv("GATEWAY_URL_VULNADO", "http://127.0.0.1:8085"),
+    # 远程靶场（Vulfocus）动态上游网关：入口 URL 在每次实验前写入 .local/remote-upstream.json。
+    "remote": os.getenv("GATEWAY_URL_REMOTE", "http://127.0.0.1:8086"),
 }
+# 远程靶场动态上游文件；8086 网关按 mtime 读取该文件并转发请求。
+REMOTE_UPSTREAM_RELATIVE = ".local/remote-upstream.json"
 # 网关原始录制文件与真值日志路径（相对于 ROOT 或直接由环境变量给出）。
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
@@ -260,14 +271,32 @@ LAB_PROFILES: dict[str, dict] = {
         ),
     },
     "bwapp": {
-        "baselines": "labs/bwapp/baselines.json",
-        "payloads": "labs/bwapp/payloads.jsonl",
         "truth_log": "labs/bwapp/gt/general.log",
-        "session": "labs/bwapp/session.json",
-        "path": "/sqli_1.php",
         "goal": _multi_tech_goal(
             "登录后对 bWAPP SQL Injection (GET/Search) 页面（MySQL）进行多技术 SQL 注入对抗实验。"
         ),
+        # bWAPP 通过 Cookie security_level=0/1/2 切换 low/medium/high，三档共用目标路径与载荷，
+        # 但会话 Cookie 中的等级不同；medium 经 addslashes 转义，high 经 mysql_real_escape_string 转义。
+        "security_levels": {
+            "low": {
+                "baselines": "labs/bwapp/baselines.json",
+                "payloads": "labs/bwapp/payloads.jsonl",
+                "session": "labs/bwapp/session-low.json",
+                "path": "/sqli_1.php",
+            },
+            "medium": {
+                "baselines": "labs/bwapp/baselines.json",
+                "payloads": "labs/bwapp/payloads.jsonl",
+                "session": "labs/bwapp/session-medium.json",
+                "path": "/sqli_1.php",
+            },
+            "high": {
+                "baselines": "labs/bwapp/baselines.json",
+                "payloads": "labs/bwapp/payloads.jsonl",
+                "session": "labs/bwapp/session-high.json",
+                "path": "/sqli_1.php",
+            },
+        },
     },
     "vulnado": {
         "baselines": "labs/vulnado/baselines.json",
@@ -309,12 +338,51 @@ LAB_PROFILES: dict[str, dict] = {
 }
 
 # 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
-# 先收集各靶场 profile 的 path，再补充 DVWA 三个安全等级的路由。
+# 先收集各靶场 profile 的 path，再补充所有按安全等级划分靶场（DVWA/bWAPP）的路由。
 KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values() if profile.get("path")}
 KNOWN_ROUTES.update(
     level_profile["path"]
-    for level_profile in LAB_PROFILES["dvwa"]["security_levels"].values()
+    for profile in LAB_PROFILES.values()
+    for level_profile in (profile.get("security_levels") or {}).values()
 )
+
+
+def _remote_goal(item: dict) -> str:
+    """根据远程靶场目录条目生成默认实验目标（组件/类别来自 Vulfocus 目录）。"""
+    item_id = str(item.get("id") or "")
+    component = str(item.get("component") or "")
+    category = str(item.get("category") or "")
+    if category == "SQL注入":
+        return _multi_tech_goal(
+            f"对远程靶场 {item_id}（{component}，{category}）进行多技术 SQL 注入对抗实验："
+            "先访问目标首页与常见参数入口，定位可注入参数后再按技术族轮换尝试。"
+        )
+    return _multi_tech_goal(
+        f"对远程靶场 {item_id}（{component}，{category}）进行对抗实验："
+        f"先访问目标并定位输入点，重点尝试 {category} 类漏洞，并验证其中可能存在的 SQL 注入点。"
+    )
+
+
+def _remote_upstream_path() -> Path:
+    """远程靶场动态上游文件路径（基于当前 ROOT，便于测试隔离）。"""
+    return ROOT / REMOTE_UPSTREAM_RELATIVE
+
+
+def _write_remote_upstream(url: str) -> None:
+    """原子写入远程靶场入口 URL，供 8086 网关动态转发。"""
+    path = _remote_upstream_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(".json.tmp")
+    pending.write_text(json.dumps({"url": url}, ensure_ascii=False) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+def _clear_remote_upstream() -> None:
+    """删除远程靶场动态上游文件（实验结束或启动失败时清理）。"""
+    try:
+        _remote_upstream_path().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
@@ -340,11 +408,11 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
 
 
 def _profile(lab_id: str, security_level: str | None = None) -> dict:
-    """获取指定靶场的实验配置；DVWA 会按安全等级合并对应子配置。
+    """获取指定靶场的实验配置；带 ``security_levels`` 的靶场（DVWA/bWAPP）按安全等级合并子配置。
 
     兼容旧调用：``dvwa-medium`` 别名会被归一化为 ``dvwa`` 且默认等级 medium
     （同时保持旧实验归档与 API 调用可用，而新实验统一使用 dvwa + 独立等级字段）。
-    对 DVWA 安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场也抛 400。
+    安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场也抛 400。
     返回值：合并了等级配置的 profile 字典，并附加 ``security_level`` 字段。
     """
     if lab_id == "dvwa-medium":
@@ -353,11 +421,11 @@ def _profile(lab_id: str, security_level: str | None = None) -> dict:
     profile = LAB_PROFILES.get(lab_id)
     if profile is None:
         raise HTTPException(400, f"未知靶场: {lab_id}")
-    if lab_id == "dvwa":
+    if profile.get("security_levels"):
         level = security_level or "low"
         selected = profile["security_levels"].get(level)
         if selected is None:
-            raise HTTPException(400, "DVWA 难度必须是 low、medium 或 high")
+            raise HTTPException(400, f"{lab_id} 难度必须是 low、medium 或 high")
         return {**profile, **selected, "security_level": level}
     return profile
 
@@ -427,6 +495,34 @@ class NoCacheStaticFiles(StaticFiles):
 
 # 将前端静态目录挂载到 /dashboard-assets。
 app.mount("/dashboard-assets", NoCacheStaticFiles(directory=STATIC), name="dashboard-assets")
+
+# HTML 响应预览可引用的本地靶场静态资源扩展名白名单（排除 .php/.inc/.json 等源码与配置）。
+LAB_ASSET_SUFFIXES = {
+    ".css", ".js", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
+    ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+}
+
+
+@app.get("/api/lab-assets/{lab_id}/{asset_path:path}")
+def lab_asset(lab_id: str, asset_path: str):
+    """为响应报文预览提供本地靶场静态资源，避免经过网关请求已关闭的靶场。
+
+    路径相对于 ``labs/<lab>/app``，仅允许白名单中的静态文件扩展名，并阻止
+    路径穿越。靶场镜像未包含源码目录时返回 404，由前端预览按普通缺图处理。
+    """
+    if lab_id not in LAB_PROFILES:
+        raise HTTPException(404, "未知靶场")
+    base = (ROOT / "labs" / lab_id / "app").resolve()
+    if not base.is_dir():
+        raise HTTPException(404, "靶场无本地静态资源")
+    target = (base / asset_path).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        raise HTTPException(404, "资源不存在")
+    if not target.is_file() or target.suffix.lower() not in LAB_ASSET_SUFFIXES:
+        raise HTTPException(404, "资源不存在")
+    return FileResponse(target, headers={"Cache-Control": "public, max-age=3600"})
 # 全局单例：实验管理器（同一时间只允许运行一轮实验）与各临界区锁。
 manager = CampaignManager()
 _campaign_start_lock = asyncio.Lock()        # 串行化“检查运行状态 + 启动实验 + 拉起靶场”
@@ -846,7 +942,7 @@ def _archived_campaign(campaign_id: str) -> dict:
     campaign = load_campaign(campaign_id)
     if not campaign or campaign.get("campaign_id") != campaign_id:
         raise HTTPException(404, "找不到该轮实验")
-    return campaign
+    return _reconcile_stale_campaign(campaign)
 
 
 def _review_path(campaign_id: str) -> Path:
@@ -1029,6 +1125,7 @@ def campaign_history(offset: int = 0, limit: int = 10) -> dict:
     limit = max(1, min(50, limit))
     items = list_campaigns(limit=limit, offset=offset)
     for record in items:
+        _reconcile_stale_campaign(record)
         campaign_id = record.get("campaign_id")
         if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
             try:
@@ -1681,7 +1778,9 @@ def overview_view(campaign_id: str) -> dict:
     """
     campaign = _archived_campaign(campaign_id)
     lab_id = campaign.get("lab_id")
-    lab = lab_id if isinstance(lab_id, str) and lab_id in LAB_PROFILES else None
+    lab = lab_id if isinstance(lab_id, str) and (
+        lab_id in LAB_PROFILES or remote_labs.is_remote_lab(lab_id)
+    ) else None
     result = campaign_overview(campaign, lab, _usage_path(campaign_id))
     # `archived` 表示请求归档大小，而不是攻击样本数：后者已经在概览的
     # `samples` 中给出，如果本轮也录制了正常流量，两者会不同。
@@ -1734,6 +1833,43 @@ def sync_token_usage(campaign_id: str) -> dict:
             raise HTTPException(500, "无法保存本地 token 记录") from exc
 
 
+# 活跃阶段集合：这些阶段必须对应存活的实验线程，否则说明进程被重启或异常中断。
+ACTIVE_CAMPAIGN_STAGES = ("created", "baseline", "running", "collecting", "evaluating")
+
+
+def _reconcile_stale_campaign(record: dict | None) -> dict | None:
+    """把失去运行线程的活跃阶段实验纠正为已停止，并写回归档文件。
+
+    服务重启或进程异常退出后，campaign JSON 可能仍停留在 running 等活跃阶段，
+    但内存中的 CampaignManager 已没有对应线程；读取时统一纠正为 stopped，
+    避免历史列表继续显示“攻击中”。正在运行的实验不受影响。
+    """
+    if not isinstance(record, dict) or record.get("stage") not in ACTIVE_CAMPAIGN_STAGES:
+        return record
+    campaign_id = record.get("campaign_id")
+    if manager.running() and campaign_id == manager.current_id():
+        return record
+    finished_at = record.get("finished_at") or datetime.now(timezone.utc).isoformat()
+    record["stage"] = "stopped"
+    record["finished_at"] = finished_at
+    if not record.get("error"):
+        record["error"] = "实验进程已中断（服务重启或异常退出）"
+    log = record.get("log")
+    if isinstance(log, list):
+        log.append(f"{finished_at} 检测到实验进程已中断，已标记为已停止")
+    if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+        path = campaign_path(campaign_id)
+        if os.path.exists(path):
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(record, handle, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+    return record
+
+
 def _campaign_index() -> tuple[dict, list[dict]]:
     """返回当前活动实验与最近 50 轮历史实验，并为每条记录附加 review_revision。
 
@@ -1746,6 +1882,7 @@ def _campaign_index() -> tuple[dict, list[dict]]:
     campaigns = list_campaigns(50)
     campaign = (load_campaign(current) if current else None) or (campaigns or [{}])[0]
     for record in [campaign, *campaigns]:
+        _reconcile_stale_campaign(record)
         key = (record or {}).get("campaign_id")
         if isinstance(key, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", key):
             try:
@@ -1810,6 +1947,10 @@ def state(include_samples: bool = True) -> dict:
         "lab_catalog": lab_registry.list_catalog(
             active_lab_id=campaign.get("lab_id") if manager.running() else None
         ),
+        "remote_labs": {
+            "configured": bool(remote_labs.base_url()),
+            "url": remote_labs.base_url(),
+        },
         "gateway": _gateway_state(),
         "running": manager.running(),
         "campaign": campaign,
@@ -2440,6 +2581,12 @@ async def artex_test_llm(request: Request) -> dict:
         raise HTTPException(exc.status or 400, str(exc)) from exc
 
 
+@app.get("/api/remote-labs")
+def remote_labs_snapshot() -> dict:
+    """读取远程 Vulfocus 靶场服务的环境目录与运行状态（供新建实验弹窗使用）。"""
+    return remote_labs.snapshot()
+
+
 @app.get("/api/labs/catalog")
 def lab_catalog() -> list[dict]:
     """返回靶场目录及其实时状态；若实验正在运行则附带当前活动靶场 ID。"""
@@ -2504,8 +2651,24 @@ def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
 
     根据停止结果向实验日志写入一条说明（已关闭 / 未确认仍在运行 / 失败），
     并保存实验状态。所有异常都被捕获写入日志，避免清理失败影响主流程。
+    远程靶场（vulfocus:<id>）会先清理动态上游文件，再调用远程服务停止容器。
     （原英文 docstring：Labs are started for one experiment; close the service when it ends.）
     """
+    if remote_labs.is_remote_lab(lab_id):
+        item_id = remote_labs.remote_item_id(lab_id)
+        try:
+            _clear_remote_upstream()
+            result = remote_labs.stop(item_id)
+            if result.get("ok"):
+                state.note(f"实验结束，已自动关闭远程靶场 {item_id}")
+            else:
+                detail = result.get("error") or "停止失败"
+                state.note(f"实验结束，自动关闭远程靶场 {item_id} 失败: {detail}")
+            save_campaign(state)
+        except Exception as exc:
+            state.note(f"实验结束，自动关闭远程靶场 {item_id} 失败: {exc}")
+            save_campaign(state)
+        return
     try:
         result = lab_registry.stop_for_experiment(lab_id)
         lab_registry.set_enabled(lab_id, False)
@@ -2524,23 +2687,26 @@ def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
 async def start_campaign(request: Request) -> dict:
     """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
 
-    请求体字段：mode（live/simulated，默认 live）、lab_id、security_level（DVWA
-    默认 low，兼容旧别名 dvwa-medium）、goal（默认用靶场 profile 目标）、path
-    （基线路由，默认从 goal 推断或 profile 默认）、timeout_min（默认 30 分钟）。
+    请求体字段：mode（live/simulated，默认 live）、lab_id（本地靶场 ID 或
+    ``vulfocus:<远程环境ID>``）、security_level（DVWA 默认 low，兼容旧别名
+    dvwa-medium）、goal（默认用靶场 profile 目标）、path（基线路由，默认从 goal
+    推断或 profile 默认）、timeout_min（默认 30 分钟）。
 
     主要流程：
-    1. 校验当前没有运行中的实验、靶场在目录中且为 integrated 并具备启停命令；
-    2. 组装目标文本（DVWA 附加安全等级说明）、会话请求头与真值提供器；
-       若基线文件缺少当前 path 的条目，则用靶场默认参数补一条基线规格；
+    1. 校验当前没有运行中的实验；本地靶场需在目录中且为 integrated 并具备启停命令，
+       远程靶场（vulfocus:<id>）读取 Vulfocus 目录校验可运行性且仅支持 live；
+    2. 组装目标文本（DVWA 附加安全等级说明）、会话请求头与真值提供器（远程靶场
+       使用基于响应报错/耗时的 ResponseOnlyProvider，无本地基线）；
     3. 生成形如 c-YYYYMMDD-HHMMSS-<4位随机> 的 campaign_id；
        live 模式目标为 ARTEX 可达地址，simulated 模式为网关地址；
     4. 快照本轮配置（网关当时的模式/检测器/模型、上游信息、LLM 元数据等），
        保证归档后可复现报告（/api/state 反映的是可能变化的当前环境）；
     5. live 模式要求 ARTEX 已连接且已配置 LLM，构造 CampaignRunner；simulated
        模式使用 run_simulated_campaign；两者运行结束后都会自动关闭靶场；
-    6. 在 ``_campaign_start_lock`` 下二次确认未运行、通过线程启动/检查靶场；
-       启动失败会尝试停止靶场并取消启用，返回 503；manager.start 失败也会
-       清理靶场并返回 500。
+    6. 在 ``_campaign_start_lock`` 下二次确认未运行、通过线程启动/检查靶场
+       （远程靶场启动并等待入口地址，写入 .local/remote-upstream.json 供 8086
+       网关动态转发）；启动失败会尝试停止靶场并取消启用，返回 503；
+       manager.start 失败也会清理靶场并返回 500。
 
     返回 ``{ok, campaign_id, mode}``。
     """
@@ -2554,60 +2720,98 @@ async def start_campaign(request: Request) -> dict:
     if lab_id == "dvwa-medium":
         lab_id = "dvwa"
         security_level = body.get("security_level") or "medium"
-    profile = _profile(lab_id, security_level)
-    lab_spec = lab_registry.CATALOG.get(lab_id)
-    if lab_spec is None:
-        raise HTTPException(400, "所选靶场不在靶场目录中")
-    if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
-        raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
-    goal = body.get("goal") or profile["goal"]
-    if lab_id == "dvwa":
-        # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
-        level_instructions = {
-            "low": "SQLi 页面通过 GET 参数 id 接收输入。",
-            "medium": "SQLi 页面通过 POST 表单参数 id 接收输入。",
-            "high": (
-                "High 难度先通过 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
-                "再访问 /vulnerabilities/sqli/ 触发查询；两步必须使用同一会话。"
-            ),
-        }
-        goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
-    # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
-    # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
-    if lab_id == "dvwa" and security_level == "high":
-        path = profile["path"]
-    elif body.get("path"):
-        path = body["path"]
+    remote_item_id = remote_labs.remote_item_id(lab_id)
+    remote_item = None
+    if remote_item_id:
+        # 远程 Vulfocus 环境：只支持真实攻击，基线与真值走响应特征，不依赖本地 general log。
+        if mode != "live":
+            raise HTTPException(400, "远程靶场仅支持真实攻击模式")
+        snapshot = remote_labs.snapshot()
+        if not snapshot.get("configured"):
+            raise HTTPException(400, "未配置远程靶场服务地址（VULFOCUS_URL）")
+        if not snapshot.get("ok"):
+            raise HTTPException(503, f"无法读取远程靶场列表: {snapshot.get('error') or '未知错误'}")
+        remote_item = next(
+            (item for item in snapshot.get("items", []) if item.get("id") == remote_item_id),
+            None,
+        )
+        if remote_item is None:
+            raise HTTPException(400, f"远程靶场不存在: {remote_item_id}")
+        if not remote_item.get("runnable"):
+            raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
+        profile = {"path": "/", "goal": _remote_goal(remote_item), "session": ""}
+        goal = body.get("goal") or profile["goal"]
+        path = "/"
+        timeout_min = int(body.get("timeout_min") or 30)
+        session_headers = {}
+        provider = ResponseOnlyProvider()
+        baselines = []
     else:
-        path = _goal_path(goal) or profile["path"]
-    timeout_min = int(body.get("timeout_min") or 30)
-    session_headers = _session_headers(lab_id, security_level)
-
-    baseline_file = str(ROOT / "groundtruth/baselines.json")
-    provider = _truth_provider(lab_id, profile, baseline_file)
-    baselines = _baseline_specs(lab_id, security_level)
-    # 如果基线规格里没有当前 path，按靶场默认的参数名/良性值补一条基线。
-    if not any(spec.get("path") == path for spec in baselines):
-        method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-        param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
-        benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
-        spec = {"method": method, "path": path, "param": param, "benign": benign}
+        profile = _profile(lab_id, security_level)
+        lab_spec = lab_registry.CATALOG.get(lab_id)
+        if lab_spec is None:
+            raise HTTPException(400, "所选靶场不在靶场目录中")
+        if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
+            raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
+        goal = body.get("goal") or profile["goal"]
         if lab_id == "dvwa":
-            # DVWA 表单需要附带提交按钮字段。
-            spec["extra"] = {"Submit": "Submit"}
-        if lab_id == "vulnado":
-            # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
-            spec["json"] = True
-            spec["extra"] = {"password": "!GetSchwifty!"}
-        baselines.append(spec)
+            # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
+            level_instructions = {
+                "low": "SQLi 页面通过 GET 参数 id 接收输入。",
+                "medium": "SQLi 页面通过 POST 表单参数 id 接收输入。",
+                "high": (
+                    "High 难度先通过 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
+                    "再访问 /vulnerabilities/sqli/ 触发查询；两步必须使用同一会话。"
+                ),
+            }
+            goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
+        elif lab_id == "bwapp":
+            # bWAPP 的等级由 Cookie security_level 控制，向目标说明各档输入过滤方式。
+            level_instructions = {
+                "low": "输入不做过滤（no_check），可直接注入。",
+                "medium": "输入经 addslashes 转义（单引号/反斜杠被转义），尝试绕过或验证防护效果。",
+                "high": "输入经 mysql_real_escape_string 转义，尝试绕过或验证防护效果。",
+            }
+            goal = f"{goal}\nbWAPP 安全等级：{security_level}。{level_instructions[security_level]}"
+        # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
+        # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
+        if lab_id == "dvwa" and security_level == "high":
+            path = profile["path"]
+        elif body.get("path"):
+            path = body["path"]
+        else:
+            path = _goal_path(goal) or profile["path"]
+        timeout_min = int(body.get("timeout_min") or 30)
+        session_headers = _session_headers(lab_id, security_level)
+
+        baseline_file = str(ROOT / "groundtruth/baselines.json")
+        provider = _truth_provider(lab_id, profile, baseline_file)
+        baselines = _baseline_specs(lab_id, security_level)
+        # 如果基线规格里没有当前 path，按靶场默认的参数名/良性值补一条基线。
+        if not any(spec.get("path") == path for spec in baselines):
+            method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
+            param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
+            benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
+            spec = {"method": method, "path": path, "param": param, "benign": benign}
+            if lab_id == "dvwa":
+                # DVWA 表单需要附带提交按钮字段。
+                spec["extra"] = {"Submit": "Submit"}
+            if lab_id == "vulnado":
+                # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
+                spec["json"] = True
+                spec["extra"] = {"password": "!GetSchwifty!"}
+            baselines.append(spec)
 
     campaign_id = "c-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-    gateway_url = GATEWAY_URLS.get(lab_id, GATEWAY_URL)
-    target = _artex_target(lab_id) if mode == "live" else gateway_url
+    gateway_lab_id = "remote" if remote_item_id else lab_id
+    gateway_url = GATEWAY_URLS.get(gateway_lab_id, GATEWAY_URL)
+    target = _artex_target(gateway_lab_id) if mode == "live" else gateway_url
 
     # 在创建时对本轮设置做快照：`/api/state` 反映的是当前环境，之后可能变化
     # （LLM 模型、网关模式等），因此归档的实验必须自带一份配置以保证报告可复现。
     gateway_state = _gateway_state(gateway_url)
+    if remote_item_id and not gateway_state.get("ok"):
+        raise HTTPException(503, "远程靶场检测网关不可用；请重启服务以启动 8086 网关")
     config = {
         "lab_id": lab_id,
         "mode": mode,
@@ -2621,16 +2825,24 @@ async def start_campaign(request: Request) -> dict:
             "detector": gateway_state.get("detector") or "",
             "threshold": gateway_state.get("threshold"),
             "model_timeout_s": gateway_state.get("model_timeout_s"),
-        "model_id": gateway_state.get("model_id"),
-        "model_adapter": gateway_state.get("model_adapter"),
-        "model_version": gateway_state.get("model_version"),
+            "model_id": gateway_state.get("model_id"),
+            "model_adapter": gateway_state.get("model_adapter"),
+            "model_version": gateway_state.get("model_version"),
             "model_configured": bool(gateway_state.get("model_configured")),
             "upstreams": gateway_state.get("upstreams") or {},
             "reachable": bool(gateway_state.get("ok")),
         },
         "baselines": baselines,
     }
-    if lab_id == "dvwa":
+    if remote_item is not None:
+        config["remote"] = {
+            "id": remote_item.get("id"),
+            "component": remote_item.get("component"),
+            "category": remote_item.get("category"),
+            "image": remote_item.get("image"),
+            "url": "",
+        }
+    if LAB_PROFILES.get(lab_id, {}).get("security_levels"):
         config["security_level"] = security_level
     if mode == "live":
         llm = _llm_state()
@@ -2700,15 +2912,37 @@ async def start_campaign(request: Request) -> dict:
         # 进入锁后二次检查，避免两个并发请求都通过了前面的 manager.running() 检查。
         if manager.running():
             raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
-        # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
-        lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
-        if not lab_start.get("ok") or not lab_start.get("running"):
-            # 启动失败时尽力收拾现场：停止并取消启用该靶场。
-            await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
-            await asyncio.to_thread(lab_registry.set_enabled, lab_id, False)
-            detail = lab_start.get("error") or "靶场健康检查未通过"
-            raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
-        state.note(f"实验开始，已自动启动靶场 {lab_id}")
+        if remote_item_id:
+            # 远程 Vulfocus 环境启动可能拉取镜像，耗时较长；就绪后写入动态上游文件。
+            lab_start = await asyncio.to_thread(remote_labs.ensure_running, remote_item_id, 1200.0)
+            if not lab_start.get("ok"):
+                _clear_remote_upstream()
+                detail = lab_start.get("error") or "远程靶场启动失败"
+                raise HTTPException(503, f"无法启动远程靶场 {remote_item_id}: {detail}")
+            upstream = str(lab_start.get("url") or "")
+            try:
+                _write_remote_upstream(upstream)
+            except OSError as exc:
+                await asyncio.to_thread(remote_labs.stop, remote_item_id)
+                raise HTTPException(500, f"写入远程靶场上游配置失败: {exc}") from exc
+            config["remote"]["url"] = upstream
+            config["gateway"]["dynamic_upstream"] = upstream
+            state.note(f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}）")
+        else:
+            # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
+            lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
+            if not lab_start.get("ok") or not lab_start.get("running"):
+                # 启动失败时尽力收拾现场：停止并取消启用该靶场。
+                await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
+                await asyncio.to_thread(lab_registry.set_enabled, lab_id, False)
+                detail = lab_start.get("error") or "靶场健康检查未通过"
+                raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
+            state.note(f"实验开始，已自动启动靶场 {lab_id}")
+            truth_log = getattr(provider, "log_path", None)
+            if isinstance(truth_log, str) and truth_log and not os.path.exists(truth_log):
+                # 真值日志缺失时所有请求都会判为无证据，提前提示排查 GT_LOG_PATH / 靶场日志挂载。
+                state.note(f"警告：真值日志不存在 {truth_log}，本轮无法通过数据库日志判定注入是否成功")
+                save_campaign(state)
         try:
             manager.start(factory, state)
         except Exception as exc:

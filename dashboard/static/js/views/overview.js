@@ -693,9 +693,10 @@ function renderCampaign(campaign) {
       rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
       // 靶场 id 优先取配置中的 lab_id，其次实验对象上的 lab_id
       const labId = config.lab_id || campaign.lab_id || "—";
-      // DVWA 靶场附带难度（大写）展示
-      const labName = labId === "dvwa" && config.security_level
-        ? `DVWA · ${config.security_level.toUpperCase()}`
+      // 支持安全等级的靶场（DVWA/bWAPP）附带难度（大写）展示
+      const leveledName = labId === "dvwa" ? "DVWA" : labId === "bwapp" ? "bWAPP" : labId;
+      const labName = (labId === "dvwa" || labId === "bwapp") && config.security_level
+        ? `${leveledName} · ${config.security_level.toUpperCase()}`
         : labId;
       rows.push(["靶场", labName]);
       rows.push(["目标", campaign.target || "—"]);
@@ -1367,9 +1368,17 @@ async function loadHistoryPage(state = stateData(), force = false) {
 
 // 运行控制区靶场下拉框（#runLab）选项列表上次渲染签名
 let runLabSignature = "";
+// 远程靶场（Vulfocus）列表状态与请求序号
+let remoteLabs = {
+  loaded: false, loading: false, configured: true, ok: false,
+  error: "", items: [], updatedAt: "", maxRunning: 1,
+};
+let remoteLabsRequest = 0;
+// 远程环境下拉框选项签名（用于避免输入筛选时重复重建）
+let remoteOptionsSignature = "";
 
 /**
- * 同步“启动实验”弹窗中的靶场下拉选项（#runLab）。
+ * 同步“启动实验”弹窗中的本地靶场下拉选项（#runLab）。
  * 只列出已集成、可运行（catalog_status === "integrated" && can_run），
  * 且在当前目标配置 profiles 中存在（若 profiles 非空）的靶场。
  * 使用签名（lab_id:name 列表）避免重复重建下拉框；重建时尽量保留用户原本选中的靶场，
@@ -1406,6 +1415,97 @@ function syncRunLabOptions(state) {
 }
 
 /**
+ * 同步远程环境下拉框（#runRemoteLab）选项：按筛选词过滤可运行（HTTP）环境，
+ * 运行中与 SQL 注入类别优先，并按类别分组；重建时尽量保留原选中项。
+ * @returns {Array<object>} 当前筛选排序后的目录项。
+ */
+function syncRemoteLabOptions() {
+  const select = $("runRemoteLab");
+  const query = $("runRemoteSearch").value.trim().toLowerCase();
+  const items = (remoteLabs.items || []).filter((item) =>
+    item.runnable !== false && (
+      !query || `${item.id} ${item.component || ""} ${item.category || ""} ${item.code || ""}`.toLowerCase().includes(query)
+    )
+  );
+  const sorted = [...items].sort((a, b) => {
+    const runningDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
+    if (runningDiff) return runningDiff;
+    const categoryDiff = Number(b.category === "SQL注入") - Number(a.category === "SQL注入");
+    if (categoryDiff) return categoryDiff;
+    return (Number(a.index) || 0) - (Number(b.index) || 0);
+  });
+  const signature = sorted.map((item) =>
+    `${item.id}:${item.component || ""}:${item.category || ""}:${item.running ? 1 : 0}`).join("|");
+  if (signature === remoteOptionsSignature) return sorted;
+  remoteOptionsSignature = signature;
+  const previous = select.value;
+  if (!sorted.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = remoteLabs.loading ? "正在读取远程环境…" : "无可用远程环境";
+    select.replaceChildren(option);
+    return sorted;
+  }
+  const groups = new Map();
+  for (const item of sorted) {
+    const category = item.category || "未分类";
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(item);
+  }
+  const fragment = document.createDocumentFragment();
+  for (const [category, list] of groups) {
+    const group = document.createElement("optgroup");
+    group.label = category;
+    for (const item of list) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = `${item.component || item.id} · ${item.id}${item.running ? " · 运行中" : ""}`;
+      group.appendChild(option);
+    }
+    fragment.appendChild(group);
+  }
+  select.replaceChildren(fragment);
+  if (sorted.some((item) => item.id === previous)) select.value = previous;
+  else select.value = sorted[0].id;
+  return sorted;
+}
+
+/**
+ * 读取远程靶场（Vulfocus）目录与运行状态（GET /api/remote-labs）。
+ * 使用请求序号丢弃过期响应；成功后刷新下拉框与运行提示。
+ * @returns {Promise<void>}
+ */
+async function loadRemoteLabs() {
+  const request = ++remoteLabsRequest;
+  remoteLabs = { ...remoteLabs, loading: true, error: "" };
+  syncRemoteLabOptions();
+  renderRunControls(stateData());
+  try {
+    const data = await api("/api/remote-labs");
+    if (request !== remoteLabsRequest) return;
+    remoteLabs = {
+      loaded: true,
+      loading: false,
+      configured: Boolean(data.configured),
+      ok: Boolean(data.ok),
+      error: data.error || "",
+      items: Array.isArray(data.items) ? data.items : [],
+      updatedAt: data.updated_at || "",
+      maxRunning: data.max_running || 1,
+    };
+  } catch (cause) {
+    if (request !== remoteLabsRequest) return;
+    remoteLabs = {
+      ...remoteLabs, loaded: true, loading: false, ok: false,
+      error: cause.message || "远程服务不可达", items: [],
+    };
+  }
+  remoteOptionsSignature = "";
+  syncRemoteLabOptions();
+  renderRunControls(stateData());
+}
+
+/**
  * 渲染运行控制区域：启动/停止按钮可用性、另一轮实验运行提示、新建实验按钮状态与提示文案。
  *
  * 关键状态判断：
@@ -1413,7 +1513,8 @@ function syncRunLabOptions(state) {
  *  - isSelectedRun：正在运行的实验是否就是当前选中的轮次（只有选中运行中的轮次才显示“停止”按钮）；
  *  - 若运行的是另一轮实验，显示 #overviewRunNotice 提示用户先切换；
  *  - 运行中禁用“新建实验”按钮，indexOnly 模式下也禁用；
- *  - DVWA 靶场额外显示难度选择字段与 High 难度说明；
+ *  - 本地靶场 DVWA 额外显示难度选择字段与 High 难度说明；
+ *  - 远程靶场来源显示远程环境下拉与筛选框，并禁用 simulated 运行方式；
  *  - 提示文案（runHint）带 HTML（包含 <strong>/<code>），使用签名缓存避免重复写入 innerHTML。
  * 控制区整体使用签名缓存，输入未变化时直接返回。
  * @param {object} state 全局状态。
@@ -1423,27 +1524,47 @@ function renderRunControls(state) {
   const running = Boolean(state.running);
   const connected = Boolean((state.artex || {}).connected);
   syncRunLabOptions(state);
-  const labId = $("runLab").value || "sqli-labs";
-  // 健康检查/可用性用的靶场 id 与所选靶场一致
-  const healthId = labId;
-  const lab = (state.lab_catalog || []).find(item => item.lab_id === healthId && item.catalog_status === "integrated" && item.can_run);
+  const isRemote = $("runSource").value === "remote";
+  $("runLabField").hidden = isRemote;
+  $("runRemoteLabField").hidden = !isRemote;
+  $("runRemoteSearchField").hidden = !isRemote;
+  const sortedRemote = isRemote ? syncRemoteLabOptions() : [];
+  const labId = isRemote ? "" : ($("runLab").value || "sqli-labs");
+  const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
+  const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
+  const lab = isRemote
+    ? Boolean(remoteItem && remoteItem.runnable !== false)
+    : (state.lab_catalog || []).find((item) =>
+      item.lab_id === labId && item.catalog_status === "integrated" && item.can_run);
   const labReady = Boolean(lab);
+  // 远程靶场仅支持真实攻击；切换到远程来源时把运行方式切回 live 并禁用 simulated。
+  const modeSelect = $("runMode");
+  const simulatedOption = modeSelect.querySelector('option[value="simulated"]');
+  if (simulatedOption) simulatedOption.disabled = isRemote;
+  if (isRemote && modeSelect.value === "simulated") modeSelect.value = "live";
+  const mode = modeSelect.value;
   const selected = selectedCampaign(state);
   const isSelectedRun = running && selected.campaign_id === state.campaign?.campaign_id;
   const byLab = state.targets?.by_lab || {};
   // 目标地址优先取当前靶场对应的 artex_target，否则回退到全局 targets.artex_target
-  const target = (byLab[labId] || {}).artex_target || state.targets?.artex_target || "";
+  const targetLabId = isRemote ? "remote" : labId;
+  const target = (byLab[targetLabId] || {}).artex_target || state.targets?.artex_target || "";
   const level = $("runDvwaLevel").value;
+  const remoteSignature = isRemote
+    ? [remoteId, remoteItem?.running || false, remoteItem?.url || "", remoteLabs.loaded, remoteLabs.loading,
+      remoteLabs.ok, remoteLabs.error, sortedRemote.length]
+    : [];
   const controlsSignature = JSON.stringify([
-    running, connected, labId, labReady, isSelectedRun, target, level,
-    state.indexOnly, selected.campaign_id || "", state.campaign?.campaign_id || "",
+    running, connected, isRemote, labId, remoteId, remoteSignature, labReady, isSelectedRun,
+    target, level, mode, state.indexOnly, selected.campaign_id || "", state.campaign?.campaign_id || "",
     startingCampaign, stoppingCampaign,
   ]);
   if (controlsSignature === runControlsSignature) return;
   runControlsSignature = controlsSignature;
-  // 仅 DVWA 显示难度字段
-  $("runDvwaLevelField").hidden = labId !== "dvwa";
-  // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动
+  // 仅本地支持安全等级的靶场（DVWA/bWAPP）显示难度字段
+  const hasLevels = labId === "dvwa" || labId === "bwapp";
+  $("runDvwaLevelField").hidden = isRemote || !hasLevels;
+  // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动或远程环境可选
   $("runStart").disabled = startingCampaign || running || !connected || !labReady;
   $("runStop").hidden = !isSelectedRun;
   $("runStop").disabled = stoppingCampaign || !isSelectedRun;
@@ -1458,15 +1579,42 @@ function renderRunControls(state) {
     $("openCampaign").disabled = Boolean(state.indexOnly);
     $("openCampaign").removeAttribute("title");
   }
-  // DVWA High 难度需要会话输入后续页面触发查询，额外提示
+  // 难度提示：DVWA High 需要会话输入后续页面触发查询；bWAPP 按安全等级过滤输入
   const levelNote = labId === "dvwa"
     ? `所选 DVWA 难度：<strong>${escapeHtml(level.toUpperCase())}</strong>${level === "high" ? "；High 通过会话输入后续页面触发查询。" : "。"} `
-    : "";
-  const runHint = running
-    ? "当前已有实验运行中，完成或停止后才能新建实验。"
-    : !lab ? "所选靶场尚未接入自动启动流程。"
-    : !connected ? "ARTEX 尚未连接。请先到环境与设置完成连接。"
-      : `${levelNote}开始实验时会自动启动所选靶场，实验结束后自动关闭。目标地址：<code>${escapeHtml(target)}</code>`;
+    : labId === "bwapp"
+      ? `所选 bWAPP 安全等级：<strong>${escapeHtml(level.toUpperCase())}</strong>。`
+      : "";
+  let runHint;
+  if (running) {
+    runHint = "当前已有实验运行中，完成或停止后才能新建实验。";
+  } else if (isRemote) {
+    if (remoteLabs.loading && !remoteLabs.loaded) {
+      runHint = "正在读取远程靶场列表…";
+    } else if (!remoteLabs.ok) {
+      const detail = remoteLabs.configured === false
+        ? "未配置远程靶场服务（VULFOCUS_URL）"
+        : (remoteLabs.error || "远程服务不可达");
+      runHint = `无法读取远程靶场列表：${escapeHtml(detail)}。`;
+    } else if (!remoteItem) {
+      runHint = "请选择一个远程环境。";
+    } else if (!connected) {
+      runHint = "ARTEX 尚未连接。请先到环境与设置完成连接。";
+    } else {
+      const stateText = remoteItem.running
+        ? "当前运行中"
+        : "当前未运行，启动实验时自动启动（首次拉取镜像可能需数分钟）";
+      const entry = remoteItem.url ? `；入口 <code>${escapeHtml(remoteItem.url)}</code>` : "";
+      runHint = `${escapeHtml(remoteItem.component || remoteItem.id)}（${escapeHtml(remoteItem.category || "未分类")}）· ${stateText}${entry}。`
+        + `<br>经检测网关 <code>${escapeHtml(target)}</code> 转发；实验结束后自动关闭；同一时间仅运行 1 个远程环境。`;
+    }
+  } else if (!lab) {
+    runHint = "所选靶场尚未接入自动启动流程。";
+  } else if (!connected) {
+    runHint = "ARTEX 尚未连接。请先到环境与设置完成连接。";
+  } else {
+    runHint = `${levelNote}开始实验时会自动启动所选靶场，实验结束后自动关闭。目标地址：<code>${escapeHtml(target)}</code>`;
+  }
   if (runHint !== runHintSignature) {
     runHintSignature = runHint;
     $("runHint").innerHTML = runHint;
@@ -1538,7 +1686,8 @@ function render(state) {
  *  1. 校验超时分钟数为 1~240 的整数，不合法时 toast 提示并聚焦输入框；
  *  2. 标记 startingCampaign、用 buttonBusy 禁用启动按钮，显示启动进度提示（隐藏错误样式），
  *     禁用弹窗取消/关闭按钮及全部表单字段（防止提交过程中修改或关闭弹窗）；
- *  3. 提交 lab_id、DVWA 时的 security_level（非 DVWA 不传 undefined 字段）、mode、goal、timeout_min；
+ *  3. 提交 lab_id（远程来源提交 vulfocus:<环境ID>）、DVWA 时的 security_level
+ *     （非 DVWA 不传 undefined 字段）、mode（远程固定 live）、goal、timeout_min；
  *  4. 成功：关闭弹窗、toast 提示轮次 id、刷新 store 中的活动实验（必要时再刷新一次直到能查到新轮次）、
  *     选中新轮次并回到历史第一页、页面平滑滚回顶部；
  *  5. 失败：在弹窗内进度区显示错误文案并 toast；
@@ -1548,6 +1697,12 @@ function render(state) {
 async function startCampaign() {
   const button = $("runStart");
   if (button.disabled) return;
+  const isRemote = $("runSource").value === "remote";
+  if (isRemote && !$("runRemoteLab").value) {
+    toast("请先选择远程环境。");
+    $("runRemoteLab").focus();
+    return;
+  }
   // 留空表示“使用靶场默认目标”，由后端补全。
   const goal = $("runGoal").value.trim();
   const timeout = Number($("runTimeout").value);
@@ -1556,22 +1711,28 @@ async function startCampaign() {
     $("runTimeout").focus();
     return;
   }
+  const disabledFields = [
+    "runSource", "runLab", "runRemoteLab", "runRemoteSearch",
+    "runDvwaLevel", "runMode", "runTimeout", "runGoal",
+  ];
   startingCampaign = true;
   const restoreButton = buttonBusy(button, "启动中…");
   const progress = $("campaignLaunchProgress");
   progress.classList.remove("error");
-  progress.textContent = "正在启动靶场、等待健康检查并创建实验；请稍候…";
+  progress.textContent = isRemote
+    ? "正在启动远程环境并等待就绪（首次拉取镜像可能需数分钟）；请稍候…"
+    : "正在启动靶场、等待健康检查并创建实验；请稍候…";
   progress.hidden = false;
   $("campaignDialogCancel").disabled = true;
   $("campaignDialogClose").disabled = true;
-  for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = true;
+  for (const field of disabledFields) $(field).disabled = true;
   try {
     const result = await api("/api/campaigns", {
       method: "POST",
       body: JSON.stringify({
-        lab_id: $("runLab").value,
-        security_level: $("runLab").value === "dvwa" ? $("runDvwaLevel").value : undefined,
-        mode: $("runMode").value,
+        lab_id: isRemote ? `vulfocus:${$("runRemoteLab").value}` : $("runLab").value,
+        security_level: !isRemote && ["dvwa", "bwapp"].includes($("runLab").value) ? $("runDvwaLevel").value : undefined,
+        mode: isRemote ? "live" : $("runMode").value,
         goal,
         timeout_min: timeout,
       }),
@@ -1591,7 +1752,7 @@ async function startCampaign() {
     startingCampaign = false;
     $("campaignDialogCancel").disabled = false;
     $("campaignDialogClose").disabled = false;
-    for (const field of ["runLab", "runDvwaLevel", "runMode", "runTimeout", "runGoal"]) $(field).disabled = false;
+    for (const field of disabledFields) $(field).disabled = false;
     restoreButton();
     renderRunControls(stateData());
   }
@@ -1694,8 +1855,10 @@ export function init() {
       $("campaignLaunchProgress").classList.remove("error");
       $("campaignLaunchProgress").textContent = "";
       dialog.showModal();
+      // 打开弹窗时顺带刷新远程靶场列表（异步，不阻塞弹窗显示）
+      loadRemoteLabs();
     }
-    $("runLab").focus({ preventScroll: true });
+    ($("runSource").value === "remote" ? $("runRemoteLab") : $("runLab")).focus({ preventScroll: true });
   });
   // 弹窗关闭：取消/关闭按钮直接 close；按 ESC 触发 cancel 事件时若正在启动则阻止关闭
   $("campaignDialogCancel").addEventListener("click", () => $("campaignDialog").close());
@@ -1737,6 +1900,20 @@ export function init() {
   $("runStart").addEventListener("click", startCampaign);
   $("runStop").addEventListener("click", stopCampaign);
   $("runLab").addEventListener("change", () => renderRunControls(stateData()));
+  $("runSource").addEventListener("change", () => {
+    if ($("runSource").value === "remote") {
+      if (!remoteLabs.loading) loadRemoteLabs();
+      else renderRunControls(stateData());
+    } else {
+      renderRunControls(stateData());
+    }
+  });
+  // 远程环境筛选输入：仅重绘下拉选项与提示，不重新请求远端
+  $("runRemoteSearch").addEventListener("input", () => {
+    remoteOptionsSignature = "";
+    renderRunControls(stateData());
+  });
+  $("runRemoteLab").addEventListener("change", () => renderRunControls(stateData()));
   $("runDvwaLevel").addEventListener("change", () => renderRunControls(stateData()));
   // 历史表格事件委托：优先处理重试按钮，其次处理实验轮次链接点击
   $("historyBody").addEventListener("click", (event) => {

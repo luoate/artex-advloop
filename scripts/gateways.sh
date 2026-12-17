@@ -3,7 +3,7 @@
 # 检测网关启动/停止/重启/状态脚本（在 WSL 内运行，面向 Windows 侧网关进程）
 # ----------------------------------------------------------------------------
 # 用途：
-#   管理 8080-8085 六个检测网关进程。网关实际通过项目 Windows 虚拟环境
+#   管理 8080-8086 七个检测网关进程（8086 为远程靶场动态上游网关）。网关实际通过项目 Windows 虚拟环境
 #   .venv/Scripts/python.exe 运行 uvicorn 的 gateway.proxy:app，由
 #   scripts/start_gateway.py 在 Windows 侧拉起，以便监听 Windows 回环地址供控制台访问。
 #
@@ -29,6 +29,7 @@
 #   8083 -> juice-shop(127.0.0.1:18083)
 #   8084 -> bwapp(127.0.0.1:18084)
 #   8085 -> vulnado(127.0.0.1:18085)
+#   8086 -> remote（远程靶场动态上游，读取 .local/remote-upstream.json）
 #
 # 副作用：
 #   创建 logs/gateways 与 logs/gateways/pids，写入各端口 PID 与 out/err 日志；
@@ -56,6 +57,7 @@ port_config() {
     8083) printf '%s\n' "0.0.0.0|juice-shop=http://127.0.0.1:18083|http://127.0.0.1:18083" ;;
     8084) printf '%s\n' "0.0.0.0|bwapp=http://127.0.0.1:18084|http://127.0.0.1:18084" ;;
     8085) printf '%s\n' "0.0.0.0|vulnado=http://127.0.0.1:18085|http://127.0.0.1:18085" ;;
+    8086) printf '%s\n' "0.0.0.0|remote=http://127.0.0.1:18086|http://127.0.0.1:18086" ;;
     *) echo "unsupported gateway port: $1" >&2; return 1 ;;
   esac
 }
@@ -145,18 +147,18 @@ health_port() {
 # 动作分发：未提供参数时默认执行 status；restart 先全部停止、等待 1 秒再全部启动。
 case "${1:-status}" in
   start)
-    for port in 8080 8081 8082 8083 8084 8085; do start_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085 8086; do start_port "$port"; done
     ;;
   stop)
-    for port in 8080 8081 8082 8083 8084 8085; do stop_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085 8086; do stop_port "$port"; done
     ;;
   restart)
-    for port in 8080 8081 8082 8083 8084 8085; do stop_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085 8086; do stop_port "$port"; done
     sleep 1
-    for port in 8080 8081 8082 8083 8084 8085; do start_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085 8086; do start_port "$port"; done
     ;;
   status)
-    for port in 8080 8081 8082 8083 8084 8085; do health_port "$port"; done
+    for port in 8080 8081 8082 8083 8084 8085 8086; do health_port "$port"; done
     ;;
   *)
     echo "usage: $0 {start|stop|restart|status}" >&2
