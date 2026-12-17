@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -56,7 +57,7 @@ def test_candidates_are_disabled_by_default(isolated):
     构造：见 isolated fixture（alpha 启用、beta 候选禁用）。
     预期：LABS 仅含 alpha；beta 仍存在于 CATALOG 但 get 返回 None；
     list_catalog 中 beta.enabled=False、catalog_status="candidate"、alpha.enabled=True；
-    alpha.start_cmd 不含 "{wsl_root}" 且以 "bash /mnt/" 开头（已解析为 WSL 挂载根）。
+    alpha.start_cmd 不含 "{wsl_root}" 且展开为本机对应的仓库根路径（Windows 下为 /mnt/...）。
     """
     assert set(labs.LABS) == {"alpha"}
     assert "beta" in labs.CATALOG
@@ -66,7 +67,10 @@ def test_candidates_are_disabled_by_default(isolated):
     assert catalog["beta"]["catalog_status"] == "candidate"
     assert catalog["alpha"]["enabled"] is True
     assert "{wsl_root}" not in labs.LABS["alpha"].start_cmd
-    assert labs.LABS["alpha"].start_cmd.startswith("bash /mnt/")
+    expected_root = labs._wsl_root()
+    assert labs.LABS["alpha"].start_cmd == f"bash {expected_root}/scripts/alpha.sh"
+    if os.name == "nt":
+        assert labs.LABS["alpha"].start_cmd.startswith("bash /mnt/")
 
 
 def test_start_refuses_disabled_candidate(isolated):

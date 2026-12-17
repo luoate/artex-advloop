@@ -15,7 +15,10 @@ artex-advloop/
 ├─ dashboard/        # 可视化控制台（FastAPI + 静态前端）
 ├─ scripts/          # 靶场/dockerd 代理等一次性脚本
 ├─ tests/            # 单元测试
-└─ docs/             # 设计文档
+├─ docs/             # 设计文档
+├─ .github/          # CI 与可选 Docker 冒烟工作流
+├─ compose.yaml      # 统一 Compose 栈（gateway/dashboard/可选 model）
+└─ requirements.lock # 已测试的 Python 依赖锁定版本
 ```
 
 设计说明见 [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)，跨环境部署改造方案见 [docs/deployment-roadmap.md](docs/deployment-roadmap.md)。
@@ -58,6 +61,20 @@ docker compose down                     # 停止核心容器（保留挂载的�
 - 镜像构建代理通过 `DOCKER_BUILD_PROXY` 传入 BuildKit（`HTTP_PROXY`/`HTTPS_PROXY` 构建参数），不再写死代理端口。`advloop down` 也会停止该 Compose 栈。
 
 > 宿主模式（`advloop up` 直接在当前系统启动 Python 进程）与 Compose 模式共用同一份配置和数据目录，但同一端口不能同时被两种模式占用，切换前先停止另一模式。
+
+## CI、发布与冒烟测试
+
+- **CI**（`.github/workflows/ci.yml`）：在 Ubuntu 与 Windows 的 Python 3.12 上按 `requirements.lock` 安装依赖并运行 `pytest`；另一个作业执行 `bash scripts/validate-compose.sh`，校验根 `compose.yaml`、六个靶场与 `artex/docker-compose.yml` 的语法和变量展开（仅用占位凭据）。
+- **可选 Docker 冒烟测试**（`.github/workflows/smoke.yml`，手动触发或每周运行）：启动 SQLi-Labs 与统一 Compose 的 `gateway`/`dashboard`，先发送基线请求采集数据库 SQL，再发送注入请求并用数据库真值日志确认 `success=true`，同时校验网关录制文件与控制台健康接口，结束后清理容器并恢复原 `.local/detector.json`。
+- 本地运行冒烟测试与发布准备：
+
+```bash
+python -m advloop smoke              # 或 make smoke / bash scripts/smoke.sh；--keep 保留容器
+python -m advloop release             # 生成 .env、构建镜像并执行冒烟测试
+python -m advloop release --pull      # 构建时拉取最新基础镜像（--with-model 同时构建模型镜像）
+```
+
+- 依赖锁定：`requirements.lock` 由通过测试的虚拟环境 `pip freeze` 生成（含运行时与 `pytest`），安装方式为 `pip install -r requirements.lock && pip install --no-deps -e .`。基础镜像（`Dockerfile` 中的 `python:3.12-slim-bookworm` 与各靶场镜像）固定到 sha256 digest；`.dockerignore` 排除 `.env`、`artex/`、`.local/`、`tests/`、`scripts/` 等，凭据不会进入镜像。`.gitattributes` 保证 `.sh` 始终以 LF 检出。
 
 ## 一键启动（Windows）
 
@@ -168,7 +185,8 @@ bash scripts/labs-docker.sh sqli-labs reset
 
 ```powershell
 python -m venv .venv
-.venv/Scripts/python.exe -m pip install -e ".[dev]"
+.venv/Scripts/python.exe -m pip install -r requirements.lock
+.venv/Scripts/python.exe -m pip install --no-deps -e .
 .venv/Scripts/python.exe -m pytest -q
 ```
 

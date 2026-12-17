@@ -6,9 +6,11 @@
     up          启动 ARTEX、模型服务、六个检测网关与控制台
     down        停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
     status      查看各服务当前健康状态
+    smoke       Docker 冒烟测试（SQLi-Labs + gateway + dashboard + 真值校验）
+    release     生成 .env、构建镜像并执行冒烟测试
 
-``up``/``bootstrap``/``down`` 的日志同时写入 ``logs/startup.log``、
-``logs/deploy.log``、``logs/shutdown.log``；``--root`` 可指定项目根目录。
+``up``/``bootstrap``/``down``/``smoke``/``release`` 的日志同时写入 ``logs/`` 下的对应文件；
+``--root`` 可指定项目根目录。
 """
 
 from __future__ import annotations
@@ -82,6 +84,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", parents=[root_parent], help="查看服务状态")
     p_status.add_argument("--json", action="store_true", help="以 JSON 输出状态")
+
+    p_smoke = sub.add_parser("smoke", parents=[root_parent], help="Docker 冒烟测试（SQLi-Labs + gateway + dashboard）")
+    p_smoke.add_argument("--keep", action="store_true", help="结束后保留冒烟测试容器")
+    p_smoke.add_argument("--skip-build", action="store_true", help="复用已有核心镜像，不重新构建")
+    p_smoke.add_argument("--timeout", type=int, default=300, help="Compose 启动等待超时秒数")
+
+    p_release = sub.add_parser("release", parents=[root_parent], help="生成 .env、构建镜像并执行冒烟测试")
+    p_release.add_argument("--pull", action="store_true", help="构建前拉取最新基础镜像")
+    p_release.add_argument("--with-model", action="store_true", help="同时构建可选模型镜像（profile: model）")
+    p_release.add_argument("--skip-smoke", action="store_true", help="跳过 Docker 冒烟测试")
+    p_release.add_argument("--keep", action="store_true", help="冒烟测试结束后保留容器")
     return parser
 
 
@@ -153,6 +166,24 @@ def main(argv: list[str] | None = None) -> int:
             mark = "OK" if entry["ok"] else "--"
             print(f"[{mark:2}] {entry['name']}: {entry['detail']}")
         return 0
+
+    if args.command == "smoke":
+        from advloop.release import smoke
+
+        logger = TeeLogger(root / "logs" / "smoke.log")
+        return smoke(
+            root, keep=args.keep, skip_build=args.skip_build,
+            timeout=float(args.timeout), log=logger,
+        )
+
+    if args.command == "release":
+        from advloop.release import release
+
+        logger = TeeLogger(root / "logs" / "release.log")
+        return release(
+            root, pull=args.pull, with_model=args.with_model,
+            skip_smoke=args.skip_smoke, keep=args.keep, log=logger,
+        )
     return 2
 
 

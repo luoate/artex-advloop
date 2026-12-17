@@ -1,0 +1,5 @@
+# 统一换行符，避免 Windows 检出后 shell 脚本出现 CRLF 导致 bash 解析失败。
+* text=auto
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

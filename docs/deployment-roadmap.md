@@ -7,7 +7,7 @@
 - 第一阶段（配置与平台假设收口）：**已完成**（2026-12-17）
 - 第二阶段（跨平台启动器）：**已完成**（2026-12-17）
 - 第三阶段（统一 Compose 与网络）：**已完成**（2026-12-17）
-- 第四阶段（CI/CD 与可重复性）：待实施
+- 第四阶段（CI/CD 与可重复性）：**已完成**（2026-12-17）
 
 ## 现状限制
 
@@ -119,15 +119,18 @@ python -m advloop status        # 汇总各服务健康状态（--json 可机读
 
 ---
 
-## 第四阶段：CI/CD 与可重复性
+## 第四阶段：CI/CD 与可重复性（已完成）
 
-- 最小 CI 流水线：
-  - `pytest` 在 Ubuntu 和 Windows 上跑核心逻辑测试。
-  - `docker compose config` 校验编排文件。
-  - 可选 Docker 冒烟测试：启动一个靶场 + 网关 + 控制台，发一次请求并校验真值结果。
-- 锁定依赖版本（`uv.lock` / `requirements.lock`），镜像继续使用 digest。
-- 提供发布脚本：生成 `.env`、拉取或构建镜像、执行 smoke test。
-- 凭据只通过环境变量或宿主机挂载注入，不进入镜像和仓库。
+- **最小 CI 流水线**（`.github/workflows/ci.yml`）：
+  - `test` 作业在 `ubuntu-latest` 与 `windows-latest`（Python 3.12）上按 `requirements.lock` 安装依赖并运行 `pytest`；
+  - `compose-config` 作业执行 `scripts/validate-compose.sh`，逐个校验根 `compose.yaml`、六个 `labs/*/compose.yaml` 与 `artex/docker-compose.yml`（仅使用占位凭据，不读取真实 `.env`）。
+- **可选 Docker 冒烟测试**（`.github/workflows/smoke.yml`，`workflow_dispatch` + 每周计划）：
+  - 新增 `advloop smoke`（`advloop/release.py`）：临时写入 `rules/observe` 检测器设置（结束后恢复原 `.local/detector.json`），启动 SQLi-Labs 与统一 Compose 的 `gateway`/`dashboard`，发送正常请求采集基线 SQL，再发送注入请求并用 `groundtruth` 读取数据库真值日志确认 `success=true`，同时校验网关录制文件与控制台健康接口，最后停止容器；
+  - Windows 上通过 WSL 调用 `scripts/labs-docker.sh`，Linux/CI 直接调用本机 bash。
+- **发布脚本**：新增 `advloop release`（`--pull` 构建时拉取最新基础镜像、`--with-model` 同时构建模型镜像、`--skip-smoke` 跳过冒烟），依次生成 `.env`/`artex/.env`、构建镜像并运行冒烟测试；配套 `scripts/release.sh`、`scripts/smoke.sh` 与 `Makefile` 目标 `smoke`/`release`/`validate-compose`。
+- **依赖与镜像锁定**：新增 `requirements.lock`（由通过测试的虚拟环境 `pip freeze` 生成，包含运行时与 `pytest` 的精确版本）；`Dockerfile` 基础镜像固定为 `python:3.12-slim-bookworm@sha256:44cf1793...`，先按锁定文件安装依赖再以 `--no-deps` 安装本项目；靶场与数据库镜像保持原有 sha256 digest 固定。
+- **凭据与构建上下文**：`.dockerignore` 排除 `.env`、`artex/`、`labs/`、`.local/`、`dataset/`、`reports/`、`logs/`、`tests/`、`scripts/` 等；`.env` 与 `artex/.env` 由运行时生成或宿主机挂载注入，不进入镜像与仓库；新增 `.gitattributes` 保证 `.sh` 以 LF 检出。
+- **验证**：`pytest` 209 passed（新增 `tests/test_reproducibility.py` 覆盖锁定文件、Dockerfile/忽略规则、CI 工作流与 smoke/release 流程）；`scripts/validate-compose.sh` 校验全部 8 个 Compose 文件通过；实际执行 `python -m advloop smoke` 成功：SQLi-Labs 基线 SQL 为 `SELECT * FROM users WHERE id='1' LIMIT 0,1`，注入请求 HTTP 200，真值判定 `evidence=['query_struct_diff']`，网关与控制台健康检查通过并完成清理。
 
 ---
 
