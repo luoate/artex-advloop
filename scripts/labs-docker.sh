@@ -45,19 +45,18 @@ COMPOSE_FILE="$ROOT/labs/$LAB_ID/compose.yaml"
 PROJECT="artex-$LAB_ID"
 # 从旧版 WSL 原生部署迁移过来的数据库快照与迁移标记目录。
 MIGRATIONS="$ROOT/.local/migrations"
-# 构建代理地址：优先 DOCKER_BUILD_PROXY，否则读取当前 Docker 守护进程配置的 HTTPProxy。
-PROXY_URL="${DOCKER_BUILD_PROXY:-$(docker info --format '{{.HTTPProxy}}' 2>/dev/null || true)}"
-
-# 根据靶场 ID 设置数据库快照路径与就绪探测路径；未知靶场直接报用法错误。
+# 根据靶场 ID 设置数据库快照路径、就绪探测路径与镜像名；未知靶场直接报用法错误。
 case "$LAB_ID" in
-  sqli-labs) MYSQL_DUMP="$MIGRATIONS/sqli-labs-security-pre-docker.sql"; READY_PATH="/Less-1/?id=1" ;;
-  dvna) MYSQL_DUMP="$MIGRATIONS/dvna-pre-docker.sql"; READY_PATH="/login" ;;
-  dvwa) MYSQL_DUMP="$MIGRATIONS/dvwa-pre-docker.sql"; READY_PATH="/login.php" ;;
-  bwapp) MYSQL_DUMP="$MIGRATIONS/bwapp-pre-docker.sql"; READY_PATH="/login.php" ;;
-  juice-shop) SQLITE_DUMP="$MIGRATIONS/juiceshop-pre-docker.sqlite"; READY_PATH="/rest/products/search?q=apple" ;;
-  vulnado) READY_PATH="/client/login.html" ;;
+  sqli-labs) MYSQL_DUMP="$MIGRATIONS/sqli-labs-security-pre-docker.sql"; READY_PATH="/Less-1/?id=1"; IMAGE="artex/sqli-labs:pilot" ;;
+  dvna) MYSQL_DUMP="$MIGRATIONS/dvna-pre-docker.sql"; READY_PATH="/login"; IMAGE="artex/dvna:pilot" ;;
+  dvwa) MYSQL_DUMP="$MIGRATIONS/dvwa-pre-docker.sql"; READY_PATH="/login.php"; IMAGE="artex/dvwa:pilot" ;;
+  bwapp) MYSQL_DUMP="$MIGRATIONS/bwapp-pre-docker.sql"; READY_PATH="/login.php"; IMAGE="artex/bwapp:pilot" ;;
+  juice-shop) SQLITE_DUMP="$MIGRATIONS/juiceshop-pre-docker.sqlite"; READY_PATH="/rest/products/search?q=apple"; IMAGE="artex/juice-shop:17.3.0-pilot" ;;
+  vulnado) READY_PATH="/client/login.html"; IMAGE="artex/vulnado:pilot" ;;
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
+# 记录上次构建所用源码指纹，源码未变化时跳过构建以缩短靶场启动耗时。
+BUILD_STAMP="$MIGRATIONS/.build-stamp-$LAB_ID"
 
 # 确认 Compose 文件存在，否则无法继续。
 if [[ ! -f "$COMPOSE_FILE" ]]; then
@@ -83,6 +82,9 @@ fi
 # - 其他靶场（sqli-labs/dvna/dvwa/bwapp 使用 ../php-labs/Dockerfile；juice-shop 使用本地源）：
 #   构建 app 服务。
 build_app() {
+  # 构建代理地址：优先 DOCKER_BUILD_PROXY，否则读取当前 Docker 守护进程配置的 HTTPProxy。
+  # 仅在需要构建时才查询 docker info，跳过构建的启动流程不再承担这次调用耗时。
+  local PROXY_URL="${DOCKER_BUILD_PROXY:-$(docker info --format '{{.HTTPProxy}}' 2>/dev/null || true)}"
   # 构造通用服务（app/vulnado）的代理构建参数。
   local proxy_args=()
   if [[ -n "$PROXY_URL" ]]; then
@@ -156,6 +158,52 @@ build_app() {
   return "$build_status"
 }
 
+# 计算影响镜像内容的源码指纹（路径 + 大小 + 修改时间），只覆盖 Dockerfile 与 COPY 进镜像的文件，
+# 避免每次启动都重新读取整个构建上下文。
+build_inputs_hash() {
+  local paths=()
+  case "$LAB_ID" in
+    sqli-labs) paths=("$ROOT/labs/php-labs/Dockerfile" "$ROOT/labs/sqli-labs/app") ;;
+    dvwa) paths=("$ROOT/labs/dvwa/Dockerfile" "$ROOT/labs/dvwa/app") ;;
+    bwapp) paths=("$ROOT/labs/bwapp/Dockerfile" "$ROOT/labs/bwapp/app") ;;
+    dvna) paths=("$ROOT/labs/dvna/Dockerfile" "$ROOT/labs/dvna/app" \
+      "$ROOT/labs/dvna/gt-prepend.js" "$ROOT/labs/dvna/gt-shims.js" \
+      "$ROOT/labs/dvna/gt-seed.js" "$ROOT/labs/dvna/docker-entrypoint.js") ;;
+    juice-shop) paths=("$ROOT/labs/juice-shop/Dockerfile" \
+      "$ROOT/labs/juice-shop/app/build/server.js" \
+      "$ROOT/labs/juice-shop/app/build/models/index.js" \
+      "$ROOT/labs/juice-shop/app/models/index.ts" \
+      "$ROOT/labs/juice-shop/app/server.ts" \
+      "$ROOT/labs/juice-shop/gt-prepend.js" \
+      "$ROOT/labs/juice-shop/docker/entrypoint.sh" \
+      "$ROOT/labs/juice-shop/docker/juice-shop-17.3.0_node18_linux_x64.tgz") ;;
+    vulnado) paths=("$ROOT/labs/vulnado/app") ;;
+  esac
+  {
+    local path
+    for path in "${paths[@]}"; do
+      [[ -e "$path" ]] || continue
+      find "$path" -type f -printf '%p %s %T@\n'
+    done
+  } | sort | sha256sum | awk '{print $1}'
+}
+
+# 仅在镜像不存在或源码指纹变化时才构建；强制参数 1 或 ARTEX_FORCE_BUILD=1 时总是构建。
+ensure_image() {
+  local force="${1:-0}" current_hash
+  current_hash="$(build_inputs_hash)"
+  if [[ "$force" != "1" && "${ARTEX_FORCE_BUILD:-0}" != "1" ]] \
+    && docker image inspect "$IMAGE" >/dev/null 2>&1 \
+    && [[ -f "$BUILD_STAMP" ]] \
+    && [[ "$(cat "$BUILD_STAMP" 2>/dev/null)" == "$current_hash" ]]; then
+    echo "Image $IMAGE is up to date; skipping build."
+    return 0
+  fi
+  build_app
+  mkdir -p "$MIGRATIONS"
+  printf '%s\n' "$current_hash" > "$BUILD_STAMP"
+}
+
 # 准备 ground-truth 日志挂载目录 labs/<lab>/gt：
 # 容器内 MySQL/应用可能以非 root 用户写日志，这里尽量放开权限；chmod 失败不阻塞流程。
 prepare_gt_directory() {
@@ -187,14 +235,19 @@ restore_mysql_snapshot_once() {
 
 # SQLi-Labs 首次启动时初始化两套数据库：
 # - security（Less-1..）通过 sql-connections/setup-db.php 创建；
-# - challenges 通过 setup-db-challenge.php 创建；
-# 通过分别探测 security.users / challenges.users 是否存在判断是否需要补种，重复启动不覆盖已有数据。
+# - challenges 通过 setup-db-challenge.php 创建（表名每次随机生成，需按库内是否存在表判断）；
+# 通过分别探测 security.users 与 challenges 库内的表是否存在判断是否需要补种，重复启动不覆盖已有数据。
 seed_sqli_labs_if_needed() {
-  if ! compose exec -T db sh -c 'mariadb -usqli -psqli -Nse "SELECT 1 FROM security.users LIMIT 1"' >/dev/null 2>&1; then
+  local count
+  count="$(compose exec -T db sh -c 'mariadb -usqli -psqli -Nse "SELECT COUNT(*) FROM security.users"' 2>/dev/null || true)"
+  count="${count//[[:space:]]/}"
+  if [[ -z "$count" || "$count" == "0" ]]; then
     echo "Creating the SQLi-Labs security database seed."
     compose run --rm --no-deps --workdir /var/www/html/sql-connections --entrypoint php app setup-db.php >/dev/null
   fi
-  if ! compose exec -T db sh -c 'mariadb -usqli -psqli -Nse "SELECT 1 FROM challenges.users LIMIT 1"' >/dev/null 2>&1; then
+  count="$(compose exec -T db sh -c "mariadb -usqli -psqli -Nse \"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='challenges' AND table_type='BASE TABLE'\"" 2>/dev/null || true)"
+  count="${count//[[:space:]]/}"
+  if [[ -z "$count" || "$count" == "0" ]]; then
     echo "Creating the SQLi-Labs challenge database seed."
     compose run --rm --no-deps --workdir /var/www/html/sql-connections --entrypoint php app setup-db-challenge.php >/dev/null
   fi
@@ -240,13 +293,13 @@ prepare_juice_data_once() {
 # 端口优先使用调用 start_services 时设置的 PORT 变量（18080-18085），缺省回退 18080。
 wait_ready() {
   local code=000
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 600); do
     code="$(curl -sS -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${PORT:-18080}${READY_PATH}" || true)"
     if [[ "$code" == 200 ]]; then
       echo "$LAB_ID Docker service is ready at http://127.0.0.1:${PORT:-18080}${READY_PATH}"
       return 0
     fi
-    sleep 1
+    sleep 0.2
   done
   echo "$LAB_ID did not become ready (HTTP $code). Container status:" >&2
   compose ps >&2 || true
@@ -347,7 +400,7 @@ start_services() {
     vulnado) PORT=18085 ;;
   esac
   prepare_gt_directory
-  build_app
+  ensure_image 0
   # Vulnado 由 db、internal-site、vulnado、vulnado-ingress 四个服务组成，
   # compose up --wait 会等待健康检查通过（超时 150 秒），随后再做 HTTP 就绪探测。
   if [[ "$LAB_ID" == vulnado ]]; then
@@ -384,7 +437,7 @@ start_services() {
 # 未知动作或靶场 ID 输出 usage 并以 2 退出。
 case "$ACTION" in
   build)
-    build_app
+    ensure_image 1
     ;;
   start)
     start_services

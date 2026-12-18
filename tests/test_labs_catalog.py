@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import time
 
 import pytest
 
 from dashboard import labs
+from gateway.detector.adapters import shared_probe_client
 
 
 @pytest.fixture
@@ -139,3 +142,20 @@ def test_shipped_catalog_defaults_all_labs_to_disabled():
     data = json.loads((labs.LABS_ROOT / "catalog.json").read_text(encoding="utf-8"))
     assert data["labs"]
     assert all(entry.get("enabled") is False for entry in data["labs"].values())
+
+
+def test_health_fast_fails_on_closed_local_port():
+    """本机端口未监听时健康探测应在短连接超时内返回不可用。"""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    spec = labs.LabSpec(
+        lab_id="closed", name="Closed", kind="docker",
+        health_url=f"http://127.0.0.1:{port}/", start_cmd="", stop_cmd="",
+    )
+    with shared_probe_client():
+        pass
+    started = time.perf_counter()
+    assert labs.health(spec, 1.0) == {"ok": False, "status": 0}
+    assert time.perf_counter() - started < 0.8

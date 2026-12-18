@@ -66,7 +66,7 @@ from groundtruth.collector import (
     PostgresLogProvider,
     ResponseOnlyProvider,
 )
-from gateway.detector.adapters import probe_profile
+from gateway.detector.adapters import probe_profile, shared_probe_client
 from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
 from gateway.detector.runtime import (
     runtime_status as model_runtime_status,
@@ -530,6 +530,13 @@ def _session_headers(lab_id: str, security_level: str | None = None) -> dict[str
 app = FastAPI(title="ARTEX adversarial loop console")
 
 
+@app.on_event("startup")
+def _warm_probe_client() -> None:
+    """预热共享探测客户端，避免首次读取网关/检测器状态时承担证书加载耗时。"""
+    with shared_probe_client():
+        pass
+
+
 class NoCacheStaticFiles(StaticFiles):
     """禁用浏览器缓存的静态文件服务：每次资源请求都强制向服务端重新验证。
 
@@ -764,8 +771,11 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
     JSON 时返回其内容，否则返回 ``{"ok": False}``。
     """
     try:
-        with httpx.Client(timeout=3.0, trust_env=False) as client:
-            response = client.get(url + "/__gt/health")
+        host = (urlsplit(url).hostname or "").lower()
+        # 本机已关闭端口在 Windows 上连接拒绝会阻塞约 2 秒，限制连接阶段超时。
+        timeout = httpx.Timeout(3.0, connect=0.3) if host in ("127.0.0.1", "localhost", "::1") else 3.0
+        with shared_probe_client() as client:
+            response = client.get(url + "/__gt/health", timeout=timeout)
             return response.json() if response.status_code == 200 else {"ok": False}
     except httpx.HTTPError:
         return {"ok": False}
@@ -2039,6 +2049,15 @@ def state(include_samples: bool = True) -> dict:
 
     campaign, campaigns = _campaign_index()
     samples = _samples_for(campaign.get("campaign_id", "")) if include_samples and campaign else []
+    # 只探测一次靶场：从同一份目录结果中提取默认靶场与已启用靶场状态，避免重复健康检查。
+    lab_catalog = lab_registry.list_catalog(
+        active_lab_id=campaign.get("lab_id") if manager.running() else None
+    )
+    default_lab = next((item for item in lab_catalog if item["lab_id"] == LAB_ID), None)
+    lab_state = (
+        {"ok": default_lab["running"], "status": default_lab["status"]}
+        if default_lab else {"ok": False, "status": 0}
+    )
 
     return {
         "artex": {
@@ -2050,11 +2069,9 @@ def state(include_samples: bool = True) -> dict:
             "llm": _llm_state() if _artex.connected else _load_llm_cache(),
             "error": auth.get("error", ""),
         },
-        "lab": _lab_state(),
-        "labs": lab_registry.list_states(),
-        "lab_catalog": lab_registry.list_catalog(
-            active_lab_id=campaign.get("lab_id") if manager.running() else None
-        ),
+        "lab": lab_state,
+        "labs": [item for item in lab_catalog if item.get("enabled")],
+        "lab_catalog": lab_catalog,
         "remote_labs": {
             "configured": bool(remote_labs.base_url()),
             "url": remote_labs.base_url(),

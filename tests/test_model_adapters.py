@@ -400,3 +400,24 @@ def test_external_runtime_start_does_not_spawn(tmp_path):
         stopped = stop_profile(profile, tmp_path)
         # 无进程可停，返回 stopped=False
         assert stopped["stopped"] is False
+
+
+def test_probe_profile_fast_fails_on_closed_local_port():
+    """本机端口未监听时应在短预检内返回连接失败，不等待系统连接超时。"""
+    port = _free_port()
+    profile = {
+        "id": "demo", "name": "Demo", "adapter": "http-v1",
+        "base_url": f"http://127.0.0.1:{port}", "timeout_s": 3.0,
+    }
+    started = time.perf_counter()
+    probe = probe_profile(profile, threshold=0.5)
+    assert probe["ready"] is False and probe["stage"] == "connection"
+    assert time.perf_counter() - started < 1.0
+
+
+def test_shared_probe_client_is_reused():
+    """探测客户端应跨调用复用，避免每次探测重新加载 CA 证书。"""
+    from gateway.detector.adapters import shared_probe_client
+
+    with shared_probe_client() as first, shared_probe_client() as second:
+        assert first is second

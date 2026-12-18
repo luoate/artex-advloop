@@ -38,7 +38,7 @@ services:
     # 健康检查：容器内 Node fetch 商品搜索接口，返回 2xx 视为健康。
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/rest/products/search?q=apple').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 5s
+      interval: 1s
       timeout: 4s
       retries: 36
       start_period: 30s
@@ -62,7 +62,7 @@ services:
       - "127.0.0.1:18083:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:8080/rest/products/search?q=apple'"]
-      interval: 5s
+      interval: 1s
       timeout: 4s
       retries: 12
     restart: "no"

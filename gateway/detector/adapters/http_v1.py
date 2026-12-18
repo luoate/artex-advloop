@@ -12,7 +12,7 @@ import time
 
 import httpx
 
-from gateway.detector.adapters.base import ModelAdapter, ModelAdapterError, probe_candidate
+from gateway.detector.adapters.base import ModelAdapter, ModelAdapterError, probe_candidate, shared_probe_client
 
 # 健康检查响应中需要展示的模型元信息字段（仅保留响应中实际存在的字段）。
 HEALTH_FIELDS = ("model_version", "encoder", "feature_dimensions", "device")
@@ -165,8 +165,8 @@ class HttpV1Adapter(ModelAdapter):
         timeout = max(float(timeout_s), 8.0)
         health_payload: dict = {}
         try:
-            with httpx.Client(timeout=timeout, trust_env=False) as client:
-                health = client.get(base + "/health")
+            with shared_probe_client() as client:
+                health = client.get(base + "/health", timeout=timeout)
                 if health.status_code != 200:
                     return {"ready": False, "stage": "health", "url": base,
                             "message": f"GET /health 返回 HTTP {health.status_code}。"}
@@ -188,7 +188,7 @@ class HttpV1Adapter(ModelAdapter):
                     "options": {"threshold": threshold, "return_features": True},
                 }
                 started = time.perf_counter()
-                inference = client.post(base + "/v1/detect", json=request_payload)
+                inference = client.post(base + "/v1/detect", json=request_payload, timeout=timeout)
                 latency_ms = round((time.perf_counter() - started) * 1000, 1)
                 if inference.status_code != 200:
                     return {"ready": False, "stage": "inference", "url": base,

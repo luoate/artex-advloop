@@ -6,10 +6,28 @@
 #     模型服务异常时的降级策略（on_error = allow/block），使所有适配器对网关行为一致。
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
 import time
 
+import httpx
+
 from gateway.detector.base import DetectionResult, NormalizedRequest
+
+_PROBE_CLIENT: httpx.Client | None = None
+_PROBE_CLIENT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def shared_probe_client():
+    """复用进程级探测客户端，避免每次探测都重新加载 CA 证书。"""
+    global _PROBE_CLIENT
+    if _PROBE_CLIENT is None:
+        with _PROBE_CLIENT_LOCK:
+            if _PROBE_CLIENT is None:
+                _PROBE_CLIENT = httpx.Client(trust_env=False)
+    yield _PROBE_CLIENT
 
 
 class ModelAdapterError(RuntimeError):

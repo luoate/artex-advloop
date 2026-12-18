@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-from gateway.detector.adapters.base import ModelAdapter, ModelAdapterError, probe_candidate
+from gateway.detector.adapters.base import ModelAdapter, ModelAdapterError, probe_candidate, shared_probe_client
 
 # 适配器默认选项：未在 profile.options 中指定时使用这些值。
 DEFAULT_OPTIONS = {
@@ -314,9 +314,10 @@ class HttpJsonAdapter(ModelAdapter):
         timeout = max(float(timeout_s), 8.0)
         health_payload: dict = {}
         try:
-            with httpx.Client(timeout=timeout, trust_env=False) as client:
+            with shared_probe_client() as client:
                 if options["health_path"]:
-                    health = client.get(base + options["health_path"], headers=options.get("headers") or None)
+                    health = client.get(base + options["health_path"], timeout=timeout,
+                                        headers=options.get("headers") or None)
                     if health.status_code != 200:
                         return {"ready": False, "stage": "health", "url": base,
                                 "message": f"GET {options['health_path']} 返回 HTTP {health.status_code}。"}
@@ -332,7 +333,7 @@ class HttpJsonAdapter(ModelAdapter):
                 body = _request_body(options, [probe_candidate()], threshold)
                 started = time.perf_counter()
                 inference = client.post(base + options["detect_path"], json=body,
-                                        headers=options.get("headers") or None)
+                                        headers=options.get("headers") or None, timeout=timeout)
                 latency_ms = round((time.perf_counter() - started) * 1000, 1)
                 if inference.status_code != 200:
                     return {"ready": False, "stage": "inference", "url": base,

@@ -52,7 +52,7 @@ services:
     # 健康检查：pg_isready 检查 vulnado 数据库是否可接受连接。
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vulnado -d vulnado"]
-      interval: 3s
+      interval: 1s
       timeout: 3s
       retries: 20
       start_period: 5s
@@ -97,7 +97,7 @@ services:
     # 健康检查：GET 客户端登录页返回成功即视为就绪。
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/client/login.html >/dev/null"]
-      interval: 5s
+      interval: 1s
       timeout: 3s
       retries: 24
       start_period: 20s
@@ -128,7 +128,7 @@ services:
       - "127.0.0.1:18085:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/client/login.html"]
-      interval: 5s
+      interval: 1s
       timeout: 3s
       retries: 12
       start_period: 5s

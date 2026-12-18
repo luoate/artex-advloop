@@ -34,7 +34,7 @@ services:
       - ../php-labs/mariadb-init-user.sh:/docker-entrypoint-initdb.d/20-grant-lab-user.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uroot -p\"$$MARIADB_ROOT_PASSWORD\" --silent"]
-      interval: 3s
+      interval: 1s
       timeout: 3s
       retries: 30
       start_period: 10s
@@ -64,7 +64,7 @@ services:
     # 健康检查：GET Less-1/?id=1 返回成功即视为应用就绪。
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1/Less-1/?id=1' >/dev/null"]
-      interval: 5s
+      interval: 1s
       timeout: 3s
       retries: 20
       start_period: 10s
@@ -86,7 +86,7 @@ services:
       - "127.0.0.1:18080:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/Less-1/?id=1"]
-      interval: 5s
+      interval: 1s
       timeout: 3s
       retries: 12
     restart: "no"

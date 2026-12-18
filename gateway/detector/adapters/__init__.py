@@ -6,7 +6,16 @@
 # 新增适配器时只需实现 ModelAdapter 子类并在此处注册到 ADAPTERS。
 from __future__ import annotations
 
-from gateway.detector.adapters.base import ModelAdapter, ModelAdapterError, ModelDetector, probe_candidate
+import socket
+from urllib.parse import urlsplit
+
+from gateway.detector.adapters.base import (
+    ModelAdapter,
+    ModelAdapterError,
+    ModelDetector,
+    probe_candidate,
+    shared_probe_client,
+)
 from gateway.detector.adapters.http_json import HttpJsonAdapter
 from gateway.detector.adapters.http_v1 import HttpV1Adapter
 
@@ -62,6 +71,19 @@ def create_detector(profile: dict, *, threshold: float = 0.5, timeout_s: float |
     )
 
 
+def _local_service_unreachable(base_url: str) -> bool:
+    """对本机地址做短超时 TCP 预检，避免连接被拒时阻塞数秒。"""
+    parsed = urlsplit(base_url)
+    if (parsed.hostname or "") not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((parsed.hostname, port), timeout=0.1):
+            return False
+    except (OSError, ValueError):
+        return True
+
+
 def probe_profile(profile: dict, *, threshold: float = 0.5, timeout_s: float | None = None) -> dict:
     """按模型配置的适配器类型执行一次健康检查与推理探测。
 
@@ -76,6 +98,10 @@ def probe_profile(profile: dict, *, threshold: float = 0.5, timeout_s: float | N
     异常：
         ValueError: adapter 未注册。
     """
+    base = str(profile.get("base_url") or "").rstrip("/")
+    if _local_service_unreachable(base):
+        return {"ready": False, "stage": "connection", "url": base,
+                "message": "无法连接模型服务。请检查地址、端口和服务是否启动。"}
     adapter = adapter_class(profile.get("adapter", ""))
     return adapter.probe(
         profile,
@@ -94,4 +120,5 @@ __all__ = [
     "create_detector",
     "probe_candidate",
     "probe_profile",
+    "shared_probe_client",
 ]

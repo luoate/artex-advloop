@@ -28,8 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from gateway.detector.adapters.base import shared_probe_client
 
 from project_config import wsl_distro
+from urllib.parse import urlsplit
 
 # 项目 labs 目录的绝对路径。
 LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
@@ -362,9 +364,15 @@ def health(spec: LabSpec, timeout_s: float = 3.0) -> dict:
     """
     if not spec.health_url:
         return {"ok": False, "status": 0}
+    # 本机已关闭端口在 Windows 上连接拒绝会阻塞约 2 秒，仅对本机地址限制连接超时。
+    host = (urlsplit(spec.health_url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        timeout = httpx.Timeout(timeout_s, connect=min(float(timeout_s), 0.3))
+    else:
+        timeout = httpx.Timeout(timeout_s)
     try:
-        with httpx.Client(timeout=timeout_s, trust_env=False) as client:
-            response = client.get(spec.health_url)
+        with shared_probe_client() as client:
+            response = client.get(spec.health_url, timeout=timeout)
             return {"ok": response.status_code < 500, "status": response.status_code}
     except httpx.HTTPError:
         return {"ok": False, "status": 0}
@@ -391,11 +399,28 @@ def state_of(spec: LabSpec, *, probe: bool = True) -> dict:
 
 
 def list_states() -> list[dict]:
-    """返回所有已启用靶场的状态（逐个同步探测健康）；候选靶场在启用前保持隐藏。
+    """返回所有已启用靶场的状态（带健康探测的条目并发探测）。
 
     （原英文 docstring：Enabled labs only; candidates stay hidden until switched on.）
     """
-    return [state_of(spec) for spec in LABS.values()]
+    specs = list(LABS.values())
+    probe_specs = [spec for spec in specs if spec.health_url]
+    health_by_id = {}
+    if probe_specs:
+        with ThreadPoolExecutor(max_workers=max(1, len(probe_specs))) as executor:
+            futures = {spec.lab_id: executor.submit(health, spec) for spec in probe_specs}
+            for lab_id, future in futures.items():
+                try:
+                    health_by_id[lab_id] = future.result()
+                except Exception:
+                    health_by_id[lab_id] = {"ok": False, "status": 0}
+    output = []
+    for spec in specs:
+        state = state_of(spec, probe=False)
+        if spec.lab_id in health_by_id:
+            state.update(running=health_by_id[spec.lab_id]["ok"], status=health_by_id[spec.lab_id]["status"])
+        output.append(state)
+    return output
 
 
 def start(lab_id: str) -> dict:
