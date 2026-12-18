@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 
 import httpx
 from fastapi.testclient import TestClient
@@ -105,3 +106,28 @@ def test_proxy_client_cookie_jar_does_not_store_or_send_cookies():
 
     asyncio.run(run())
     assert "cookie" not in seen_headers[1]
+
+
+def test_proxy_attributes_headerless_request_to_active_campaign(monkeypatch, tmp_path):
+    """测试实时实验期间网关会给不带 x-campaign-id 的 ARTEX 请求写入当前 campaign_id。"""
+    marker = tmp_path / "active-campaign.json"
+    marker.write_text(json.dumps({"campaign_id": "c-live"}), encoding="utf-8")
+    monkeypatch.setattr(proxy, "ACTIVE_CAMPAIGN_FILE", marker)
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"bwapp": "http://127.0.0.1:18084"},
+            default_upstream="http://127.0.0.1:18084",
+            record_path=str(record_path),
+        ),
+        "detector": RulesDetector(),
+        "client": _FakeUpstream(),
+        "record_path": record_path,
+    })
+    client = TestClient(proxy.app)
+    client.get("/sqli_1.php", headers={"host": "bwapp.lab.local", "x-campaign-id": "c-replay"})
+    client.get("/sqli_1.php", headers={"host": "bwapp.lab.local"})
+
+    records = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["campaign_id"] for row in records] == ["c-replay", "c-live"]

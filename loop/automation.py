@@ -25,6 +25,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 from artex_adapter.capture import classify_family, extract_payloads
 from artex_adapter.client import ArtexClient, ArtexError
@@ -39,6 +40,28 @@ from loop.orchestrator import _blocked_response, capture_baseline, evaluate
 CAMPAIGN_DIR = "reports/campaigns"
 # 实时/模拟 campaign 生成的样本 JSONL 保存目录。
 SAMPLE_DIR = "dataset/samples"
+# 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
+ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
+
+
+def set_active_campaign(campaign_id: str) -> None:
+    """写入当前实时实验标识，供网关为不带 x-campaign-id 的 ARTEX 请求标注归属。"""
+    ACTIVE_CAMPAIGN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ACTIVE_CAMPAIGN_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"campaign_id": campaign_id}), encoding="utf-8")
+    os.replace(tmp, ACTIVE_CAMPAIGN_FILE)
+
+
+def clear_active_campaign(campaign_id: str | None = None) -> None:
+    """清除当前实时实验标识；指定 campaign_id 时仅在文件属于该实验时清除。"""
+    try:
+        if campaign_id is not None:
+            data = json.loads(ACTIVE_CAMPAIGN_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("campaign_id") != campaign_id:
+                return
+        ACTIVE_CAMPAIGN_FILE.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 def now_iso() -> str:
@@ -361,7 +384,7 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     }
 
 
-def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
+def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str) -> dict:
     """把一条网关记录 + 真值判定转换为归档样本字典。
 
     参数：
@@ -370,6 +393,8 @@ def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
       truth       : GroundTruth 对象或 None（真值判定失败时）；None 时 success=False。
       provider_key: 该请求的 endpoint_key（写入参数但当前返回结构中未展开使用，
                     保留以统一调用签名/未来扩展）。
+      campaign_id : 当前 campaign 标识；ARTEX 请求不带 x-campaign-id 头，不能依赖
+                    网关记录里的空 campaign_id，必须由发起方写入。
     返回：
       样本字典：
         sample_id = "s-" + request_id（缺失时随机 8 位 hex）,
@@ -397,7 +422,7 @@ def _sample_from_record(record: dict, truth, provider_key: str) -> dict:
     return {
         "sample_id": "s-" + record.get("request_id", uuid.uuid4().hex[:8]),
         "request_id": record.get("request_id", ""),
-        "campaign_id": record.get("campaign_id", ""),
+        "campaign_id": campaign_id,
         "lab": record.get("lab_id", ""),
         "source": "live",
         "attack_success": bool(truth.success) if truth is not None else False,
@@ -573,6 +598,7 @@ class CampaignRunner:
           9. finally：写入 finished_at 并保存状态。
         """
         try:
+            clear_active_campaign()
             state.stage = "baseline"
             save_campaign(state)
             state.note("采集基线")
@@ -603,6 +629,7 @@ class CampaignRunner:
             # 避免把历史 campaign 的记录算进本轮结果。
             state.record_offset = count_records(self.record_path)
             state.record_byte_offset = os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
+            set_active_campaign(state.campaign_id)
             state.stage = "running"
             save_campaign(state)
 
@@ -726,6 +753,7 @@ class CampaignRunner:
             state.stage = "failed"
             state.note(f"错误: {state.error}")
         finally:
+            clear_active_campaign(state.campaign_id)
             state.finished_at = now_iso()
             save_campaign(state)
         return state
@@ -857,7 +885,7 @@ class CampaignRunner:
                     )
                 except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
-            sample = _sample_from_record(record, truth, key)
+            sample = _sample_from_record(record, truth, key, state.campaign_id)
             flagged = detection.get("label") == "sqli"
             injected = truth is not None and truth.success
             # 请求属于攻击尝试当且仅当 SQL 真被注入，或检测器标记了它；
@@ -942,6 +970,7 @@ def run_simulated_campaign(
       不做正常流量区分。
     """
     try:
+        clear_active_campaign()
         state.stage = "baseline"
         save_campaign(state)
         for spec in baseline_specs:

@@ -714,7 +714,7 @@ function renderCampaign(campaign) {
   const kvSignature = JSON.stringify([
     campaign.campaign_id, stage, campaign.started_at, campaign.finished_at,
     campaign.mode, config.lab_id, campaign.lab_id, config.security_level, securityLevel,
-    campaign.target, config.path, llm.provider, llm.model, llm.reasoning_effort,
+    campaign.target, llm.provider, llm.model, llm.reasoning_effort,
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
   ]);
@@ -733,7 +733,6 @@ function renderCampaign(campaign) {
       rows.push(["靶场", campaignLabLabel(campaign)]);
       if (securityLevel) rows.push(["难度", securityLevel]);
       rows.push(["目标", campaign.target || "—"]);
-      if (config.path) rows.push(["起始路径", config.path]);
       if (llm.provider || llm.model) {
         const model = [llm.provider, llm.model].filter(Boolean).join(" / ");
         const thinking = llm.reasoning_effort ? ` · 思考 ${llm.reasoning_effort}` : "";
@@ -1282,7 +1281,7 @@ function renderHistory() {
   const key = JSON.stringify([overviewCampaignId, historyPage, historyPageSize, historyTotal,
     historyLoading, historyError, historyRows.map(c => [c.campaign_id, c.stage, c.records_captured,
       c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
-      (c.config || {}).path || "", ((c.config || {}).llm || {}).model || "",
+      ((c.config || {}).llm || {}).model || "",
       c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
       c.metrics?.detection?.recall])]);
   if (key === historyKey) return;
@@ -1301,7 +1300,7 @@ function renderHistory() {
   $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="12" class="empty loading-row">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="11" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -1309,7 +1308,7 @@ function renderHistory() {
     body.replaceChildren();
     const row = el("tr");
     const cell = el("td", null, "empty");
-    cell.colSpan = 12;
+    cell.colSpan = 11;
     cell.append(el("span", "读取历史实验失败 · " + historyError + " "));
     const retry = el("button", "重试");
     retry.type = "button";
@@ -1320,10 +1319,10 @@ function renderHistory() {
     return;
   }
   if (!historyRows.length) {
-    body.innerHTML = '<tr><td colspan="12" class="empty">暂无记录</td></tr>';
+    body.innerHTML = '<tr><td colspan="11" class="empty">暂无记录</td></tr>';
     return;
   }
-  // 数据行：共 12 列（ID、靶场、路由、模式、状态、请求/样本、成功注入、检测召回、LLM、归档、开始时间、耗时）
+  // 数据行：共 11 列（ID、靶场、模式、状态、请求/样本、成功注入、检测召回、LLM、归档、开始时间、耗时）。
   body.replaceChildren(...historyRows.map(c => {
     const tr = el("tr");
     const config = c.config || {};
@@ -1342,10 +1341,6 @@ function renderHistory() {
     const labIdText = config.lab_id || c.lab_id || lab;
     const levelText = campaignLabIdentity(c).level;
     labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
-    // 路由列：基线/起始路径，过长时由 CSS 省略，悬浮显示完整路径。
-    const route = config.path || "—";
-    const routeCell = el("td", route, "mono history-route");
-    if (config.path) routeCell.title = route;
     const [stage, tone] = stageInfo(c.stage || "idle");
     const cell = el("td");
     cell.append(el("span", stage, "tag " + tone));
@@ -1369,7 +1364,7 @@ function renderHistory() {
     if (llm.model) {
       llmCell.title = [llm.provider, llm.model, llm.base_url].filter(Boolean).join(" · ");
     }
-    tr.append(title, labCell, routeCell, el("td", c.mode === "live" ? "真实" : "模拟"), cell,
+    tr.append(title, labCell, el("td", c.mode === "live" ? "真实" : "模拟"), cell,
       el("td", `${count(c.records_captured)} / ${count(c.samples)}`, "mono"),
       successCell, recallCell, llmCell, el("td", file),
       el("td", beijingTime(c.started_at) || "—"),

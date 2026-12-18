@@ -383,6 +383,8 @@ function renderResponseView() {
   if (rendered) {
     if (!frame.getAttribute("srcdoc")) {
       frame.srcdoc = responsePreviewDocument(response, currentRequestUrl, currentLabId);
+      // 详情栏独立滚动时，切换渲染视图后把预览滚入可视区域，避免看起来像空白。
+      requestAnimationFrame(() => frame.scrollIntoView({ block: "nearest" }));
     }
   } else {
     // 切回 Raw 或新请求加载中时清空 srcdoc，避免隐藏的 iframe 继续加载外部资源。

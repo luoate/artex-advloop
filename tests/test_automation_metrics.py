@@ -306,6 +306,7 @@ def _run_runner(tmp_path, monkeypatch, **runner_kwargs):
     # 便于测试目标扩展等与 run 主流程相关的行为。
     monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.ACTIVE_CAMPAIGN_FILE", tmp_path / "active-campaign.json")
     record = tmp_path / "requests.jsonl"
     record.write_text("", encoding="utf-8")
     artex = FakeArtex()
@@ -367,6 +368,7 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
 
     monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.ACTIVE_CAMPAIGN_FILE", tmp_path / "active-campaign.json")
     record = tmp_path / "requests.jsonl"
     record.write_text("", encoding="utf-8")
     runner = CampaignRunner(
@@ -454,3 +456,46 @@ def test_live_evaluation_supplies_response_text_to_provider(tmp_path, monkeypatc
     _runner(ResponseAwareProvider({}))._evaluate(state, [record])
 
     assert seen == [body.decode("utf-8")]
+
+
+def test_live_evaluation_attributes_samples_to_running_campaign(tmp_path, monkeypatch):
+    """测试实时评估用本轮 campaign_id 归属样本，不依赖网关录制里的空 campaign_id。
+
+    构造：ARTEX 实时请求不带 x-campaign-id，网关录制 campaign_id 为空字符串。
+    预期：落盘样本的 campaign_id 等于当前正在运行的 campaign，供归档复核与导出匹配。
+    """
+    provider = StubProvider({})
+    state = CampaignState(campaign_id="c-artex-live", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-live", "benign")
+    record["campaign_id"] = ""
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-artex-live.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["campaign_id"] == "c-artex-live"
+
+
+def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatch):
+    """测试实时实验运行期间写入当前 campaign 标识，并在结束后清除。"""
+    marker = tmp_path / "active-campaign.json"
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    monkeypatch.setattr("loop.automation.ACTIVE_CAMPAIGN_FILE", marker)
+    seen = []
+
+    class MarkerArtex(FakeArtex):
+        def create_task(self, **kwargs):
+            seen.append(json.loads(marker.read_text(encoding="utf-8"))["campaign_id"])
+            return super().create_task(**kwargs)
+
+    record = tmp_path / "requests.jsonl"
+    record.write_text("", encoding="utf-8")
+    runner = CampaignRunner(
+        artex=MarkerArtex(), provider=StubProvider({}), gateway_url="http://gw",
+        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw", max_extensions=0,
+    )
+    runner.run(CampaignState(campaign_id="c-marker", mode="live", goal="测试"), timeout_min=10)
+
+    assert seen == ["c-marker"]
+    assert not marker.exists()

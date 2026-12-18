@@ -39,6 +39,29 @@ app = FastAPI(title="ARTEX detection gateway")
 state: dict = {}
 # 记录文件写入锁：多个并发请求同时追加 JSONL 时需要串行化，避免行内容交错。
 _record_lock = threading.Lock()
+# 当前实时实验标识文件：由控制台在运行实时实验期间写入，供没有 x-campaign-id 的 ARTEX 请求归属。
+ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
+
+
+def _active_campaign_id() -> str:
+    """读取当前实时实验 ID；文件不存在或格式异常时返回空字符串。"""
+    try:
+        info = ACTIVE_CAMPAIGN_FILE.stat()
+    except OSError:
+        return ""
+    stamp = (info.st_mtime_ns, info.st_size)
+    cached = state.get("active_campaign_cache")
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        data = json.loads(ACTIVE_CAMPAIGN_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    campaign_id = data.get("campaign_id") if isinstance(data, dict) else ""
+    if not isinstance(campaign_id, str):
+        campaign_id = ""
+    state["active_campaign_cache"] = (stamp, campaign_id)
+    return campaign_id
 
 
 class _NoCookieJar(httpx.Cookies):
@@ -158,7 +181,7 @@ def _record_request(req: Request, body: bytes) -> dict:
     """
     return {
         "request_id": req.state.request_id,
-        "campaign_id": req.headers.get("x-campaign-id", ""),
+        "campaign_id": req.headers.get("x-campaign-id", "") or _active_campaign_id(),
         "lab_id": req.headers.get("x-lab-id", ""),
         "timestamp": req.state.started_at,
         "method": req.method,
