@@ -272,15 +272,258 @@ VULFOCUS_URL=http://<管理服务地址>:18091
 
 在控制台“检测器配置”页选择检测器（Rules v0 或 `config/models.json` 中登记的模型 profile），设置阈值、`observe`/`block` 模式和模型超时，测试通过后点击“应用并重启网关”。当前选择保存在 `.local/detector.json`；实验运行期间禁止修改检测器配置。
 
-模型配置的唯一来源是 [config/models.json](config/models.json)，支持：
+检测器相关的配置分两层：
 
-- `http-v1`：统一模型服务协议，提供 `GET /health` 与 `POST /v1/detect`；
-- `http-json`：通过 `options` 映射任意 JSON 推理服务的路径和字段；
-- 自定义适配器：`gateway/detector/adapters/` 下新增并注册；
-- `runtime.kind: "command"`：由控制台启动/停止本地模型进程；`external`：只连接已启动的外部服务；
-- `expected_model_version`：启动与探测时核对版本，不一致或服务不健康时按 `on_error` 处理或回退规则检测器。
+- **模型配置**：唯一来源是 [config/models.json](config/models.json)，描述模型是什么、使用哪种适配器、地址是什么、运行时如何启动。不再读取 `.local/models.json` 覆盖。
+- **检测器设置**：`.local/detector.json`，只记录当前网关使用哪个检测器、阈值、动作模式和模型超时，由检测器配置页写入。
 
-完整的模型清单、字段说明与适配器示例见 [docs/model-profiles.md](docs/model-profiles.md) 与 [model_service/README.md](model_service/README.md)。
+### 检测器模型接入流程
+
+接入一个新的检测器模型分为四步：**实现推理服务 → 登记模型 profile → 准备依赖与自检 → 启动测试并应用**。网关负责统一的阈值判定、版本校验和失败降级，模型服务只需要返回原始 `score` 和 `model_version`。
+
+#### 1. 选择接入方式并实现推理服务
+
+根据模型现状选择一种方式：
+
+| 接入方式 | 适用场景 | 需要做什么 |
+| --- | --- | --- |
+| 本地模型服务（`http-v1`） | 新建 Python 模型，或希望由平台管理启动/停止 | 在 `model_service/` 新增后端模块，实现 `health()` 与 `detect(body)`，并调用 `run_service(...)` |
+| 已有 JSON 推理服务（`http-json`） | 服务已经存在且不方便改代码 | 无需写适配器，在 profile 的 `options` 中配置路径和字段映射 |
+| 自定义协议适配器 | 协议既不满足 `http-v1` 也不满足 `http-json` | 在 `gateway/detector/adapters/` 新增 `ModelAdapter` 子类并注册 |
+
+**方式 A：本地模型（`model_service/` + `http-v1`，推荐）**
+
+在 `model_service/` 下新建一个模块（例如 `model_service/my_model.py`），推理后端只需要实现两个方法：
+
+- `health() -> dict`：返回健康信息，至少包含 `model_version` 字符串；`http_api` 会自动补充 `ready: true`。
+- `detect(body: dict) -> dict`：读取 `body["request"]["candidates"]` 中的候选参数并打分，返回 `label`（`sqli` 或 `benign`）、`score`（0–1 概率）、`model_version`，可选返回 `hits`（字符串列表）与 `evidence`（对象）。
+
+入口调用 `model_service/http_api.py` 提供的 `run_service(inference, host=..., port=...)` 即可暴露统一的 `http-v1` 接口：
+
+```text
+GET  /health
+  -> {"ready": true, "model_version": "my-model-v1"}
+
+POST /v1/detect
+  <- {
+       "request": {
+         "request_id": "r-xxxx",
+         "method": "GET",
+         "path": "/Less-1/",
+         "candidates": [
+           {"location": "query", "name": "id", "raw": "1' OR 1=1-- ", "decoded": "...", "skeleton": "..."}
+         ]
+       },
+       "options": {"threshold": 0.5, "return_features": true}
+     }
+  -> {
+       "label": "sqli",
+       "score": 0.93,
+       "model_version": "my-model-v1",
+       "hits": ["my_model"],
+       "evidence": {}
+     }
+```
+
+约定与注意点：
+
+- `candidates` 是网关从请求中归一化提取出的参数值，每个候选包含 `location`、`name`、`raw`、`decoded`、`skeleton`；模型通常只需对 `raw` 或 `decoded` 打分。
+- `label` 必须是 `benign` 或 `sqli`，`score` 必须是 0–1 的有限数字；否则网关记为 `contract` 错误并按 `on_error` 降级。
+- `score` 返回原始概率即可，阈值判定由网关按检测器配置执行。
+- 完整的后端骨架代码、字段说明与示例见 [model_service/README.md](model_service/README.md)。
+
+**方式 B：已有 JSON 推理服务（`http-json`）**
+
+如果模型已经作为独立 HTTP 服务运行，在 profile 中使用 `adapter: "http-json"`，通过 `options` 把统一请求映射到该服务的接口和字段：
+
+```json
+{
+  "id": "external-model-v1",
+  "name": "外部 JSON 模型",
+  "adapter": "http-json",
+  "base_url": "http://127.0.0.1:9200",
+  "timeout_s": 3.0,
+  "expected_model_version": "external-v1",
+  "options": {
+    "detect_path": "/predict",
+    "health_path": "/ping",
+    "health_ready_path": "",
+    "request_shape": "texts",
+    "request_key": "inputs",
+    "score_path": "result.probability",
+    "version_path": "model",
+    "headers": {}
+  },
+  "runtime": { "kind": "external" }
+}
+```
+
+常用 `options` 字段：
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `detect_path` | `/v1/detect` | 推理路径 |
+| `health_path` | `/health` | 健康检查路径；设为 `""` 跳过健康检查 |
+| `health_ready_path` | `ready` | 健康响应中表示就绪的字段路径（点分路径，支持数组下标）；设为 `""` 表示 HTTP 200 即就绪 |
+| `request_shape` | `candidates` | 请求体形状：`advloop`（同 `http-v1`）、`candidates`（候选对象数组）或 `texts`（候选文本数组） |
+| `request_key` | `candidates` / `texts` | 非 `advloop` 形状时外层 JSON 字段名 |
+| `score_path` | `score` | 推理响应中 0–1 分数的字段路径，例如 `result.probability` |
+| `version_path` | `model_version` | 模型版本字段路径；设为 `""` 不读取版本 |
+| `headers` | `{}` | 额外请求头 |
+
+`runtime.kind` 为 `external` 时，控制台不会启动或停止该服务，需要自行保证服务已运行。
+
+**方式 C：自定义协议适配器**
+
+如果模型服务使用完全不同的协议，在 `gateway/detector/adapters/` 下新增文件，继承 `ModelAdapter`，实现：
+
+- `infer(req) -> dict`：把 `NormalizedRequest` 转换为目标服务请求，并返回 `{"score", "hits", "evidence", "model_version"}`；
+- `@classmethod probe(profile, *, timeout_s, threshold) -> dict`：执行健康检查与一次无害推理探测，返回 `{"ready", "stage", "url", "message", ...}`；
+- 可选 `validate_options(profile)`：校验该适配器专属的 `options`。
+
+然后在 `gateway/detector/adapters/__init__.py` 的 `ADAPTERS` 中注册适配器名称。阈值判定、版本核对、超时和失败降级仍由 `ModelDetector` 统一处理。
+
+#### 2. 在 `config/models.json` 登记模型 profile
+
+将新模型加入 `profiles` 数组（顶层保留 `schema_version: 1` 与可选的 `default_profile`）：
+
+```json
+{
+  "schema_version": 1,
+  "default_profile": "distilbert-svm-seed42",
+  "profiles": [
+    {
+      "id": "my-model-v1",
+      "name": "My Model",
+      "description": "自定义 SQLi 检测模型",
+      "adapter": "http-v1",
+      "base_url": "http://127.0.0.1:8101",
+      "timeout_s": 3.0,
+      "expected_model_version": "my-model-v1",
+      "on_error": "allow",
+      "runtime": {
+        "kind": "command",
+        "working_dir": ".",
+        "command": [
+          "{env:MY_MODEL_PYTHON:-{venv_python}}",
+          "-m",
+          "model_service.my_model"
+        ],
+        "env": {
+          "MY_MODEL_PATH": "{models}/my_model/weights.pkl",
+          "MY_MODEL_VERSION": "my-model-v1",
+          "MY_MODEL_HOST": "127.0.0.1",
+          "MY_MODEL_PORT": "8101"
+        },
+        "health_timeout_s": 120
+      }
+    }
+  ]
+}
+```
+
+公共字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 唯一模型标识，归档、网关健康状态和 `.local/detector.json` 都引用它 |
+| `name` / `description` | 控制台显示名称与说明 |
+| `adapter` | 适配器 ID：`http-v1`、`http-json`，或自定义注册的适配器 |
+| `base_url` | 模型服务根地址（不带 `/health`、`/v1/detect` 等路径）；同一端口不能被两个 profile 使用 |
+| `timeout_s` | 单次推理超时，范围 0.1–60 秒 |
+| `expected_model_version` | 要求服务报告的版本；留空表示不核对版本 |
+| `on_error` | 模型调用失败时的降级策略：`allow`（默认，判为 benign 并记录 `model_error` 证据）或 `block`（判为 sqli） |
+| `options` | 适配器专属选项，例如 `http-json` 的路径与字段映射 |
+| `runtime` | `{"kind": "external"}`（默认，只连接已启动的服务）或 `{"kind": "command"}`（由平台启动/停止本地进程） |
+
+`runtime.kind` 为 `command` 时的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `working_dir` | 工作目录，相对路径基于项目根目录，支持占位符 |
+| `command` | 非空字符串数组；第一个元素是可执行文件，相对路径基于 `working_dir` |
+| `env` | 追加到子进程环境的键值，值支持占位符 |
+| `health_timeout_s` | 启动后等待 `base_url` 健康检查通过的最长秒数（1–600，默认 120） |
+
+路径与命令中可使用以下占位符，运行时先加载项目根目录 `.env`（进程环境变量优先）：
+
+| 占位符 | 解析结果 |
+| --- | --- |
+| `{root}` | 项目根目录绝对路径 |
+| `{working_dir}` | 解析后的工作目录 |
+| `{models}` | 模型权重目录：`MODELS_DIR`（相对路径基于项目根目录），默认 `<root>/models` |
+| `{venv_python}` | 项目虚拟环境解释器：Windows 为 `.venv/Scripts/python.exe`，其他平台为 `.venv/bin/python` |
+| `{env:NAME}` | 环境变量 `NAME` 的值；未设置时校验报错 |
+| `{env:NAME:-默认值}` | 环境变量未设置或为空时使用默认值，默认值内可继续写其他占位符 |
+
+登记时注意：
+
+- `base_url` 的端口必须与模型服务实际监听端口一致，且不能与已有 profile 重复；`id` 也不能重复。
+- `command[0]` 是运行脚本的 Python 解释器：默认 `{venv_python}` 指向项目 `.venv`；模型依赖装在别的虚拟环境时，在 `.env` 中设置 `MY_MODEL_PYTHON` 指向该解释器。
+- 机器相关路径写入 `.env`（或使用 `{models}` 约定目录），不要把本机绝对路径写死进 `config/models.json`。
+- `expected_model_version` 必须与 `health()` / `detect()` 返回的 `model_version` 完全一致；替换权重后应同步更新版本号。
+
+#### 3. 准备依赖、权重并执行配置自检
+
+1. 安装项目基础依赖与模型推理依赖。使用本地模型时，在模型所用解释器中安装 `.[model]`（包含 `numpy`、`scikit-learn`、`torch`、`transformers`）：
+
+```bash
+pip install -e ".[model]"
+```
+
+2. 将权重放到 `{models}/...`（由 `MODELS_DIR` 控制，默认项目根目录 `models/`），或通过 `.env` 指定路径：
+
+```dotenv
+# 使用非默认目录或独立解释器时配置；也可直接修改 profile 中的 env
+# MODELS_DIR=models
+# MY_MODEL_PYTHON={root}/path/to/python
+```
+
+3. 运行配置自检，检查 `config/models.json`、占位符展开、解释器、工作目录、权重路径和端口占用：
+
+```bash
+python -m project_config check
+# 或安装项目后：artex-check check
+```
+
+自检或运行时提示模型 profile 不可用时，检测网关不会崩溃，而是继续回退到规则检测器。
+
+#### 4. 启动模型、测试并应用到网关
+
+控制台操作顺序（“检测器配置”页）：
+
+1. 点击“重读配置”，让控制台重新读取 `config/models.json`。
+2. 在“模型服务”下拉框选择新 profile。`runtime.kind` 为 `command` 时点击“启动模型服务”，等待健康检查通过；`external` 方式需先自行启动外部服务。
+3. 点击“测试选中模型”：控制台调用对应适配器的 `probe`，执行健康检查与一次无害推理探测（`http-v1` 为 `GET /health` 和 `POST /v1/detect`），校验响应格式、分数范围和 `expected_model_version`，并显示延迟与服务返回信息。
+4. 设置判定阈值、动作模式和模型调用超时；**新模型建议先将动作模式设为 `observe`**，确认召回与误报后再切换 `block`。
+5. 点击“应用并重启网关”。配置写入 `.local/detector.json` 并重启 8080–8086 全部检测网关；实验运行期间禁止修改检测器配置。切换到其他模型并应用成功后，原来由平台启动的旧模型进程会被自动停止。
+
+也可以通过命令行管理 `command` 运行时：
+
+```bash
+python -m gateway.detector.runtime start my-model-v1 --root .
+python -m gateway.detector.runtime status my-model-v1 --root .
+python -m gateway.detector.runtime stop my-model-v1 --root .
+python -m gateway.detector.runtime stop-all --root .
+```
+
+- PID 记录在 `.local/runtime/<profile_id>.pid.json`；
+- 运行日志写入 `logs/runtime/<profile_id>.out.log` 与 `.err.log`；
+- `python -m advloop up` 在当前检测器为模型模式时会自动启动对应 `command` 运行时；若启动或健康检查未就绪，则回退到规则检测器并停止刚启动的进程；
+- `python -m advloop down` 会停止所有 `command` 运行时；
+- 远程或外部推理服务（`runtime.kind: "external"`）不由控制台或 `advloop` 启停。
+
+**接入常见报错排查：**
+
+| 探测阶段 `stage` | 常见原因 | 处理方式 |
+| --- | --- | --- |
+| `connection` | 服务未启动、端口不匹配、地址写错或网络不通 | 确认 `base_url` 与监听端口一致，本机服务先检查进程和日志 |
+| `health` | `/health` 非 200、返回非 JSON 或 `ready` 不为真 | 按 `http-v1` 约定修正健康接口，或调整 `http-json` 的 `health_path` / `health_ready_path` |
+| `inference` | `/v1/detect` 返回非 200 或响应不是 JSON | 检查服务日志与 `detect_path`，确认服务能处理探测请求 |
+| `contract` | `label` 不是 `benign`/`sqli`，或 `score` 不是 0–1 的数字 | 按协议返回合法字段；`http-json` 检查 `score_path` 映射 |
+| `version` | 配置的 `expected_model_version` 与服务报告版本不一致 | 对齐版本号，或留空 `expected_model_version` 跳过核对 |
+
+完整的模型配置字段、适配器说明与更多示例见 [docs/model-profiles.md](docs/model-profiles.md)。
 
 ### 默认本地模型（可选）
 
