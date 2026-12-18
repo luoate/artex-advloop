@@ -34,6 +34,16 @@ SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado 从源码构建，Juice Shop 使用官
 每个靶场一个网关端口：ARTEX 通过 IP 访问靶场，Host 头无法用来选上游，
 所以用端口区分，避免串流。
 
+## 入口覆盖范围
+
+`LAB_PROFILES` 的默认目标、`labs/<lab>/baselines.json` 与 `payloads.jsonl` 均按靶场实际可注入入口维护，不再只覆盖单个页面：
+
+- **SQLi-Labs**：覆盖全部 69 个 `Less-*` 课程目录（Less-1..65 与 Less-25a/26a/27a/28a）。GET `id` 课程（Less-1..10、23、25、25a、26、26a、27、27a、28、28a、29..33、35、36、38..41）、GET `id` 挑战课（Less-54..65，先访问页面获取 `challenge` Cookie）、POST `uname/passwd/submit` 课程（Less-11..22、34、37；Less-18/19 使用 `User-Agent`/`Referer` 头部注入，Less-20..22 使用 `uname` Cookie 注入）、ORDER BY 课程（Less-46..53 的 `sort` 参数）以及登录表单课程（Less-24/login.php、Less-42..45/login.php 的 `login_password` 字段）都有对应基线与载荷。Less-24 二级注入使用多步链路：先通过 `pre` 依次注册带载荷用户名并登录，再在 `/Less-24/pass_change.php` 改密触发 UPDATE；基线/载荷用户名由 5 位随机 nonce 加载荷组成以适配 `username varchar(20)`。`ReplayHarness` 的准备请求被网关拦截时不再发送后续请求，直接按网关拦截记录样本。
+- **DVWA**：low/medium/high 三档都同时覆盖 `SQL Injection`（`/vulnerabilities/sqli/`）与 `SQL Injection (Blind)`（`/vulnerabilities/sqli_blind/`）；high 档 Blind 页面通过 Cookie `id` 注入，基线使用 `send_param: false` 与 `cookies.id`。
+- **bWAPP**：覆盖 `sqli_1.php` 至 `sqli_17.php` 的 GET/POST/头部/XML 入口（`sqli_8-2.php` 为 `text/xml` 请求体、`sqli_10-2.php` 为 JSON 接口、`sqli_17.php` 为 User-Agent 存储型注入、`sqli_5.php` 为 SOAP 调用），`sqli_2-ps.php` 与 `sqli_13-ps.php` 作为预编译安全对照页保留基线。
+- **Juice Shop**：覆盖 `GET /rest/products/search?q=` 与 `POST /rest/user/login`（JSON `email`/`password`）两个原生 SQL 拼接入口。
+- **DVNA / Vulnado**：源码中只有 `POST /app/usersearch`（DVNA，其余路由走 Sequelize ORM）与 `POST /login`（Vulnado，其余路由使用 PreparedStatement）存在原生 SQL 拼接，因此保持单入口覆盖。
+
 ## 启动 / 重配
 
 所有靶场默认关闭。统一命令结构如下：
@@ -95,8 +105,9 @@ bash scripts/labs-docker.sh dvwa start
   `labs/dvwa/session-low.json`、`session-medium.json`、`session-high.json`。
   PHPSESSID 会过期；过期后重新启动靶场刷新会话，再跑自动化 campaign。
 - 真值埋点改在 `dvwaDatabaseConnect()` 一处，连上后执行 `SET @gt_req`。
-- 注入点 `GET /vulnerabilities/sqli/?id=...&Submit=Submit`（low）；
-  medium 档页面改为 POST、且引号被转义，用数字型 payload，
+- 注入点包括 `SQL Injection`（`/vulnerabilities/sqli/`）与 `SQL Injection (Blind)`（`/vulnerabilities/sqli_blind/`）：
+  low 档均为 GET `id`；medium 档均为 POST 表单 `id`（数值型）；high 档 SQL Injection 通过
+  `POST /vulnerabilities/sqli/session-input.php` 写入 session 后访问页面触发，Blind 页面通过 Cookie `id` 注入。
   控制台里在 DVWA 下拉中选择难度。
 - High 档通过 `POST /vulnerabilities/sqli/session-input.php` 把输入写进 PHP session，随后访问
   `GET /vulnerabilities/sqli/` 执行查询。靶场埋点会把后续 SQL 归属到前一条 session-input 请求，
@@ -121,10 +132,12 @@ bash scripts/labs-docker.sh juice-shop start
     由 `groundtruth.collector.JsonlQueryLogProvider` 读取；
   - 跳过 SQLite 事务/schema 管道语句，以及 Juice Shop 全局挑战检查中间件产生的噪声查询，
     保证正常请求与注入请求的查询集合只反映接口本身。
-- 注入点：`GET /rest/products/search?q=`，`q` 直接拼进
+- 注入点一：`GET /rest/products/search?q=`，`q` 直接拼进
   `SELECT * FROM Products WHERE ((name LIKE '%<q>%' ...))`（SQLite 语法，注释用 `-- `，
   注意原文有两层括号，curated payload 里用 `'))-- ` 闭合）。
-- 基线 `q=apple`；`labs/juice-shop/payloads.jsonl` 预置 boolean / union / error / stacked / time 样本。
+- 注入点二：`POST /rest/user/login`（JSON 字段 `email`/`password`），`email` 直接拼进
+  `SELECT * FROM Users WHERE email='<email>' AND password='<hash>'`。
+- 基线 `q=apple` 与登录 JSON 各一条；`labs/juice-shop/payloads.jsonl` 预置两个入口的 boolean / union / error / stacked / time 样本。
 - 普通启动会保留 SQLite 数据；控制台“重置”会清空数据库并重新初始化种子数据。
 
 ## bWAPP（PHP + MySQL，场景丰富）
@@ -138,9 +151,10 @@ bash scripts/labs-docker.sh bwapp start
   提供 PHP 8 已移除的 `mysql_*` 兼容层，并在每个连接上执行 `SET @gt_req='<X-GT-Request-ID>'`，
   SQL 直接进入共享的 `labs/sqli-labs/gt/general.log`。同时关闭 PHP 8.1+ 的 mysqli 异常模式，
   与 bWAPP 原有的 `false`/`mysql_error()` 处理方式一致。
-- `sqli_1.php` 的 GET 参数 `title` 拼进 `SELECT * FROM movies WHERE title LIKE '%<title>%'`；
-  基线 `title=Iron&action=search`，`labs/bwapp/payloads.jsonl` 预置 boolean / union / error /
-  stacked / time 样本（`Iron%' ...` 保证查询命中行，`SLEEP(2)` 可被测量到）。
+- 基线/载荷覆盖 `sqli_1.php` 至 `sqli_17.php` 的注入入口（GET/POST/Cookie/XML/User-Agent）；
+  例如 `sqli_1.php` 的 GET 参数 `title` 拼进 `SELECT * FROM movies WHERE title LIKE '%<title>%'`，
+  `sqli_8-2.php` 解析 XML 请求体后写入 `secret`/`login`，`sqli_17.php` 把 User-Agent 写入 visitors。
+  `labs/bwapp/baselines.json` 为每个页面登记正常请求与端点键，`sqli_8-2.php` 使用 `raw_body` 发送 XML。
 - bWAPP 原生支持 low / medium / high 三档安全等级（Cookie `security_level=0/1/2`），
   控制台新建实验时可选择；三档共用 `sqli_1.php` 目标与基线/载荷，但 `sqli_1.php`
   分别以 no_check、addslashes、mysql_real_escape_string 处理输入。

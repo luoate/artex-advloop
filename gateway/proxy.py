@@ -40,6 +40,16 @@ state: dict = {}
 _record_lock = threading.Lock()
 
 
+class _NoCookieJar(httpx.Cookies):
+    """禁用 httpx 客户端的自动 Cookie 存取，避免跨客户端/请求共享或注入会话。"""
+
+    def extract_cookies(self, response: httpx.Response) -> None:
+        return None
+
+    def set_cookie_header(self, request: httpx.Request) -> None:
+        return None
+
+
 def _build_detector(config: GatewayConfig) -> tuple[Detector, dict | None, str]:
     """根据配置构建检测器实例。
 
@@ -91,6 +101,8 @@ def _startup() -> None:
     # 代理可能拦截发往 127.0.0.1 的请求导致转发失败。
     # follow_redirects=False：原样把上游重定向响应返回给客户端，不自动跟随。
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
+    # cookies 的 setter 会把对象重新包装为普通 Cookies，因此直接替换内部实例。
+    client._cookies = _NoCookieJar()
     state.update(config=config, detector=detector, model_profile=profile, model_error=model_error,
                  record_path=record_file, client=client)
 
@@ -357,10 +369,11 @@ async def proxy(path: str, request: Request) -> Response:
 
     # 复制上游响应头，但去掉逐跳头（content-length/transfer-encoding/connection）与
     # content-encoding：httpx 已自动解压上游响应体，若保留该头会让下游客户端二次解压失败。
+    set_cookies = upstream_response.headers.get_list("set-cookie")
     response_headers = {
         key: value
         for key, value in upstream_response.headers.items()
-        if key.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding")
+        if key.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding", "set-cookie")
     }
     if "location" in response_headers:
         request_host = request.headers.get("host", "") or request.url.netloc
@@ -369,8 +382,12 @@ async def proxy(path: str, request: Request) -> Response:
     # 将检测结果头叠加到响应上，供客户端回放/评估使用。
     for key, value in _detection_headers(record["request_id"], detection).items():
         response_headers[key] = value
-    return Response(
+    response = Response(
         content=upstream_response.content,
         status_code=upstream_response.status_code,
         headers=response_headers,
     )
+    # Response 的 headers 只接受映射；多条 Set-Cookie 需逐条追加到原始头列表。
+    for value in set_cookies:
+        response.raw_headers.append((b"set-cookie", value.encode("latin-1")))
+    return response

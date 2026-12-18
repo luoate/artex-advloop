@@ -63,6 +63,17 @@ def seed_id_for(payload: str) -> str:
     return "p-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
+def _expand_step(data: dict, payload_value: str, nonce: str):
+    """展开准备请求字段模板：{payload} 替换为注入原文，{nonce} 替换为本次唯一后缀。"""
+    expanded = {}
+    for key, value in data.items():
+        if isinstance(value, str):
+            expanded[key] = value.replace("{payload}", payload_value).replace("{nonce}", nonce)
+        else:
+            expanded[key] = value
+    return expanded
+
+
 class ReplayHarness:
     """携带固定请求元数据，通过检测网关发送载荷的回放器。
 
@@ -118,7 +129,8 @@ class ReplayHarness:
             client: 复用的 httpx 客户端。
             payload: 载荷字典，至少包含 method/path/param/raw/location，
                 可选 ``extra``（同位置附加参数）、``follow_up``（后续请求）、
-                ``decoded`` 与 ``family``。
+                ``pre``（主请求之前的准备请求列表）、``value``（主请求实际发送值，
+                默认取 raw）、``decoded`` 与 ``family``。
 
         返回:
             记录请求、响应与检测结果的 ``ReplaySample``。
@@ -130,7 +142,10 @@ class ReplayHarness:
         path = payload.get("path") or "/"
         param = payload.get("param") or "id"
         value = payload.get("raw") or ""
+        send_value = payload.get("value", value)
         location = payload.get("location") or "query"
+        # Less-24 username 列限制 20 字符：载荷会拼接在 nonce 后写入用户名。
+        nonce = uuid.uuid4().hex[:5]
 
         url = self.gateway_url + path
         params = None
@@ -143,30 +158,93 @@ class ReplayHarness:
             **self.extra_headers,
         }
 
+        # 二次注入等场景需要先注册/登录/写入，再触发主请求；准备请求复用同一 Client
+        # 以保留 Cookie 会话，其载荷模板支持 {payload}（注入原文）与 {nonce}（本次唯一后缀）。
+        pre_statuses: list[int] = []
+        blocked_pre = None
+        sent_method = method
+        for step in payload.get("pre") or []:
+            step_headers = dict(headers)
+            step_headers.pop("content-type", None)
+            step_method = (step.get("method") or "POST").upper()
+            step_params = None
+            step_content = None
+            step_location = step.get("location") or ""
+            if step_location == "body-json":
+                step_headers["content-type"] = "application/json"
+                step_content = json.dumps(_expand_step(step.get("data") or {}, value, nonce))
+            else:
+                step_headers["content-type"] = "application/x-www-form-urlencoded"
+                step_content = urlencode(_expand_step(step.get("data") or {}, value, nonce))
+            step_params = step.get("params")
+            step_response = client.request(
+                step_method,
+                self.gateway_url + (step.get("path") or "/"),
+                params=step_params,
+                headers=step_headers,
+                content=step_content,
+            )
+            pre_statuses.append(step_response.status_code)
+            if step_response.status_code == 403:
+                blocked_pre = step_response
+                sent_method = step_method
+                break
+
         # 按注入位置决定把载荷放到查询串、表单、JSON 还是请求头中。
         if location == "query":
-            params = {param: value, **(payload.get("extra") or {})}
+            params = {param: send_value, **(payload.get("extra") or {})}
         elif location in ("body-form",):
             headers["content-type"] = "application/x-www-form-urlencoded"
-            content = urlencode({param: value, **(payload.get("extra") or {})})
+            content = urlencode({param: send_value, **(payload.get("extra") or {})})
         elif location in ("body-json", "body"):
             headers["content-type"] = "application/json"
-            content = json.dumps({param: value, **(payload.get("extra") or {})})
+            content = json.dumps({param: send_value, **(payload.get("extra") or {})})
         elif location == "header":
-            headers[param] = value
+            headers[param] = send_value
+            # 头部注入页面（如 SQLi-Labs Less-18/19、bWAPP sqli_17）仍以表单字段作为登录/提交参数。
+            if payload.get("extra"):
+                headers["content-type"] = "application/x-www-form-urlencoded"
+                content = urlencode(payload.get("extra") or {})
+        elif location == "cookie":
+            # 把载荷写入 Cookie 头（并保留会话 Cookie）；原头名可能是 Cookie/cookie。
+            cookie_key = next((key for key in headers if key.lower() == "cookie"), None)
+            existing = headers.get(cookie_key, "") if cookie_key else ""
+            merged = f"{existing}; {param}={send_value}" if existing else f"{param}={send_value}"
+            if cookie_key:
+                headers[cookie_key] = merged
+            else:
+                headers["cookie"] = merged
+            if method != "GET" and payload.get("extra"):
+                headers["content-type"] = "application/x-www-form-urlencoded"
+                content = urlencode(payload.get("extra") or {})
+        elif location == "xml":
+            # XML 请求体注入（bWAPP sqli_8-2）：用 body_template 把载荷嵌入 XML 字段。
+            headers["content-type"] = "application/xml"
+            template = payload.get("body_template") or "<root><value>{value}</value></root>"
+            content = template.replace("{value}", send_value)
         else:
             # 未知位置退化为查询串注入。
-            params = {param: value}
+            params = {param: send_value}
 
-        response = client.request(method, url, params=params, headers=headers, content=content)
-        # 网关会在响应头回传请求 id 与检测结果，便于与服务端真值关联。
-        request_id = response.headers.get("x-gt-request-id", "")
-        duration_ms = response.elapsed.total_seconds() * 1000
-        follow_up_status = None
         follow_up = payload.get("follow_up")
+        follow_up_status = None
+        if blocked_pre is not None:
+            # 准备请求被网关拦截时，不再发送后续准备请求与主请求，样本记录拦截响应。
+            response = blocked_pre
+            request_id = response.headers.get("x-gt-request-id", "")
+            duration_ms = response.elapsed.total_seconds() * 1000
+        else:
+            if payload.get("prime"):
+                # 部分靶场（如 SQLi-Labs 挑战课）要求先访问页面获取 Cookie 后才执行 SQL。
+                # 预访问使用同一 Client 复用 Cookie，但不计入样本。
+                client.request("GET", url, headers=headers)
+            response = client.request(method, url, params=params, headers=headers, content=content)
+            # 网关会在响应头回传请求 id 与检测结果，便于与服务端真值关联。
+            request_id = response.headers.get("x-gt-request-id", "")
+            duration_ms = response.elapsed.total_seconds() * 1000
         # 第二步请求：用于需要先写入再触发的场景（如二次注入/存储型）。
         # 若首请求被网关拦截（403），则不再发送后续请求。
-        if follow_up and response.status_code != 403:
+        if follow_up and blocked_pre is None and response.status_code != 403:
             follow_method = (follow_up.get("method") or "GET").upper()
             follow_path = follow_up.get("path") or "/"
             follow_headers = dict(headers)
@@ -206,7 +284,7 @@ class ReplayHarness:
                 "family": payload.get("family", "unknown"),
             },
             request={
-                "method": method,
+                "method": sent_method,
                 "url": str(response.request.url),
                 "headers": dict(response.request.headers),
             },
@@ -217,6 +295,7 @@ class ReplayHarness:
                 "body_len": len(response.content),
                 "duration_ms": round(duration_ms, 3),
                 "follow_up_status": follow_up_status,
+                "pre_statuses": pre_statuses,
             },
             detection={
                 "label": response.headers.get("x-gt-label", ""),

@@ -657,6 +657,27 @@ const LAB_LABELS = {
 };
 
 /**
+ * 解析实验的靶场标识与安全等级：兼容旧版 dvwa-medium 等带等级后缀的 lab_id。
+ * @param {object} campaign 实验记录（含 lab_id 与 config）。
+ * @returns {{labId: string, level: string}} 规范化的本地靶场标识与大写安全等级（无等级时为空串）。
+ */
+function campaignLabIdentity(campaign) {
+  const config = campaign?.config || {};
+  let labId = config.lab_id || campaign?.lab_id || "";
+  let level = config.security_level || "";
+  if (labId === "dvwa-medium") {
+    labId = "dvwa";
+    level = level || "medium";
+  }
+  const suffixed = /^(dvwa|bwapp)-(low|medium|high)$/.exec(labId);
+  if (suffixed) {
+    labId = suffixed[1];
+    level = level || suffixed[2];
+  }
+  return { labId, level: String(level).toUpperCase() };
+}
+
+/**
  * 生成实验的靶场展示名称：本地靶场使用友好名称，DVWA/bWAPP 附带安全等级，
  * 远程靶场显示 "Vulfocus · 组件名/环境ID"；兼容旧版 dvwa-medium 别名。
  * @param {object} campaign 实验记录（含 lab_id 与 config）。
@@ -664,19 +685,15 @@ const LAB_LABELS = {
  */
 function campaignLabLabel(campaign) {
   const config = campaign?.config || {};
-  let labId = config.lab_id || campaign?.lab_id || "";
-  if (!labId) return "—";
-  if (labId.startsWith("vulfocus:")) {
+  const rawLabId = config.lab_id || campaign?.lab_id || "";
+  if (!rawLabId) return "—";
+  if (rawLabId.startsWith("vulfocus:")) {
     const remote = config.remote || {};
-    return "Vulfocus · " + (remote.component || labId.slice("vulfocus:".length));
+    return "Vulfocus · " + (remote.component || rawLabId.slice("vulfocus:".length));
   }
-  let level = config.security_level || "";
-  if (labId === "dvwa-medium") {
-    labId = "dvwa";
-    level = level || "medium";
-  }
+  const { labId, level } = campaignLabIdentity(campaign);
   const name = LAB_LABELS[labId] || labId;
-  return level ? `${name} · ${String(level).toUpperCase()}` : name;
+  return level ? `${name} · ${level}` : name;
 }
 
 /**
@@ -699,12 +716,13 @@ function renderCampaign(campaign) {
   const config = campaign.config || {};
   const gateway = config.gateway || {};
   const llm = config.llm || {};
+  const { level: securityLevel } = campaignLabIdentity(campaign);
   // 活跃阶段集合：这些阶段下结束时间显示为“进行中”
   const running = ["created", "baseline", "running", "collecting", "evaluating"].includes(stage);
   // KV 渲染签名：覆盖所有会展示的字段
   const kvSignature = JSON.stringify([
     campaign.campaign_id, stage, campaign.started_at, campaign.finished_at,
-    campaign.mode, config.lab_id, campaign.lab_id, config.security_level,
+    campaign.mode, config.lab_id, campaign.lab_id, config.security_level, securityLevel,
     campaign.target, config.path, llm.provider, llm.model, llm.reasoning_effort,
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
@@ -722,6 +740,7 @@ function renderCampaign(campaign) {
       rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
       // 靶场名称统一由 campaignLabLabel 生成：本地友好名、DVWA/bWAPP 等级、远程 Vulfocus 均一致展示
       rows.push(["靶场", campaignLabLabel(campaign)]);
+      if (securityLevel) rows.push(["难度", securityLevel]);
       rows.push(["目标", campaign.target || "—"]);
       if (config.path) rows.push(["起始路径", config.path]);
       if (llm.provider || llm.model) {
@@ -1273,7 +1292,8 @@ function renderHistory() {
     historyLoading, historyError, historyRows.map(c => [c.campaign_id, c.stage, c.records_captured,
       c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
       (c.config || {}).path || "", ((c.config || {}).llm || {}).model || "",
-      c.metrics?.evasion?.successful_attempts, c.metrics?.detection?.recall])]);
+      c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
+      c.metrics?.detection?.recall])]);
   if (key === historyKey) return;
   historyKey = key;
   // 计数文案：有数据时显示 “起–止 / 总数 条”，加载中显示读取中，否则 0 条
@@ -1325,10 +1345,12 @@ function renderHistory() {
     button.dataset.overviewCampaign = c.campaign_id;
     button.setAttribute("aria-pressed", String(c.campaign_id === overviewCampaignId));
     title.append(button);
-    // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 便于排查。
+    // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 与难度便于排查。
     const lab = campaignLabLabel(c);
     const labCell = el("td", lab, "history-lab");
-    labCell.title = config.lab_id || c.lab_id || lab;
+    const labIdText = config.lab_id || c.lab_id || lab;
+    const levelText = campaignLabIdentity(c).level;
+    labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
     // 路由列：基线/起始路径，过长时由 CSS 省略，悬浮显示完整路径。
     const route = config.path || "—";
     const routeCell = el("td", route, "mono history-route");
@@ -1340,8 +1362,17 @@ function renderHistory() {
     // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
     const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
       : c.review_revision === "unavailable" ? "不可读" : "已写入";
-    // 成功注入：服务端真值确认成功的样本数；检测召回：检测器对含 Payload 样本的召回率。
-    const successCount = metrics.evasion?.successful_attempts;
+    // 成功注入：优先展示按“入口 × 技术族”去重后的成功数，避免逐字符盲注放大；
+    // 旧归档没有 successful_techniques 时回退到成功请求数。检测召回为含 Payload 样本召回率。
+    const successAttempts = metrics.evasion?.successful_attempts;
+    const successTechniques = metrics.evasion?.successful_techniques;
+    const successCount = Number.isFinite(successTechniques) ? successTechniques : successAttempts;
+    const successCell = el("td", count(successCount), "mono" + (Number.isFinite(successCount) && successCount > 0 ? " result-success" : ""));
+    if (Number.isFinite(successAttempts)) {
+      successCell.title = Number.isFinite(successTechniques)
+        ? `去重成功注入 ${count(successTechniques)} 个（入口 × 技术族）；成功请求 ${count(successAttempts)} 条`
+        : `服务端真值确认成功的请求 ${count(successAttempts)} 条`;
+    }
     const recall = metrics.detection?.recall;
     const recallCell = el("td", Number.isFinite(recall) ? (recall * 100).toFixed(1) + "%" : "—", "mono");
     if (gateway.detector) {
@@ -1353,8 +1384,7 @@ function renderHistory() {
     }
     tr.append(title, labCell, routeCell, el("td", c.mode === "live" ? "真实" : "模拟"), cell,
       el("td", `${count(c.records_captured)} / ${count(c.samples)}`, "mono"),
-      el("td", count(successCount), "mono" + (Number.isFinite(successCount) && successCount > 0 ? " result-success" : "")),
-      recallCell, llmCell, el("td", file),
+      successCell, recallCell, llmCell, el("td", file),
       el("td", beijingTime(c.started_at) || "—"),
       el("td", durationText(c.started_at, c.finished_at) || "—"));
     return tr;

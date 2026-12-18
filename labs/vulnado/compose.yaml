@@ -109,9 +109,14 @@ services:
     cap_drop:
       - ALL
     networks:
-      - lab
+      lab:
+        # ingress 容器在 advloop 网络上使用别名 vulnado（供 Compose 网关访问），
+        # 若后端服务名同为 vulnado，nginx 的 proxy_pass 会解析到 ingress 自身形成转发环，
+        # 因此为后端服务提供专属别名供 ingress 内部转发使用。
+        aliases:
+          - vulnado-app
 
-  # 入口反向代理：仅绑定宿主回环 127.0.0.1:18085，转发到 vulnado:8080。
+  # 入口反向代理：仅绑定宿主回环 127.0.0.1:18085，转发到 vulnado-app:8080。
   vulnado-ingress:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     volumes:

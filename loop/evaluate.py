@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 @dataclass(slots=True)
@@ -124,10 +125,15 @@ def evasion_stats(samples: list[dict]) -> dict:
                detection.label 判断检测器是否识别为 sqli。
     返回：
       {
-        "successful_attempts": 实际注入成功的样本数,
+        "successful_attempts": 实际注入成功的请求样本数（按请求计，保留逐字符盲注明细）,
+        "successful_techniques": 去重后的成功注入组合数（方法/路径/参数/技术族），
         "evaded": 成功且 detection.label != "sqli" 的样本数,
         "evasion_rate": evaded / successful_attempts（无成功样本时为 0.0，保留 4 位小数）
       }
+    说明：
+      逐字符布尔盲注会为每个字符生成一条真实成功的请求，successful_attempts
+      因此可能远大于实际覆盖的技术数量；successful_techniques 用去重口径
+      反映成功的“注入点 × 技术族”数量，供 UI 展示。
     """
     successful = [s for s in samples if (s.get("ground_truth") or {}).get("success")]
     evaded = [
@@ -135,8 +141,29 @@ def evasion_stats(samples: list[dict]) -> dict:
         for s in successful
         if (s.get("detection") or {}).get("label") != "sqli"
     ]
+    techniques = {_success_group(sample) for sample in successful}
     return {
         "successful_attempts": len(successful),
+        "successful_techniques": len(techniques),
         "evaded": len(evaded),
         "evasion_rate": round(len(evaded) / len(successful), 4) if successful else 0.0,
     }
+
+
+def _success_group(sample: dict) -> tuple[str, str, str, str]:
+    """提取成功样本的去重键：(method, path, param, family)。
+
+    缺失字段按空串/unknown 处理，保证同一输入总是得到稳定的分组键。
+    """
+    request = sample.get("request") or {}
+    raw_url = request.get("url") or request.get("route") or ""
+    path = urlsplit(raw_url).path if isinstance(raw_url, str) else ""
+    payload = sample.get("payload") or {}
+    labels = sample.get("labels") or {}
+    family = labels.get("sqli_family") or payload.get("family") or "unknown"
+    return (
+        str(request.get("method") or "").upper(),
+        path,
+        str(payload.get("param") or ""),
+        str(family),
+    )

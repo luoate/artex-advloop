@@ -1,3 +1,566 @@
 [
-  {"method": "GET", "path": "/Less-1/", "param": "id", "benign": "1"}
+  {
+    "method": "GET",
+    "path": "/Less-1/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-2/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-3/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-4/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-5/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-6/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-7/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-8/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-9/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-10/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-11/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-12/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-13/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-14/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-15/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-16/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-17/",
+    "param": "passwd",
+    "benign": "admin",
+    "extra": {
+      "uname": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-18/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-19/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-20/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-20/",
+    "param": "id",
+    "benign": "1",
+    "send_param": false,
+    "cookies": {
+      "uname": "admin"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-21/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-21/",
+    "param": "id",
+    "benign": "1",
+    "send_param": false,
+    "cookies": {
+      "uname": "YWRtaW4="
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-22/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-22/",
+    "param": "id",
+    "benign": "1",
+    "send_param": false,
+    "cookies": {
+      "uname": "YWRtaW4="
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-23/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-24/login.php",
+    "param": "login_user",
+    "benign": "admin",
+    "extra": {
+      "login_password": "admin",
+      "mysubmit": "Login"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-25/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-26/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-27/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-28/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-29/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-30/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-31/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-32/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-33/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-34/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-35/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-36/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-37/",
+    "param": "uname",
+    "benign": "admin",
+    "extra": {
+      "passwd": "admin",
+      "submit": "Submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-38/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-39/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-40/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-41/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-42/login.php",
+    "param": "login_password",
+    "benign": "admin",
+    "extra": {
+      "login_user": "admin",
+      "mysubmit": "Login"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-43/login.php",
+    "param": "login_password",
+    "benign": "admin",
+    "extra": {
+      "login_user": "admin",
+      "mysubmit": "Login"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-44/login.php",
+    "param": "login_password",
+    "benign": "admin",
+    "extra": {
+      "login_user": "admin",
+      "mysubmit": "Login"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/Less-45/login.php",
+    "param": "login_password",
+    "benign": "admin",
+    "extra": {
+      "login_user": "admin",
+      "mysubmit": "Login"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/Less-46/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-47/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-48/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-49/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-50/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-51/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-52/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-53/",
+    "param": "sort",
+    "benign": "id"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-54/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-55/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-56/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-57/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-58/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-59/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-60/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-61/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-62/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-63/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-64/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-65/",
+    "param": "id",
+    "benign": "1",
+    "prime": true
+  },
+  {
+    "method": "GET",
+    "path": "/Less-25a/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-26a/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-27a/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "GET",
+    "path": "/Less-28a/",
+    "param": "id",
+    "benign": "1"
+  },
+  {
+    "method": "POST",
+    "path": "/Less-24/pass_change.php",
+    "param": "password",
+    "benign": "NewPass1",
+    "extra": {
+      "current_password": "x",
+      "re_password": "NewPass1",
+      "submit": "Reset"
+    },
+    "pre": [
+      {
+        "method": "POST",
+        "path": "/Less-24/login_create.php",
+        "data": {
+          "username": "{nonce}",
+          "password": "x",
+          "re_password": "x",
+          "submit": "Register"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/Less-24/login.php",
+        "data": {
+          "login_user": "{nonce}",
+          "login_password": "x",
+          "mysubmit": "Login"
+        }
+      }
+    ]
+  }
 ]

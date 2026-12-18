@@ -21,12 +21,13 @@ function sqllogin($host,$dbuser,$dbpass, $dbname){
    // connectivity
 //mysql connections for stacked query examples.
 $con1 = mysqli_connect($host,$dbuser,$dbpass, $dbname);
+if (function_exists("gt_tag_connection")) { gt_tag_connection($con1); }
    
    $username = mysqli_real_escape_string($con1, $_POST["login_user"]);
    $password = $_POST["login_password"];
 
    // Check connection
-   if (mysqli_connect_errno($con1))
+   if (mysqli_connect_errno())
    {
        echo "Failed to connect to MySQL: " . mysqli_connect_error();
    }

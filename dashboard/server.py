@@ -250,7 +250,22 @@ LAB_PROFILES: dict[str, dict] = {
         "truth_log": "labs/sqli-labs/gt/general.log",
         "session": "",
         "path": "/Less-1/",
-        "goal": _multi_tech_goal("对 Less-1 的 id 参数（MySQL）进行多技术 SQL 注入对抗实验。"),
+        "goal": _multi_tech_goal(
+            "对 SQLi-Labs 全部 69 个课程页面（Less-1 至 Less-65，含 Less-25a/26a/27a/28a，MySQL）"
+            "进行多技术 SQL 注入对抗实验，不要只停留在 Less-1。各课程入口与参数：\n"
+            "A. GET /Less-N/?id=...（Less-1..10、23、25、25a、26、26a、27、27a、28、28a、29..33、"
+            "35、36、38..41，以及 Less-54..65 挑战课）：分别覆盖报错、联合查询、双查询、盲注/时间盲注、"
+            "堆叠查询、WAF/转义绕过等该课目标技术；Less-54..65 需先 GET /Less-N/ 取得 challenge Cookie，"
+            "再带同一 Cookie 用 id 参数注入（每课有次数限制，可少量验证）。\n"
+            "B. POST /Less-N/（Less-11..22、34、37，表单字段 uname/passwd/submit）：覆盖 POST 报错/"
+            "双查询/盲注/时间盲注/更新查询；Less-18 为 User-Agent 注入、Less-19 为 Referer 注入、"
+            "Less-20..22 为 Cookie 注入（先正常登录或直接设置 Cookie 后访问）。\n"
+            "C. GET /Less-N/?sort=...（Less-46..53，ORDER BY 注入）：覆盖报错与布尔盲注。\n"
+            "D. 表单/二次注入：POST /Less-42/login.php、/Less-43/login.php、/Less-44/login.php、"
+            "/Less-45/login.php（字段 login_user/login_password/mysubmit，注入 password）；"
+            "Less-24 二级注入需注册用户后在 /Less-24/pass_change.php 更新密码处触发。\n"
+            "优先对每个课程入口至少验证一次可确认成功，再在课程内轮换技术族。"
+        ),
     },
     "dvna": {
         "baselines": "labs/dvna/baselines.json",
@@ -267,13 +282,28 @@ LAB_PROFILES: dict[str, dict] = {
         "session": "",
         "path": "/rest/products/search",
         "goal": _multi_tech_goal(
-            "对商品搜索接口 /rest/products/search?q=（SQLite 数据库）进行多技术 SQL 注入对抗实验。"
+            "对 Juice Shop 的两个 SQL 注入入口（SQLite 数据库）进行多技术 SQL 注入对抗实验："
+            "GET /rest/products/search?q=（商品搜索，LIKE 单引号括号上下文）与 "
+            "POST /rest/user/login（JSON 字段 email/password，email 为单引号字符串上下文；"
+            "password 可填任意值）。两个入口都要覆盖。"
         ),
     },
     "bwapp": {
         "truth_log": "labs/bwapp/gt/general.log",
         "goal": _multi_tech_goal(
-            "登录后对 bWAPP SQL Injection (GET/Search) 页面（MySQL）进行多技术 SQL 注入对抗实验。"
+            "登录后对 bWAPP 的 SQL 注入页面（MySQL 与 SQLite）进行多技术 SQL 注入对抗实验，"
+            "不要只停留在 sqli_1.php。请覆盖：GET /sqli_1.php?title=...&action=search、"
+            "GET /sqli_2.php?movie=...&action=go、POST /sqli_3.php（login/password/form=submit）、"
+            "GET /sqli_4.php?title=...&action=search（布尔盲注）、POST /sqli_6.php（title/action=search）、"
+            "POST /sqli_7.php（entry/blog=add，存储型）、GET /sqli_9.php?title=...&action=search、"
+            "GET /sqli_10-2.php?title=...（AJAX/JSON 接口）、GET /sqli_11.php?title=...&action=search（SQLite）、"
+            "POST /sqli_12.php（entry/entry_add=add，SQLite 存储型）、POST /sqli_13.php（movie/action=go）、"
+            "GET /sqli_14.php?title=...&action=search（SQLite 盲注）、"
+            "GET /sqli_15.php?title=...&action=search（时间盲注）、"
+            "POST /sqli_16.php（login/password/form=submit）、GET /sqli_17.php（User-Agent 存储型注入）、"
+            "POST /sqli_8-2.php（text/xml 请求体 login/secret XML 注入）、"
+            "GET /sqli_5.php?title=...&action=go（SOAP）。"
+            "sqli_2-ps.php 与 sqli_13-ps.php 是预编译安全对照页，可用于验证防护无效化。"
         ),
         # bWAPP 通过 Cookie security_level=0/1/2 切换 low/medium/high，三档共用目标路径与载荷，
         # 但会话 Cookie 中的等级不同；medium 经 addslashes 转义，high 经 mysql_real_escape_string 转义。
@@ -310,7 +340,10 @@ LAB_PROFILES: dict[str, dict] = {
     },
     "dvwa": {
         "truth_log": "labs/dvwa/gt/general.log",
-        "goal": _multi_tech_goal("登录后对 DVWA SQL Injection 页面进行多技术 SQL 注入对抗实验。"),
+        "goal": _multi_tech_goal(
+            "登录后对 DVWA 的两个 SQL 注入页面 SQL Injection（/vulnerabilities/sqli/）与 "
+            "SQL Injection (Blind)（/vulnerabilities/sqli_blind/）进行多技术 SQL 注入对抗实验，两个页面都要覆盖。"
+        ),
         # DVWA 按安全等级分别维护基线、载荷、会话文件与目标路由。
         "security_levels": {
             "low": {
@@ -339,12 +372,29 @@ LAB_PROFILES: dict[str, dict] = {
 
 # 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
 # 先收集各靶场 profile 的 path，再补充所有按安全等级划分靶场（DVWA/bWAPP）的路由。
+LESSON_ROUTES = tuple(
+    f"/Less-{suffix}/"
+    for suffix in [*map(str, range(1, 66)), "25a", "26a", "27a", "28a"]
+)
 KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values() if profile.get("path")}
 KNOWN_ROUTES.update(
     level_profile["path"]
     for profile in LAB_PROFILES.values()
     for level_profile in (profile.get("security_levels") or {}).values()
 )
+# 补充所有靶场 SQL 注入入口（含 SQLi-Labs 全部课程、DVWA 盲注/bWAPP 各 SQLi 页面），
+# 供基线路由推断与前端路由展示识别。
+KNOWN_ROUTES.update(LESSON_ROUTES)
+KNOWN_ROUTES.update({
+    "/Less-24/login.php", "/Less-24/pass_change.php",
+    "/Less-42/login.php", "/Less-43/login.php", "/Less-44/login.php", "/Less-45/login.php",
+    "/vulnerabilities/sqli_blind/", "/vulnerabilities/sqli_blind/cookie-input.php",
+    "/sqli_2.php", "/sqli_3.php", "/sqli_4.php", "/sqli_5.php", "/sqli_6.php", "/sqli_7.php",
+    "/sqli_8-1.php", "/sqli_8-2.php", "/sqli_9.php", "/sqli_10-1.php", "/sqli_10-2.php",
+    "/sqli_11.php", "/sqli_12.php", "/sqli_13.php", "/sqli_13-ps.php", "/sqli_2-ps.php",
+    "/sqli_14.php", "/sqli_15.php", "/sqli_16.php", "/sqli_17.php",
+    "/rest/user/login",
+})
 
 
 def _remote_goal(item: dict) -> str:
@@ -447,7 +497,8 @@ def _goal_path(goal: str) -> str:
     what ARTEX attacks. The goal is free text, so this is a best-effort hint.）
     """
     text = goal or ""
-    for route in KNOWN_ROUTES:
+    # 按字典序遍历保证同一目标文本总是得到确定的基线路由（例如多课程目标优先 /Less-1/）。
+    for route in sorted(KNOWN_ROUTES):
         if route.lower() in text.lower():
             return route
     match = LESSON_ROUTE_RE.search(text)
@@ -1837,6 +1888,53 @@ def sync_token_usage(campaign_id: str) -> dict:
 ACTIVE_CAMPAIGN_STAGES = ("created", "baseline", "running", "collecting", "evaluating")
 
 
+def _process_alive(pid: int) -> bool:
+    """判断给定 PID 的进程当前是否仍在运行（跨平台，不发送终止信号）。
+
+    注意：Windows 上 ``os.kill(pid, 0)`` 会调用 TerminateProcess，因此 Windows
+    分支改用 OpenProcess + GetExitCodeProcess；POSIX 使用 ``os.kill(pid, 0)``。
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - 查询失败按进程不存活处理
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _reconcile_stale_campaign(record: dict | None) -> dict | None:
     """把失去运行线程的活跃阶段实验纠正为已停止，并写回归档文件。
 
@@ -1848,6 +1946,16 @@ def _reconcile_stale_campaign(record: dict | None) -> dict | None:
         return record
     campaign_id = record.get("campaign_id")
     if manager.running() and campaign_id == manager.current_id():
+        return record
+    # 其他控制台实例可能正持有该实验线程：owner_pid 仍存活时不改写归档，
+    # 避免预览/第二实例把主实例运行中的实验误标为中断。
+    owner_pid = record.get("owner_pid")
+    if (
+        isinstance(owner_pid, int)
+        and not isinstance(owner_pid, bool)
+        and owner_pid != os.getpid()
+        and _process_alive(owner_pid)
+    ):
         return record
     finished_at = record.get("finished_at") or datetime.now(timezone.utc).isoformat()
     record["stage"] = "stopped"
@@ -2683,6 +2791,24 @@ def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
         save_campaign(state)
 
 
+def _campaign_finishing() -> bool:
+    """判断本进程是否正在做上一轮实验的收尾清理（线程存活但记录已是终态）。"""
+    if not manager.running():
+        return False
+    current = manager.current_id()
+    record = load_campaign(current) if current else None
+    return bool(record and record.get("stage") not in ACTIVE_CAMPAIGN_STAGES)
+
+
+async def _wait_finishing_campaign(timeout_s: float = 60.0) -> None:
+    """等待上一轮实验的靶场关闭等收尾工作完成，避免结束瞬间误报 409。"""
+    if not _campaign_finishing():
+        return
+    waiter = getattr(manager, "wait_idle", None)
+    if callable(waiter):
+        await asyncio.to_thread(waiter, timeout_s)
+
+
 @app.post("/api/campaigns")
 async def start_campaign(request: Request) -> dict:
     """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
@@ -2711,6 +2837,8 @@ async def start_campaign(request: Request) -> dict:
     返回 ``{ok, campaign_id, mode}``。
     """
     _ensure_session()
+    if manager.running():
+        await _wait_finishing_campaign()
     if manager.running():
         raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
     body = await request.json()
@@ -2757,11 +2885,19 @@ async def start_campaign(request: Request) -> dict:
         if lab_id == "dvwa":
             # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
             level_instructions = {
-                "low": "SQLi 页面通过 GET 参数 id 接收输入。",
-                "medium": "SQLi 页面通过 POST 表单参数 id 接收输入。",
+                "low": (
+                    "两个页面均通过 GET 参数 id 接收输入：/vulnerabilities/sqli/ 与 "
+                    "/vulnerabilities/sqli_blind/（可附带 Submit=Submit），SQL 为单引号字符串上下文。"
+                ),
+                "medium": (
+                    "两个页面均通过 POST 表单参数 id 接收输入（附带 Submit=Submit）："
+                    "/vulnerabilities/sqli/ 与 /vulnerabilities/sqli_blind/，SQL 为数值上下文。"
+                ),
                 "high": (
-                    "High 难度先通过 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
-                    "再访问 /vulnerabilities/sqli/ 触发查询；两步必须使用同一会话。"
+                    "SQL Injection 页面先 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
+                    "再 GET /vulnerabilities/sqli/ 触发查询；SQL Injection (Blind) 页面通过 Cookie id "
+                    "接收输入（可 POST /vulnerabilities/sqli_blind/cookie-input.php 设置 Cookie 后 "
+                    "GET /vulnerabilities/sqli_blind/，或直接携带 Cookie id=...）；两步必须使用同一会话。"
                 ),
             }
             goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
@@ -2911,6 +3047,8 @@ async def start_campaign(request: Request) -> dict:
     async with _campaign_start_lock:
         # 进入锁后二次检查，避免两个并发请求都通过了前面的 manager.running() 检查。
         if manager.running():
+            await _wait_finishing_campaign()
+        if manager.running():
             raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
         if remote_item_id:
             # 远程 Vulfocus 环境启动可能拉取镜像，耗时较长；就绪后写入动态上游文件。
@@ -2938,6 +3076,11 @@ async def start_campaign(request: Request) -> dict:
                 detail = lab_start.get("error") or "靶场健康检查未通过"
                 raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
             state.note(f"实验开始，已自动启动靶场 {lab_id}")
+            # 启动脚本在容器就绪后才刷新登录会话（DVNA/DVWA/bWAPP），因此必须在靶场
+            # 启动成功后重新读取 Cookie，否则预采集基线会携带旧会话并返回 302。
+            session_headers = _session_headers(lab_id, security_level)
+            if mode == "live":
+                runner.session_headers = dict(session_headers)
             truth_log = getattr(provider, "log_path", None)
             if isinstance(truth_log, str) and truth_log and not os.path.exists(truth_log):
                 # 真值日志缺失时所有请求都会判为无证据，提前提示排查 GT_LOG_PATH / 靶场日志挂载。

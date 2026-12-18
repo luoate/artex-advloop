@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import uuid
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
@@ -107,6 +108,11 @@ def capture_baseline(
     extra_params: dict[str, str] | None = None,
     follow_up: dict | None = None,
     json_body: bool = False,
+    cookies: dict[str, str] | None = None,
+    send_param: bool = True,
+    prime: bool = False,
+    raw_body: str | None = None,
+    pre: list[dict] | None = None,
 ) -> dict:
     """向目标接口发送一次正常请求，让真值提供器学习该接口的正常 SQL 形态。
 
@@ -122,6 +128,16 @@ def capture_baseline(
                      其耗时会计入 baseline 的观察到总耗时。
       json_body    : 为 True 时把参数以 JSON body 发送（如 Vulnado 的 /login）；
                      否则 POST 以 form 表单发送（DVNA 的登录与搜索接口依赖表单）。
+      cookies      : 额外附加到 Cookie 头的键值（如 DVWA blind high 的 id Cookie）。
+      send_param   : 为 False 时不把 param=benign 放入 query/body，仅发送 extra_params；
+                     适用于输入只来自 Cookie/Header 的接口。
+      prime        : 为 True 时先用同一 Client 发一次不带参数的 GET（同一路径），
+                     让靶场下发 Cookie（如 SQLi-Labs 挑战课的 challenge Cookie）后再发正式请求。
+      raw_body     : 非空的原始请求体字符串（如 bWAPP sqli_8-2 的 XML），设置后以
+                     application/xml 原样发送，忽略 params 的 body 序列化。
+      pre          : 主请求之前的准备请求列表 [{method, path, data, json?}]，复用同一
+                     Client 保留 Cookie 会话（如 SQLi-Labs Less-24 的注册→登录→改密
+                     二次注入链）；data 字符串值支持 {nonce} 占位符。
     返回：
       {
         "key"             : endpoint_key 结果，用于后续样本匹配；
@@ -143,31 +159,62 @@ def capture_baseline(
     # 专用控制器 user-agent 避免基线请求被模型检测器当成扫描器/客户端
     # （httpx 默认 UA 曾被判为 SQLi）；与回放 harness 的显式 UA 风格保持一致。
     headers = {"host": f"{lab_id}.lab.local", "user-agent": "artex-baseline", **(extra_headers or {})}
-    params = {param: benign, **(extra_params or {})}
+    if cookies:
+        # 合并 Cookie 头：保留会话 Cookie，并追加本次规格指定的 Cookie（不区分头名大小写）。
+        cookie_key = next((key for key in headers if key.lower() == "cookie"), None)
+        parts = [headers[cookie_key]] if cookie_key and headers[cookie_key] else []
+        parts.extend(f"{name}={value}" for name, value in cookies.items())
+        merged = "; ".join(parts)
+        if cookie_key:
+            headers[cookie_key] = merged
+        else:
+            headers["Cookie"] = merged
+    params = ({param: benign} if send_param else {})
+    params.update(extra_params or {})
+    # Less-24 username 列限制 20 字符：nonce 与准备请求模板中的载荷拼接后不能超长。
+    nonce = uuid.uuid4().hex[:5]
+    request_id = ""
+    observed_ms = 0.0
+    follow_up_status = None
     with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
+        for step in pre or []:
+            step_data = {
+                key: (value.replace("{nonce}", nonce) if isinstance(value, str) else value)
+                for key, value in (step.get("data") or {}).items()
+            }
+            step_method = (step.get("method") or "POST").upper()
+            step_url = gateway_url.rstrip("/") + (step.get("path") or "/")
+            if step.get("json"):
+                client.request(step_method, step_url, json=step_data)
+            else:
+                client.request(step_method, step_url, data=step_data)
+        if prime:
+            # 先访问同一路径获取靶场下发的会话/Cookie，再发送带参数的基线请求。
+            client.request("GET", url)
         if method.upper() == "GET":
             # GET：参数放在查询串中。
             response = client.request(method, url, params=params)
+        elif raw_body is not None:
+            # 原始请求体（XML 等）：按文本原样发送。
+            response = client.request(method, url, content=raw_body, headers={"content-type": "application/xml"})
         elif json_body:
             # POST/PUT 等 + JSON body：把同一组字段序列化为 JSON。
             response = client.request(method, url, json=params)
         else:
             # 其余情况按 application/x-www-form-urlencoded 表单发送。
             response = client.request(method, url, data=params)
-    request_id = response.headers.get("x-gt-request-id", "")
-    observed_ms = response.elapsed.total_seconds() * 1000
-    follow_up_status = None
-    if follow_up:
-        # 某些靶场（如需要先登录或跳转）要求先发一个后续请求才能产生可观测 SQL；
-        # 这里只发送并累加耗时，返回状态码供调试。
-        follow_method = (follow_up.get("method") or "GET").upper()
-        follow_path = follow_up.get("path") or "/"
-        follow_url = gateway_url.rstrip("/") + follow_path
-        follow_params = follow_up.get("params") or None
-        with httpx.Client(timeout=30.0, trust_env=False, headers=headers) as client:
+        request_id = response.headers.get("x-gt-request-id", "")
+        observed_ms = response.elapsed.total_seconds() * 1000
+        if follow_up:
+            # 某些靶场（如需要先登录或跳转）要求先发一个后续请求才能产生可观测 SQL；
+            # 复用同一 Client 以保留 Set-Cookie 会话，并累加耗时供真值判定。
+            follow_method = (follow_up.get("method") or "GET").upper()
+            follow_path = follow_up.get("path") or "/"
+            follow_url = gateway_url.rstrip("/") + follow_path
+            follow_params = follow_up.get("params") or None
             follow_response = client.request(follow_method, follow_url, params=follow_params)
-        follow_up_status = follow_response.status_code
-        observed_ms += follow_response.elapsed.total_seconds() * 1000
+            follow_up_status = follow_response.status_code
+            observed_ms += follow_response.elapsed.total_seconds() * 1000
     key = endpoint_key(lab_id, method, path, [param, *(extra_params or {}).keys()])
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
     return {

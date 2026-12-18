@@ -68,6 +68,8 @@ class CampaignState:
       config           : 发起 campaign 时的配置快照。
       error            : 失败时的错误信息；成功为空。
       log              : 最近 200 条带时间戳的进度/错误日志。
+      owner_pid        : 启动并持有该实验线程的控制台进程 PID；供跨进程陈旧实验
+                         对账判断实验是否仍在运行，0 表示未知（旧归档）。
     """
     campaign_id: str
     mode: str                      # "live"（实时）| "simulated"（模拟）
@@ -91,6 +93,7 @@ class CampaignState:
     config: dict = field(default_factory=dict)
     error: str = ""
     log: list = field(default_factory=list)
+    owner_pid: int = 0
 
     def note(self, message: str) -> None:
         """追加一条带 UTC 时间戳的日志，并仅保留最近 200 条以限制状态文件大小。
@@ -586,6 +589,11 @@ class CampaignRunner:
                     extra_params=spec.get("extra"),
                     follow_up=spec.get("follow_up"),
                     json_body=bool(spec.get("json")),
+                    cookies=spec.get("cookies"),
+                    send_param=spec.get("send_param", True),
+                    prime=bool(spec.get("prime")),
+                    raw_body=spec.get("raw_body"),
+                    pre=spec.get("pre"),
                 )
                 state.baselines.append(result)
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
@@ -949,6 +957,11 @@ def run_simulated_campaign(
                 extra_params=spec.get("extra"),
                 follow_up=spec.get("follow_up"),
                 json_body=bool(spec.get("json")),
+                cookies=spec.get("cookies"),
+                send_param=spec.get("send_param", True),
+                prime=bool(spec.get("prime")),
+                raw_body=spec.get("raw_body"),
+                pre=spec.get("pre"),
             )
             state.baselines.append(result)
         save_campaign(state)
@@ -983,7 +996,7 @@ def run_simulated_campaign(
         samples = []
         for sample in replay_samples:
             latency = (sample.response or {}).get("duration_ms")
-            key = endpoint_key(lab_id, sample.request.get("method", "GET"), _path_of(sample), [sample.payload.get("param") or "id"])
+            key = _sample_endpoint_key(lab_id, sample)
             row = asdict(sample)
             blocked = _blocked_response(row)
             if blocked:
@@ -1035,6 +1048,32 @@ def _path_of(sample) -> str:
     return urlparse(sample.request.get("url", "")).path
 
 
+def _sample_endpoint_key(lab_id: str, sample) -> str:
+    """为回放样本计算与实时模式 _key 一致的 endpoint 身份键。
+
+    实时模式按 URL query 键与 body-form/body-json 字段名建键；回放样本同样需要
+    从 URL 查询串、payload.extra 与 body 注入位置推导字段名，否则带头部/表单/
+    Cookie 附加字段的基线无法与样本匹配。
+    """
+    from urllib.parse import parse_qsl, urlparse
+
+    request = sample.request or {}
+    method = request.get("method", "GET")
+    parsed = urlparse(request.get("url", ""))
+    names = [name for name, _ in parse_qsl(parsed.query, keep_blank_values=True)]
+    payload = sample.payload or {}
+    location = payload.get("location") or "query"
+    extra = payload.get("extra") or {}
+    param = payload.get("param") or "id"
+    if location in ("body-form", "body-json", "xml"):
+        names.extend(extra.keys())
+        names.append(param)
+    elif location in ("header", "cookie") and method.upper() != "GET":
+        names.extend(extra.keys())
+    names = sorted({name for name in names if name}) or ["id"]
+    return endpoint_key(lab_id, method, _path_of(sample), names)
+
+
 class CampaignManager:
     """持有唯一的运行中 campaign 线程，供 dashboard 启动/停止。"""
 
@@ -1054,6 +1093,19 @@ class CampaignManager:
         """返回当前/最近启动的 campaign id（加锁读取）。"""
         with self._lock:
             return self._current
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """等待后台 campaign 线程（含实验结束后的靶场收尾清理）退出。
+
+        返回 True 表示当前没有存活线程；False 表示等待超时后线程仍在运行。
+        不会 join 当前线程自身（避免自锁）。
+        """
+        with self._lock:
+            thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
 
     @property
     def stop_event(self) -> threading.Event:
@@ -1081,6 +1133,7 @@ class CampaignManager:
                 raise RuntimeError("已有 campaign 在运行")
             # 每轮使用全新的停止事件，避免上一轮遗留的 set 状态影响新任务。
             self._stop = threading.Event()
+            state.owner_pid = os.getpid()
             save_campaign(state)
             self._current = state.campaign_id
 

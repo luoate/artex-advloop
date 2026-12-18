@@ -1,3 +1,20 @@
 [
-  {"method": "GET", "path": "/vulnerabilities/sqli/", "param": "id", "benign": "1", "extra": {"Submit": "Submit"}}
+ {
+  "method": "GET",
+  "path": "/vulnerabilities/sqli/",
+  "param": "id",
+  "benign": "1",
+  "extra": {
+   "Submit": "Submit"
+  }
+ },
+ {
+  "method": "GET",
+  "path": "/vulnerabilities/sqli_blind/",
+  "param": "id",
+  "benign": "1",
+  "extra": {
+   "Submit": "Submit"
+  }
+ }
 ]

@@ -1,12 +1,22 @@
 [
-  {
-    "method": "POST",
-    "path": "/vulnerabilities/sqli/session-input.php",
-    "param": "id",
-    "benign": "1",
-    "follow_up": {
-      "method": "GET",
-      "path": "/vulnerabilities/sqli/"
-    }
+ {
+  "method": "POST",
+  "path": "/vulnerabilities/sqli/session-input.php",
+  "param": "id",
+  "benign": "1",
+  "follow_up": {
+   "method": "GET",
+   "path": "/vulnerabilities/sqli/"
   }
+ },
+ {
+  "method": "GET",
+  "path": "/vulnerabilities/sqli_blind/",
+  "param": "id",
+  "benign": "1",
+  "send_param": false,
+  "cookies": {
+   "id": "1"
+  }
+ }
 ]

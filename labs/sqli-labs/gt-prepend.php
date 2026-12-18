@@ -27,7 +27,7 @@
 $GLOBALS['__gt_mysqli'] = null;
 $GLOBALS['__gt_last_result'] = null;
 $GLOBALS['__gt_last_error'] = '';
-$GLOBALS['__gt_tagged'] = null;
+$GLOBALS['__gt_tagged'] = array();
 
 // 兼容旧常量名：将已移除的 MYSQL_* 常量映射到 mysqli 的 MYSQLI_* 常量。
 // 仅在常量未定义时定义，避免重复加载时产生警告。
@@ -46,12 +46,20 @@ function gt_tag_connection($link) {
     if ($rid === '' || !($link instanceof mysqli)) {
         return;
     }
-    if ($GLOBALS['__gt_tagged'] === $rid) {
+    $key = spl_object_id($link);
+    if (($GLOBALS['__gt_tagged'][$key] ?? null) === $rid) {
         return;
     }
     $safe = $link->real_escape_string(preg_replace('/[^A-Za-z0-9._-]/', '', $rid));
     @$link->query("SET @gt_req='" . $safe . "'");
-    $GLOBALS['__gt_tagged'] = $rid;
+    $GLOBALS['__gt_tagged'][$key] = $rid;
+}
+
+// PHP 8 移除了 get_magic_quotes_gpc()；SQLi-Labs 的 check_input 会调用它，恒返回 false。
+if (!function_exists('get_magic_quotes_gpc')) {
+    function get_magic_quotes_gpc() {
+        return false;
+    }
 }
 
 // 兼容 mysql_connect()：
