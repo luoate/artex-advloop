@@ -73,9 +73,11 @@ flowchart LR
 | --- | --- | --- |
 | ARTEX | `http://127.0.0.1:8787` | 攻击框架，首次访问需在 `/setup` 设置管理员密码 |
 | 检测网关 | `http://127.0.0.1:8080`–`8086` | 8080–8085 对应六个本地靶场，8086 为远程靶场动态上游 |
-| 控制台 | `http://127.0.0.1:8090` | FastAPI + 静态前端 |
+| 控制台 | `http://127.0.0.1:8090` | FastAPI + 静态前端；`.env` 设置 `CONSOLE_HOST=0.0.0.0` 后可通过局域网访问 |
 | 本地模型服务 | `http://127.0.0.1:8091` | 可选，仅在使用本地模型检测器时启动 |
 | 靶场入口 | `http://127.0.0.1:18080`–`18085` | 只绑定本机回环，供浏览器或网关访问 |
+
+控制台默认只监听本机回环。需要从局域网访问时，在 `.env` 中设置 `CONSOLE_HOST=0.0.0.0`（`.env.example` 默认已开启），重启控制台或统一 Compose 栈后通过 `http://<本机局域网IP>:8090` 访问；Docker Compose 的宿主端口绑定同样读取该变量。Windows 还需在防火墙中放行 8090/TCP 入站。检测网关（8080–8086）与 ARTEX（8787）本身监听所有网卡；控制台、网关和 ARTEX 没有统一的访问隔离，请仅在可信局域网中开放。
 
 ### 本地靶场
 
@@ -494,8 +496,7 @@ artex-loop pipeline \
 | `ARTEX_CREDENTIALS` | `~/.artex-advloop/credentials.json` | 自动登录凭据文件路径 |
 | `ARTEX_TARGET` | 自动探测 | 覆盖下发给 ARTEX 沙箱的网关主机地址 |
 | `GATEWAY_URL` | `http://127.0.0.1:8080` | 默认检测网关地址 |
-| `GATEWAY_MODE` | `block` | 网关动作模式：`observe` / `block` |
-| `CONSOLE_HOST` / `CONSOLE_PORT` | `127.0.0.1` / `8090` | 控制台监听地址与端口 |
+| `CONSOLE_HOST` / `CONSOLE_PORT` | `127.0.0.1` / `8090` | 控制台监听地址与端口；`0.0.0.0` 允许局域网访问（`.env.example` 默认） |
 | `ADVLOOP_WSL_DISTRO` | `DockerEngine` | Windows 下运行 Docker 的 WSL 发行版 |
 | `ADVLOOP_ENV_FILE` | `<root>/.env` | 自定义 `.env` 路径 |
 | `VULFOCUS_URL` | 空 | Vulfocus 管理服务地址，配置后启用远程靶场 |

@@ -46,6 +46,14 @@ def test_root_compose_defines_core_services_and_network():
     assert "advloop" in data["services"]["dashboard"]["networks"]
 
 
+def test_dashboard_port_binding_respects_console_host():
+    """dashboard 宿主端口绑定由 CONSOLE_HOST 控制，0.0.0.0 时允许局域网访问。"""
+    data = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    dashboard = data["services"]["dashboard"]
+    assert dashboard["ports"] == ["${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090"]
+    assert dashboard["environment"]["CONSOLE_HOST"] == "0.0.0.0"
+
+
 def test_all_labs_join_advloop_network_with_alias():
     """六个靶场的 ingress 服务都接入外部网络 advloop 并声明服务别名。"""
     for lab_id, alias in LAB_ALIASES.items():

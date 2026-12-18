@@ -88,7 +88,8 @@ services:
       # 供控制台重启 gateway 容器（仅挂载在 dashboard 容器中）。
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
     ports:
-      - "127.0.0.1:${CONSOLE_PORT:-8090}:8090"
+      # 控制台宿主绑定地址由 CONSOLE_HOST 控制：默认仅本机，设为 0.0.0.0 允许局域网访问。
+      - "${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090"
     networks:
       - advloop
     depends_on:
