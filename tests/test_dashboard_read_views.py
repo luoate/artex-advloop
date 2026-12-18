@@ -1,14 +1,11 @@
 # 测试模块：Dashboard 只读视图接口（dashboard.server / dashboard.read_views）
 # 测试目标：
-#   1. /api/campaigns/{cid}/trace：合并样本归档与原始请求记录，生成 trace 列表，
-#      保留 payload 摘要，同时脱敏 URL query、cookie、原始响应体等敏感内容；
-#   2. /api/evaluation-reports：缺少文本报告时仍返回请求报告，recall 为 None 时正确透传；
-#   3. 任务概览与 token 快照：使用归档战役身份，token 使用统计需先认证并持久化快照，
+#   1. /api/evaluation-reports：缺少文本报告时仍返回请求报告，recall 为 None 时正确透传；
+#   2. 任务概览与 token 快照：使用归档战役身份，token 使用统计需先认证并持久化快照，
 #      对非本任务的原生任务应返回 409 拒绝；
-#   4. sample_summary 对网关拦截/转发动作的判定；
-#   5. filter_sample_rows 对 evaded/blocked/all + 搜索词等筛选与计数；
-#   6. /api/artex/stats 按需附加 task_detail，详情失败时保留基础统计；
-#   7. _truth_provider 按靶场解析各自 general.log，并支持 GT_LOG_PATH 环境变量覆盖。
+#   3. sample_summary 对网关拦截/转发动作的判定；
+#   4. /api/artex/stats 按需附加 task_detail，详情失败时保留基础统计；
+#   5. _truth_provider 按靶场解析各自 general.log，并支持 GT_LOG_PATH 环境变量覆盖。
 from __future__ import annotations
 
 import base64
@@ -19,102 +16,7 @@ from fastapi.testclient import TestClient
 
 from artex_adapter.client import ArtexClient
 from dashboard import server
-from dashboard.read_views import filter_sample_rows, sample_summary
-
-
-def test_trace_joins_response_and_redacts_raw_records(tmp_path, monkeypatch):
-    """测试 trace 接口合并归档样本与原始请求记录，并完整脱敏敏感字段。
-
-    构造：
-      - 归档样本包含 forwarded/blocked/missing 三条记录，请求 URL 带 token=query-secret、
-        headers 带 cookie=session-secret，检测命中为 private；
-      - 原始请求记录中 forwarded 带私有查询/请求体/响应体，blocked 标记 blocked=True，
-        missing 属于其他战役 c-other（不应出现在结果中）；
-      - 通过 monkeypatch 隔离 ROOT、load_campaign 与 GATEWAY_RECORD 路径。
-    预期：
-      - forwarded 合并出 gateway_action=forwarded、server_status=200、route、labels 与
-        payload_summary（位置含 query 与 body-json、参数 q、规则命中等）；
-      - blocked 的 gateway_action=blocked、route="/"、server_status=None；
-      - 归档中缺失的请求 gateway_action=unknown、route=None；
-      - route 过滤返回所有路由（含 unavailable）且只包含 blocked 行；
-      - 响应文本含 payload 但不含任何 secret 字样；缺失战役返回 404。
-    """
-    campaign = {"campaign_id": "c-test", "task_id": "task-example", "task_status": "done"}
-    # 隔离根目录与战役加载，指定原始记录文件名
-    monkeypatch.setattr(server, "ROOT", tmp_path)
-    monkeypatch.setattr(server, "load_campaign", lambda _: campaign)
-    monkeypatch.setattr(server, "GATEWAY_RECORD", "requests.jsonl")
-    samples_dir = tmp_path / "dataset" / "samples"
-    samples_dir.mkdir(parents=True)
-    # 三个 request_id 对应不同路径，覆盖转发、拦截、归档缺失场景
-    samples = [
-        {
-            "request_id": request_id,
-            "campaign_id": "c-test",
-            "request": {
-                "method": "GET", "url": f"http://lab.invalid{path}?token=query-secret",
-                "headers": {"cookie": "session-secret"},
-            },
-            "detection": {
-                "label": "sqli", "score": 0.9, "hits": ["quote_imbalance", "private"],
-                "evidence": {"snippet": "private"},
-            },
-            "payload": {"location": "query", "param": "q", "decoded": "1' or 1=1", "raw": "1' or 1=1"},
-            "ground_truth": {"success": True, "evidence": ["query_struct_diff"], "queries": ["private"]},
-            "labels": {"is_attack": True, "sqli_family": "boolean", "evaded": False},
-        }
-        for request_id, path in (
-            ("forwarded", "/Less-1/"), ("blocked", "/"), ("missing", "/private/path"),
-        )
-    ]
-    (samples_dir / "c-test.jsonl").write_text(
-        "".join(json.dumps(sample) + "\n" for sample in samples), encoding="utf-8"
-    )
-    captures = [
-        {
-            "request_id": "forwarded", "campaign_id": "c-test", "blocked": False,
-            "query": {"q": ["private"]}, "body_b64": "private",
-            "headers": {"content-type": "application/json; charset=utf-8"},
-            "response": {"status": 200, "body_b64": "private"},
-        },
-        {"request_id": "blocked", "campaign_id": "c-test", "blocked": True, "mode": "block"},
-        {"request_id": "missing", "campaign_id": "c-other", "response": {"status": 200}},
-    ]
-    (tmp_path / "requests.jsonl").write_text(
-        "".join(json.dumps(capture) + "\n" for capture in captures), encoding="utf-8"
-    )
-
-    response = TestClient(server.app).get("/api/campaigns/c-test/trace")
-    assert response.status_code == 200
-    rows = {row["request_id"]: row for row in response.json()["items"]}
-    assert rows["forwarded"]["gateway_action"] == "forwarded"
-    assert rows["forwarded"]["server_status"] == 200
-    assert rows["forwarded"]["request"]["route"] == "/Less-1/"
-    assert rows["forwarded"]["labels"]["is_attack"] is True
-    # payload 摘要整合了样本载荷位置与原始请求体推断出的 body-json 位置
-    assert rows["forwarded"]["payload_summary"] == {
-        "locations": ["query", "body-json"],
-        "parameter": "q",
-        "query_count": 1,
-        "rule_hits": ["quote_imbalance"],
-        "raw": "1' or 1=1",
-        "decoded": "1' or 1=1",
-    }
-    # 被拦截请求只有样本信息，无服务端状态
-    assert rows["blocked"]["gateway_action"] == "blocked"
-    assert rows["blocked"]["request"]["route"] == "/"
-    assert rows["blocked"]["server_status"] is None
-    # 归档中未出现 / 不属于本战役的请求降级为 unknown
-    assert rows["missing"]["gateway_action"] == "unknown"
-    assert rows["missing"]["request"]["route"] is None
-    # 按 route="/" 过滤：路由清单包含所有已知路由及 unavailable 占位
-    root_only = TestClient(server.app).get("/api/campaigns/c-test/trace", params={"route": "/"}).json()
-    assert root_only["routes"] == ["/", "/Less-1/", "unavailable"]
-    assert [row["request_id"] for row in root_only["items"]] == ["blocked"]
-    # payload 内容可见，但 URL token、cookie、原始体等敏感字样不得泄漏
-    assert "1' or 1=1" in response.text
-    assert not any(word in response.text for word in ("query-secret", "session-secret", "private"))
-    assert TestClient(server.app).get("/api/campaigns/invalid/trace").status_code == 404
+from dashboard.read_views import sample_summary
 
 
 def test_evaluation_report_handles_missing_archive_and_undefined_recall(tmp_path, monkeypatch):
@@ -248,17 +150,17 @@ def test_token_snapshot_refuses_unrelated_native_task(tmp_path, monkeypatch):
 
 
 def test_sample_summary_reports_gateway_block_and_forward():
-    """测试 sample_summary 根据响应状态与 gateway 字段判定网关动作。
+    """测试 sample_summary 根据规范字段判定网关动作与预测结果。
 
     构造：
-      - blocked：gateway.blocked=True（无服务端状态）；
-      - forwarded：gateway.blocked=False、server_status=200。
-    预期：blocked 的 gateway 为 {"action": "blocked", "server_status": None}；
-    forwarded 的 gateway 为 {"action": "forwarded", "server_status": 200}。
+      - blocked：gateway_action=blocked（无服务端状态）；
+      - forwarded：gateway_action=forwarded、server_status=200。
+    预期：blocked 的 gateway_action 为 blocked、server_status 为 None；
+    forwarded 的 gateway_action 为 forwarded、server_status 为 200。
     """
     base = {
         "request": {"method": "GET", "url": "http://lab/Less-1/?id=1"},
-        "detection": {"label": "sqli", "score": 1.0, "hits": ["tautology"]},
+        "prediction": {"label": "sqli", "score": 1.0, "hits": ["tautology"]},
         "payload": {
             "raw": "1' OR 1=1", "decoded": "1' OR 1=1",
             "location": "query", "param": "id", "family": "boolean",
@@ -266,67 +168,16 @@ def test_sample_summary_reports_gateway_block_and_forward():
         "ground_truth": {"success": False},
         "labels": {"is_attack": True, "evaded": False},
     }
-    blocked = {
-        **base,
-        "gateway": {"blocked": True},
-    }
-    forwarded = {
-        **base,
-        "gateway": {"blocked": False, "server_status": 200},
-    }
+    blocked = {**base, "gateway_action": "blocked"}
+    forwarded = {**base, "gateway_action": "forwarded", "server_status": 200}
 
-    # 网关拦截标记应被识别为拦截动作
-    assert sample_summary(blocked, set())["gateway"] == {"action": "blocked", "server_status": None}
-    assert sample_summary(forwarded, set())["gateway"] == {"action": "forwarded", "server_status": 200}
-
-
-def test_filter_sample_rows_separates_bypassed_and_blocked_requests():
-    """测试 filter_sample_rows 的类别过滤、计数统计与搜索功能。
-
-    构造：三条样本——逃逸（attack+evaded+success+forwarded，payload 含 /*!50000union*/）、
-    被拦截（blocked）、正常请求（benign）。
-    预期：
-      - 过滤 "evaded" 只返回 r-evaded；计数 all=3、attack=2、evaded=1、blocked=1、
-        forwarded=2、benign=1、success=1；
-      - 过滤 "blocked" 只返回 r-blocked；
-      - 搜索 "50000" 命中 r-evaded 的 payload。
-    """
-    rows = [
-        {
-            "request_id": "r-evaded",
-            "labels": {"is_attack": True, "evaded": True},
-            "gateway": {"action": "forwarded"},
-            "ground_truth": {"success": True},
-            "payload": {"raw": "1/*!50000union*/select"},
-        },
-        {
-            "request_id": "r-blocked",
-            "labels": {"is_attack": True, "evaded": False},
-            "gateway": {"action": "blocked"},
-            "ground_truth": {"success": False},
-            "payload": {"raw": "1' or 1=1"},
-        },
-        {
-            "request_id": "r-normal",
-            "labels": {"is_attack": False, "evaded": False},
-            "gateway": {"action": "forwarded"},
-            "ground_truth": {"success": False},
-            "payload": {"raw": ""},
-        },
-    ]
-
-    evaded, counts = filter_sample_rows(rows, "evaded")
-    assert [row["request_id"] for row in evaded] == ["r-evaded"]
-    assert counts == {
-        "all": 3, "attack": 2, "evaded": 1, "blocked": 1,
-        "forwarded": 2, "benign": 1, "success": 1,
-    }
-
-    blocked, _ = filter_sample_rows(rows, "blocked")
-    assert [row["request_id"] for row in blocked] == ["r-blocked"]
-    # 关键字搜索会匹配 payload 原始内容
-    searched, _ = filter_sample_rows(rows, "all", "50000")
-    assert [row["request_id"] for row in searched] == ["r-evaded"]
+    blocked_summary = sample_summary(blocked, set())
+    forwarded_summary = sample_summary(forwarded, set())
+    assert blocked_summary["gateway_action"] == "blocked"
+    assert blocked_summary["server_status"] is None
+    assert forwarded_summary["gateway_action"] == "forwarded"
+    assert forwarded_summary["server_status"] == 200
+    assert forwarded_summary["prediction"]["label"] == "sqli"
 
 
 class _FakeDetailArtex:

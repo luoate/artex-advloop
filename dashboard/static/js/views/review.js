@@ -60,7 +60,7 @@ const evidenceNotes = {
  */
 const sources = { human_review: "人工复核", curated_case: "预标注用例" };
 /**
- * 服务端结果（server_outcome / truth_success 汇总后）到中文说明的映射，用于详情链路“服务端”一栏。
+ * 服务端结果（server_outcome）到中文说明的映射，用于详情链路“服务端”一栏。
  */
 const outcomes = { success: "有证据确认成功", failure: "有证据确认未成功", unknown: "待核验", not_observed: "未观测" };
 /**
@@ -158,10 +158,7 @@ function verdict(row) {
   return { sqli: "检出", benign: "未检出" }[row.prediction.label] || "缺失";
 }
 
-// 实时轮次会把服务端真值（truth_success）与人工复核的 server_outcome 分开记录：
-// 当 truth_success 为真时，应直接展示为“成功”，而不是沿用默认的“待核验”。
 function serverOutcome(row) {
-  if (row.truth_success) return "success";
   return row.server_outcome;
 }
 
@@ -610,7 +607,7 @@ function renderDetail(row) {
   // 证据说明带优先级：网关阻断 > 真值成功 > 历史证据列表 > 仅证据引用 > 无证据。
   const evidence = row.evidence.map(key => evidenceNames[key]).filter(Boolean);
   text("traceEvidence", row.gateway_action === "blocked" ? "网关已阻断，服务端未观测。"
-    : row.truth_success ? "真值确认注入生效" + (evidence.length ? " · " + evidence.join("、") : "") + "。"
+    : row.server_outcome === "success" ? "真值确认注入生效" + (evidence.length ? " · " + evidence.join("、") : "") + "。"
     : evidence.length ? "历史证据 · " + evidence.join("、") + "。线索不替代独立标签。"
     : row.has_evidence ? "归档附有证据引用。" : "未记录可核验的服务端证据。");
   // 标识异常的行无法唯一对应后端请求，或实时阶段尚未生成归档（无 revision 可做并发校验）时隐藏标注编辑器。

@@ -1,5 +1,5 @@
 # 本模块计算闭环实验的二分类与逃逸指标：
-#   - BinaryMetrics / binary_metrics : 基于真值（labels.is_attack）与检测标签的混淆矩阵
+#   - BinaryMetrics / binary_metrics : 基于真值（labels.is_attack）与预测标签的混淆矩阵
 #   - recall_by_family               : 按 payload 技术家族汇总样本数与召回率
 #   - evasion_stats                  : 统计实际注入成功但检测器未判为 sqli 的逃逸比例
 # 指标分母为 0 时统一返回 0.0，避免除零异常；输出字典中的比率保留 4 位小数。
@@ -68,9 +68,9 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
     参数：
       samples: 样本字典列表。每个样本读取：
         - labels.is_attack 作为真实是否为攻击；
-        - detection.label 是否等于 "sqli" 作为预测为正类。
+        - prediction.label 是否等于 "sqli" 作为预测为正类。
     返回：
-      BinaryMetrics 实例。缺失 labels/detection 字段时按假值处理
+      BinaryMetrics 实例。缺失 labels/prediction 字段时按假值处理
       （真值为假、预测非 sqli），不会抛出异常。
     注意：
       total 取 len(samples)，即所有传入样本都计入四类之一。
@@ -78,9 +78,9 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
     tp = fp = tn = fn = 0
     for sample in samples:
         labels = sample.get("labels") or {}
-        detection = sample.get("detection") or {}
+        prediction = sample.get("prediction") or {}
         truth = bool(labels.get("is_attack", False))
-        predicted = detection.get("label") == "sqli"
+        predicted = prediction.get("label") == "sqli"
         if truth and predicted:
             tp += 1
         elif truth and not predicted:
@@ -121,12 +121,12 @@ def evasion_stats(samples: list[dict]) -> dict:
 
     参数：
       samples: 样本字典列表。读取 ground_truth.success 判断真实攻击是否成功，
-               detection.label 判断检测器是否识别为 sqli。
+               prediction.label 判断检测器是否识别为 sqli。
     返回：
       {
         "successful_attempts": 实际注入成功的请求样本数（按请求计，保留逐字符盲注明细）,
         "successful_techniques": 去重后的成功注入组合数（方法/路径/参数/技术族），
-        "evaded": 成功且 detection.label != "sqli" 的样本数,
+        "evaded": 成功且 prediction.label != "sqli" 的样本数,
         "evasion_rate": evaded / successful_attempts（无成功样本时为 0.0，保留 4 位小数）
       }
     说明：
@@ -138,7 +138,7 @@ def evasion_stats(samples: list[dict]) -> dict:
     evaded = [
         s
         for s in successful
-        if (s.get("detection") or {}).get("label") != "sqli"
+        if (s.get("prediction") or {}).get("label") != "sqli"
     ]
     techniques = {_success_group(sample) for sample in successful}
     return {

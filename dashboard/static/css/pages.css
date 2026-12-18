@@ -194,22 +194,6 @@
 .artex-scope-item, .artex-constraint-item { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .artex-scope-item .muted { font-size: 11px; }
 
-/* ==================== 实时请求面板（Live Requests） ==================== */
-.live-requests-panel { margin-top: 18px; }
-.live-requests-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
-.live-requests-tools #liveRequestsAll { font-size: 12px; }
-/* 实时表格最小宽度 520px，窄屏下由 table-scroll 横向滚动；三列宽度按内容重要度分配。 */
-.live-requests-table { min-width: 520px; }
-.live-requests-table th, .live-requests-table td { vertical-align: top; }
-.live-requests-table.review-table th:first-child { width: 54%; }
-.live-requests-table.review-table th:nth-child(2) { width: 128px; }
-.live-requests-table.review-table th:nth-child(3) { width: 132px; }
-.live-requests-table td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
-/* 参数值摘要限制最大宽度，避免长 Payload 撑破列宽。 */
-.live-requests-table .record-payload { max-width: 420px; }
-.live-requests-panel .pager { padding: 10px 14px 12px; }
-.live-requests-note { padding: 10px 16px 0; color: var(--muted); font-size: 11.5px; }
-
 /* ==================== 历史实验面板（History） ==================== */
 .history-panel { margin-top: 18px; }
 .history-heading { align-items: center; }

@@ -5,7 +5,7 @@
 #   archive         : 将本地 metadata 与 samples 冻结为评估档案
 #   text-baseline   : 用规则 v0 评估带标签 CSV 文本并生成离线档案
 #   request-baseline: 用规则 v0 评估冻结 HTTP 用例并生成离线档案
-#   evaluate        : 评估离线档案目录或旧式样本 JSONL
+#   evaluate        : 评估离线档案目录
 #   mutate-payload  : 输出 payload 的确定性变异变体
 #   gt-demo         : 发送正常请求 + 注入请求并打印真值判定
 #   pipeline        : 采集基线、回放、回填真值、计算指标
@@ -157,21 +157,19 @@ def request_baseline(
 
 @app.command()
 def evaluate(samples: Path) -> None:
-    """评估离线档案目录或旧式样本 JSONL 文件。
+    """评估离线档案目录。
 
     参数：
-      samples: 若为目录则走 evaluate_archive（校验 manifest/摘要并生成完整报告）；
-               否则视为旧式 samples JSONL，走 orchestrator.evaluate 计算基础指标。
+      samples: 已冻结的档案目录（校验 manifest/摘要并生成完整报告）。
     输出：
       打印评估报告 JSON。
     异常：
       OSError/ValueError（含档案校验失败）转换为 typer.BadParameter。
     """
+    if not samples.is_dir():
+        raise typer.BadParameter("evaluate 需要已冻结的档案目录")
     try:
-        if samples.is_dir():
-            report = evaluate_archive(samples)
-        else:
-            report = orchestrator.evaluate(str(samples))
+        report = evaluate_archive(samples)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))

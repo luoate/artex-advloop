@@ -50,15 +50,7 @@ from dashboard.observations import campaign_overview, save_token_snapshot, task_
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
-from dashboard.read_views import (
-    campaign_trace,
-    evaluation_reports,
-    filter_sample_rows,
-    recent_samples,
-    sample_records,
-    sample_summary,
-    trace_samples,
-)
+from dashboard.read_views import evaluation_reports, recent_samples, sample_summary
 from gateway.normalize import normalize_request
 from groundtruth.collector import (
     GeneralLogProvider,
@@ -1369,21 +1361,6 @@ def dataset_compare_rows(version: str, left: int, right: int,
         raise HTTPException(409, str(exc)) from exc
 
 
-@app.get("/api/campaigns/{campaign_id}/trace")
-def trace_view(campaign_id: str, route: str = "") -> dict:
-    """返回某轮实验的请求轨迹视图（支持按 route 过滤），并附带可选路由列表。
-
-    先查询样本归档得到最近样本与路由，再通过 campaign_trace 与网关原始录制
-    记录关联补全网关动作与 payload 摘要。
-    """
-    campaign = _archived_campaign(campaign_id)
-    samples, routes = trace_samples(ROOT / "dataset/samples" / f"{campaign_id}.jsonl", KNOWN_ROUTES, route)
-    return {
-        **campaign_trace(campaign, samples, ROOT / GATEWAY_RECORD, KNOWN_ROUTES),
-        "routes": routes,
-    }
-
-
 def _live_request_view(record: dict) -> dict:
     """把一条网关原始录制记录转换为实时面板的请求视图。
 
@@ -1488,83 +1465,6 @@ def _live_request_view(record: dict) -> dict:
     }
 
 
-@app.get("/api/campaigns/{campaign_id}/live-requests")
-def live_requests_view(campaign_id: str, cursor: int = -1, limit: int = 40) -> dict:
-    """增量轮询当前实验在网关录制文件中的新增请求（基于字节游标 cursor）。
-
-    游标协议：``cursor=-1`` 表示首次打开，从本轮起点 ``record_byte_offset``
-    与文件末尾前 2MB 两者较大值开始读取（避免全量扫描大日志，并标记 reset）；
-    若 cursor 落在本轮范围外（小于 offset 或大于文件大小），重置到同样位置
-    并标记 reset。读取最多 512KB，且只处理以换行结尾的完整行（尾部不完整行
-    留待下次），返回新游标 next_cursor 与是否已追平 caught_up。
-
-    边界处理：
-    - campaign 缺少合法的 record_byte_offset、文件不存在 → available=False；
-    - record_offset 大于当前文件大小（日志被截断/轮转）→ available=False 且 reset=True；
-    - 从日志中部开始读时先丢弃残行（align），确保不会解析半行 JSON。
-    每行解析失败或非 dict、campaign_id 属于其他轮次的行都会被跳过。
-    """
-    campaign = _archived_campaign(campaign_id)
-    record_offset = campaign.get("record_byte_offset")
-    path = ROOT / GATEWAY_RECORD
-    if type(record_offset) is not int or record_offset < 0 or not path.is_file():
-        return {"campaign_id": campaign_id, "available": False, "items": [], "cursor": 0, "caught_up": True}
-
-    size = path.stat().st_size
-    if record_offset > size:
-        # 录制文件被截断或轮转，本轮偏移已失效。
-        return {"campaign_id": campaign_id, "available": False, "items": [], "cursor": size,
-                "caught_up": True, "reset": True}
-    reset = False
-    align = False
-    if cursor < 0:
-        # 页面较晚打开时需要近期流量，而不是重新扫描整个日志文件。
-        position = max(record_offset, size - 2 * 1024 * 1024)
-        reset = position > record_offset
-        align = reset
-    elif cursor < record_offset or cursor > size:
-        position = max(record_offset, size - 2 * 1024 * 1024)
-        reset = True
-        align = position > record_offset
-    else:
-        position = cursor
-
-    max_bytes = 512 * 1024
-    with path.open("rb") as handle:
-        handle.seek(position)
-        if align:
-            # 跳过可能从行中间开始的第一段，直到下一个换行之后。
-            handle.readline()
-            position = handle.tell()
-        chunk = handle.read(max_bytes)
-    final_newline = chunk.rfind(b"\n")
-    complete = chunk[:final_newline + 1] if final_newline >= 0 else b""
-    next_cursor = position + len(complete)
-    items = []
-    for line in complete.splitlines():
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if not isinstance(row, dict):
-            continue
-        row_campaign = row.get("campaign_id")
-        # 无 campaign_id 的继承样本保留；其他轮次的录制行过滤掉。
-        if row_campaign and row_campaign != campaign_id:
-            continue
-        items.append(_live_request_view(row))
-    limit = max(1, min(500, limit))
-    return {
-        "campaign_id": campaign_id,
-        "available": True,
-        # 只返回最新 limit 条（文件顺序即时间顺序）。
-        "items": items[-limit:],
-        "cursor": next_cursor,
-        "caught_up": next_cursor >= size,
-        "reset": reset,
-    }
-
-
 # 实时面板支持的分类筛选键（与 review 的分类保持一致）。
 LIVE_REVIEW_CATEGORIES = ("all", "undetected", "success", "detected")
 # 实时评审行缓存：key=(路径, campaign_id, 起始字节偏移)，value=(文件大小, 行列表)。
@@ -1608,7 +1508,7 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
                     continue
                 if not isinstance(record, dict):
                     continue
-                if record.get("campaign_id") not in (None, "", campaign_id):
+                if record.get("campaign_id") != campaign_id:
                     continue
                 view = _live_request_view(record)
                 label = view["detection"]["label"]
@@ -1629,7 +1529,6 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
                         "family": "",
                     },
                     "payload_present": payload_present,
-                    "truth_success": False,
                     "undetected": label == "benign",
                     "request_label": "unknown",
                     "label_source": None,
@@ -1735,7 +1634,7 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     tests = {
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
-        "success": lambda row: row["truth_success"],
+        "success": lambda row: row["server_outcome"] == "success",
         "detected": lambda row: row["prediction"]["label"] == "sqli",
     }
     chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
@@ -1767,33 +1666,6 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
         "counts": {key: sum(test(row) for row in scoped) for key, test in tests.items()},
         "matched": len(selected), "offset": start, "limit": limit,
         "items": selected[start:start + limit],
-    }
-
-
-@app.get("/api/campaigns/{campaign_id}/requests")
-def requests_view(campaign_id: str, filter: str = "all", q: str = "", offset: int = 0, limit: int = 200) -> dict:
-    """返回某轮实验归档的全部请求摘要（最新在前），并附带各筛选分类的计数。
-
-    ``filter`` 为分类（见 read_views.filter_sample_rows），``q`` 为关键词；
-    offset 下限 0，limit 限制在 1~1000。返回 counts 为未应用关键词前的全量
-    分类计数，matched 为最终命中数，items 为当前页。
-    （原英文 docstring：All archived requests for one campaign, newest first, with counts for filters.）
-    """
-    _archived_campaign(campaign_id)
-    path = ROOT / "dataset/samples" / f"{campaign_id}.jsonl"
-    rows = [sample_summary(sample, KNOWN_ROUTES) for sample in sample_records(path)]
-    rows.reverse()
-    selected, counts = filter_sample_rows(rows, filter, q)
-    offset = max(0, offset)
-    limit = max(1, min(1000, limit))
-    return {
-        "campaign_id": campaign_id,
-        "counts": counts,
-        "total": len(rows),
-        "matched": len(selected),
-        "offset": offset,
-        "limit": limit,
-        "items": selected[offset:offset + limit],
     }
 
 

@@ -38,7 +38,7 @@ def test_evasion_stats_reports_deduplicated_techniques():
     def sample(success, route, param, family, detected):
         return {
             "ground_truth": {"success": success},
-            "detection": {"label": "sqli" if detected else "benign"},
+            "prediction": {"label": "sqli" if detected else "benign"},
             "labels": {"sqli_family": family, "success": success},
             "payload": {"param": param, "family": family},
             "request": {"method": "GET", "url": route},
@@ -422,4 +422,4 @@ def test_replay_harness_stops_when_pre_request_is_blocked():
     assert sample.request["url"].endswith("/Less-24/login_create.php")
     assert sample.response["status"] == 403
     assert sample.response["pre_statuses"] == [403]
-    assert sample.detection["label"] == "sqli"
+    assert sample.prediction["label"] == "sqli"

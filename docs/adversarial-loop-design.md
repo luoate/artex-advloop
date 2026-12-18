@@ -199,9 +199,9 @@ flowchart LR
 .venv/Scripts/artex-loop.exe evaluate reports/offline-check
 ```
 
-归档生成 `manifest.json` 和 `samples.jsonl`。评估读取归档并核对样本文件的 SHA-256，结果以 JSON 输出。相同归档和评估器版本会生成相同报告。命令 `evaluate <旧样本.jsonl>` 仍使用原来的指标口径。
+归档生成 `manifest.json` 和 `samples.jsonl`。评估读取归档并核对样本文件的 SHA-256，结果以 JSON 输出。相同归档和评估器版本会生成相同报告。
 
-样本的独立标签需附 `curated_case` 或 `human_review` 来源及非空 `label_version`。旧字段 `labels.is_attack`、`detection` 和 `ground_truth` 仍可留在原始文件，封存时只采用新契约字段。遇到欠缺独立标签的记录，报告增加待复核计数。请求上下文目前保存方法和路由模板。准备输入时应将具体标识替换为模板占位符。封存时丢弃整段 URL、请求头及原始正文。已确认的服务端结果需附上 `evidence_ref`，使用可追溯的证据编号。网关阻断时默认 `not_observed`，缺少服务端结果的转发请求默认 `unknown`。
+样本的独立标签需附 `curated_case` 或 `human_review` 来源及非空 `label_version`。实时样本直接写入 `prediction`、`gateway_action`、`server_outcome` 与 `evidence_ref` 等新契约字段。遇到欠缺独立标签的记录，报告增加待复核计数。请求上下文目前保存方法和路由模板。准备输入时应将具体标识替换为模板占位符。封存时丢弃整段 URL、请求头及原始正文。已确认的服务端结果需附上 `evidence_ref`，使用可追溯的证据编号。网关阻断时默认 `not_observed`，缺少服务端结果的转发请求默认 `unknown`。
 
 ### 5.2 预标注 CSV 的规则 v0 文本基准
 

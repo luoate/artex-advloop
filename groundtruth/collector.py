@@ -215,7 +215,7 @@ def analyze(
     *,
     request_id: str,
     statements: list[Statement],
-    baseline_sql: str | list[str] | None,
+    baseline_sql: list[str] | None,
     baseline_duration_ms: float = 0.0,
     canary_secret: str = "",
     response_text: str = "",
@@ -228,7 +228,7 @@ def analyze(
     参数:
         request_id: 请求 id。
         statements: 该请求归属到的全部数据库语句。
-        baseline_sql: 正常请求的基线 SQL，可为单条字符串、列表或 None。
+        baseline_sql: 正常请求的基线 SQL 列表，或 None 表示没有基线。
         baseline_duration_ms: 基线响应/语句耗时（毫秒），用于 time_based 比较。
         canary_secret: 预置的金丝雀标记值（canary token）；为空表示不启用金丝雀检测（当前流程默认不配置）。
         response_text: 对应的 HTTP 响应正文，用于报错与金丝雀检查。
@@ -310,19 +310,17 @@ def analyze(
     )
 
 
-def _as_baseline_list(baseline_sql: str | list[str] | None) -> list[str]:
-    """把多种形态的基线 SQL 参数统一为非空字符串列表。
+def _as_baseline_list(baseline_sql: list[str] | None) -> list[str]:
+    """把基线 SQL 参数规范化为非空字符串列表。
 
     参数:
-        baseline_sql: None、单条 SQL 字符串或 SQL 字符串列表。
+        baseline_sql: None 或 SQL 字符串列表。
 
     返回:
-        过滤掉空值后的 SQL 列表；None 或空串返回空列表。
+        过滤掉空值后的 SQL 列表；None 返回空列表。
     """
     if baseline_sql is None:
         return []
-    if isinstance(baseline_sql, str):
-        return [baseline_sql] if baseline_sql else []
     return [sql for sql in baseline_sql if sql]
 
 
@@ -493,7 +491,6 @@ class GeneralLogProvider:
         self._baselines[key] = {
             "request_id": request_id,
             "sqls": sqls,
-            "sql": sqls[-1],
             "duration_ms": observed_duration_ms
             if observed_duration_ms is not None
             else _estimate_duration(statements),
@@ -526,8 +523,7 @@ class GeneralLogProvider:
         return analyze(
             request_id=request_id,
             statements=statements,
-            # 优先使用多条基线 sqls，兼容旧格式的单条 sql 字段。
-            baseline_sql=baseline.get("sqls") or baseline.get("sql"),
+            baseline_sql=baseline.get("sqls"),
             baseline_duration_ms=baseline.get("duration_ms", 0.0),
             canary_secret=self.canary_secret,
             response_text=self.response_lookup(request_id),

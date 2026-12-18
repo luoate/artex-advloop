@@ -3,17 +3,14 @@
 本模块负责从样本归档 JSONL 与离线评估报告中读取数据，并将其规范化、
 裁剪成前端/接口可安全展示的结构（不泄露原始敏感字段，同时限制超大字段
 长度），主要提供：
-- 样本摘要 ``sample_summary``、实时轨迹 ``trace_samples`` /
-  ``campaign_trace``；
-- 旧版请求列表的筛选统计 ``filter_sample_rows``；
+- 样本摘要 ``sample_summary``；
 - 离线评估报告的读取与指标校验 ``evaluation_reports``。
 
 与项目其他模块的关系：
-- gateway.detector.rules_v0.RULES 提供规则 ID 列表；
 - dashboard/review.py 复用本模块的 EVIDENCE、METHODS、PAYLOAD_LOCATIONS
   以及若干字段规范化辅助函数；
-- dashboard/server.py 的 ``/requests``、``/trace``、``/live-requests``、
-  ``/evaluation-reports`` 等接口调用这些函数。
+- dashboard/server.py 的 ``/api/state``、``/api/evaluation-reports`` 等接口
+  调用这些函数。
 """
 
 from __future__ import annotations
@@ -26,7 +23,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from gateway.detector.rules_v0 import RULES
 
 # 离线评估报告标识 → 展示标题（对应 dataset/samples/<key>/report.json）。
 REPORTS = {
@@ -37,8 +33,6 @@ REPORTS = {
 METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 # 真值证据类型枚举（与 ground_truth.evidence 对应），顺序即输出顺序。
 EVIDENCE = ("query_struct_diff", "time_based", "error_based", "canary_exfil", "side_effect")
-# 规则检测器所有规则 ID，按 RULES 定义顺序导出（用于按固定顺序展示命中规则）。
-RULE_IDS = tuple(name for name, _, _ in RULES)
 # 攻击 payload 可能出现的输入位置枚举。
 PAYLOAD_LOCATIONS = ("query", "body-form", "body-json", "body", "header")
 
@@ -114,68 +108,6 @@ def recent_samples(path: Path, limit: int = 60) -> list[dict]:
     return list(reversed(deque(_records(path), maxlen=limit)))
 
 
-def sample_records(path: Path) -> list[dict]:
-    """读取归档文件中的全部样本记录（按文件原始顺序）。"""
-    return list(_records(path))
-
-
-def filter_sample_rows(rows: list[dict], mode: str = "all", query: str = "") -> tuple[list[dict], dict]:
-    """按模式与关键词筛选请求摘要，并返回供控制台展示的各分类计数。
-
-    分类说明：
-    - attack：``labels.is_attack is True`` 的请求；
-    - benign：明确非攻击的请求；
-    - evaded / bypassed：``labels.evaded is True``；
-    - blocked / forwarded：网关动作；
-    - success：``ground_truth.success is True``。
-
-    参数 ``mode`` 为分类名（未知分类回退为全部行），``query`` 为不区分大小写
-    的关键词，匹配 payload 的 raw/decoded、路由、request_id、SQLi 技术族。
-    返回 ``(selected, counts)``；counts 始终基于未经过 query 筛选前的 rows 统计。
-    （原英文 docstring：Filter request summaries and return the counts shown by the console.）
-    """
-
-    def is_attack(row: dict) -> bool:
-        """判断一行是否为攻击请求：``labels.is_attack`` 为 True。"""
-        return (row.get("labels") or {}).get("is_attack") is True
-
-    counts = {
-        "all": len(rows),
-        "attack": sum(1 for row in rows if is_attack(row)),
-        "evaded": sum(1 for row in rows if (row.get("labels") or {}).get("evaded") is True),
-        "blocked": sum(1 for row in rows if (row.get("gateway") or {}).get("action") == "blocked"),
-        "forwarded": sum(1 for row in rows if (row.get("gateway") or {}).get("action") == "forwarded"),
-        "benign": sum(1 for row in rows if not is_attack(row)),
-        "success": sum(1 for row in rows if (row.get("ground_truth") or {}).get("success") is True),
-    }
-    selected = {
-        "all": rows,
-        "attack": [row for row in rows if is_attack(row)],
-        "evaded": [row for row in rows if (row.get("labels") or {}).get("evaded") is True],
-        "bypassed": [row for row in rows if (row.get("labels") or {}).get("evaded") is True],
-        "blocked": [row for row in rows if (row.get("gateway") or {}).get("action") == "blocked"],
-        "forwarded": [row for row in rows if (row.get("gateway") or {}).get("action") == "forwarded"],
-        "benign": [row for row in rows if not is_attack(row)],
-        "success": [row for row in rows if (row.get("ground_truth") or {}).get("success") is True],
-    }.get(mode, rows)
-
-    text = (query or "").strip().lower()
-    if text:
-        def haystack(row: dict) -> str:
-            """把可搜索字段拼成一个字符串便于做子串匹配。"""
-            # 把可搜索字段拼成一个字符串便于做子串匹配。
-            payload = row.get("payload") or {}
-            request = row.get("request") or {}
-            labels = row.get("labels") or {}
-            return " ".join(str(value) for value in (
-                payload.get("raw") or "", payload.get("decoded") or "",
-                request.get("route") or "", row.get("request_id") or "",
-                labels.get("sqli_family") or "",
-            )).lower()
-        selected = [row for row in selected if text in haystack(row)]
-    return selected, counts
-
-
 def _route(value, known_paths: set[str] | frozenset[str]) -> str | None:
     """从 URL 或路径中提取合法路由；无法识别时返回 None。
 
@@ -194,23 +126,6 @@ def _route(value, known_paths: set[str] | frozenset[str]) -> str | None:
     return None
 
 
-def trace_samples(path: Path, known_paths: set[str], selected_route: str) -> tuple[list[dict], list[str]]:
-    """按路由筛选并返回最近的样本轨迹（最多 60 条，最新在前）及全部路由选项。
-
-    仅保留当前选定路由（空字符串表示不过滤）的样本，同时收集所有出现过的
-    路由（缺失归为 "unavailable"）用于前端下拉筛选。
-    """
-    rows = deque(maxlen=60)
-    routes = set()
-    for sample in _records(path):
-        request = _object(sample.get("request"))
-        route = _route(request.get("route") or request.get("url"), known_paths) or "unavailable"
-        routes.add(route)
-        if not selected_route or selected_route == route:
-            rows.append(sample)
-    return list(reversed(rows)), sorted(routes)
-
-
 def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     """把一条样本归档记录规范化为面向前端的请求摘要。
 
@@ -220,23 +135,24 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     无关敏感字段。
     """
     request = _object(sample.get("request"))
-    detection = _object(sample.get("detection"))
+    prediction = _object(sample.get("prediction"))
     truth = _object(sample.get("ground_truth"))
     labels = _object(sample.get("labels"))
     payload = _object(sample.get("payload"))
-    gateway = _object(sample.get("gateway"))
     response = _object(sample.get("response"))
     evidence = truth.get("evidence")
-    label = detection.get("label")
+    label = prediction.get("label")
     method = request.get("method")
     is_attack = labels.get("is_attack") is True
 
-    server_status = gateway.get("server_status")
+    server_status = sample.get("server_status")
     if type(server_status) is not int:
         server_status = response.get("status")
     if type(server_status) is not int or not 100 <= server_status <= 599:
         server_status = None
-    blocked = gateway.get("blocked") is True
+    action = sample.get("gateway_action")
+    if action not in ("blocked", "forwarded", "forward_error"):
+        action = "unknown"
     return {
         "request_id": _identifier(sample.get("request_id")),
         "source": _identifier(sample.get("source")),
@@ -245,11 +161,11 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
             "method": method if isinstance(method, str) and method in METHODS else "",
             "route": _route(request.get("route") or request.get("url"), known_paths),
         },
-        "detection": {
+        "prediction": {
             "label": label if label in ("sqli", "benign") else None,
-            "score": _number(detection.get("score")),
-            "detector_name": _identifier(detection.get("detector_name")),
-            "detector_version": _identifier(detection.get("detector_version")),
+            "score": _number(prediction.get("score")),
+            "detector_name": _identifier(prediction.get("detector_name")),
+            "detector_version": _identifier(prediction.get("detector_version")),
         },
         "ground_truth": {
             "success": truth.get("success") if type(truth.get("success")) is bool else None,
@@ -268,127 +184,9 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
             "location": payload.get("location") if payload.get("location") in PAYLOAD_LOCATIONS else None,
             "parameter": _identifier(payload.get("param")),
         },
-        "gateway": {
-            # 动作推断：拦截 > 有后端状态码即转发 > 未知(None)。
-            "action": "blocked" if blocked else "forwarded" if server_status is not None else None,
-            # 被拦截时请求未到后端，不展示状态码。
-            "server_status": None if blocked else server_status,
-        },
-    }
-
-
-def _payload_summary(sample: dict, capture: dict) -> dict:
-    """汇总一条样本的 payload 位置、参数名、查询参数数量与命中的规则列表。
-
-    - ``hits``：优先取样本检测结果的 hits，缺失时回退到原始网关录制 captures
-      的 detection.hits，并只保留预定义 RULE_IDS 中的规则且按固定顺序输出；
-    - 输入位置 ``locations``：结合 payload.location、原始捕获中的 query 字典
-      以及请求体 Content-Type（form / JSON / 其他 body）推断所有可能位置；
-    - 若 payload.location 不在允许枚举内，则同时清空 location 与 parameter。
-    用于在时间线/轨迹视图中直观展示攻击面。
-    """
-    payload = _object(sample.get("payload"))
-    detection = _object(sample.get("detection"))
-    capture_detection = _object(capture.get("detection"))
-    hits = detection.get("hits")
-    if not isinstance(hits, list):
-        hits = capture_detection.get("hits")
-    location = payload.get("location")
-    parameter = _identifier(payload.get("param"))
-    if location not in PAYLOAD_LOCATIONS:
-        location, parameter = None, ""
-
-    query = capture.get("query")
-    input_locations = {location} if location else set()
-    if isinstance(query, dict) and query:
-        input_locations.add("query")
-    if capture.get("body_b64"):
-        content_type = _object(capture.get("headers")).get("content-type")
-        # 只取媒体类型（去掉 charset 等参数），并据此映射到 body-form/body-json/body。
-        media_type = content_type.split(";", 1)[0].strip().lower() if isinstance(content_type, str) else ""
-        input_locations.add({
-            "application/x-www-form-urlencoded": "body-form",
-            "application/json": "body-json",
-        }.get(media_type, "body"))
-    return {
-        # 按 PAYLOAD_LOCATIONS 固定顺序输出命中的位置。
-        "locations": [value for value in PAYLOAD_LOCATIONS if value in input_locations],
-        "parameter": parameter or None,
-        "query_count": len(query) if isinstance(query, dict) else None,
-        "rule_hits": [rule for rule in RULE_IDS if rule in hits] if isinstance(hits, list) else [],
-        "raw": _payload_text(payload.get("raw")),
-        "decoded": _payload_text(payload.get("decoded")),
-    }
-
-
-def campaign_trace(campaign: dict, samples: list[dict], capture_path: Path, known_paths: set[str]) -> dict:
-    """构造一轮实验的请求轨迹视图：把样本与原始网关录制记录关联起来。
-
-    参数：
-    - ``campaign``：campaign 记录（含 campaign_id/task_id/task_status）；
-    - ``samples``：本轮样本列表（通常来自 ``trace_samples``）；
-    - ``capture_path``：网关原始录制 JSONL 路径；
-    - ``known_paths``：已知靶场路由集合。
-
-    关联逻辑：只读取 request_id 属于本轮样本且 campaign_id 匹配的
-    原始录制记录；同一 request_id 若在录制中重复出现，则标记为 duplicates，
-    该请求不使用任何录制记录（避免取错响应），改由样本自身 gateway 字段回退。
-    对每个样本合并 gateway_mode/gateway_action/server_status/payload_summary，
-    跳过 request_id 无效或 campaign_id 属于其他轮次的样本。
-    返回 ``{campaign_id, task_id, task_status, items}``。
-    """
-    campaign_id = campaign["campaign_id"]
-    request_ids = {sample["request_id"] for sample in samples if _identifier(sample.get("request_id"))}
-    captures: dict[str, dict] = {}
-    duplicates: set[str] = set()
-    if request_ids:
-        for record in _records(capture_path):
-            request_id = _identifier(record.get("request_id"))
-            if request_id not in request_ids:
-                continue
-            if record.get("campaign_id") != campaign_id:
-                continue
-            if request_id in captures:
-                duplicates.add(request_id)
-            else:
-                captures[request_id] = record
-
-    items = []
-    for sample in samples:
-        row = sample_summary(sample, known_paths)
-        request_id = row["request_id"]
-        if not request_id or row["campaign_id"] != campaign_id:
-            continue
-        # 重复 request_id 的录制记录不可靠，置空让下方走样本自身 gateway 信息。
-        capture = {} if request_id in duplicates else captures.get(request_id, {})
-        sample_gateway = _object(sample.get("gateway"))
-        if capture:
-            response = _object(capture.get("response"))
-            status = response.get("status")
-            status = status if type(status) is int and 100 <= status <= 599 else None
-            blocked = capture.get("blocked") is True
-            mode = capture.get("mode")
-            action = "blocked" if blocked else "forwarded" if status else "unknown"
-        else:
-            # 没有匹配的网关录制记录时使用样本自身记录的网关行为。
-            status = sample_gateway.get("server_status")
-            status = status if type(status) is int and 100 <= status <= 599 else None
-            blocked = sample_gateway.get("blocked") is True
-            mode = None
-            action = "blocked" if blocked else "forwarded" if status is not None else "unknown"
-        row.update(
-            gateway_mode=mode if mode in ("observe", "block") else None,
-            gateway_action=action,
-            server_status=None if blocked else status,
-            payload_summary=_payload_summary(sample, capture),
-        )
-        items.append(row)
-
-    return {
-        "campaign_id": campaign_id,
-        "task_id": _identifier(campaign.get("task_id")),
-        "task_status": _identifier(campaign.get("task_status")),
-        "items": items,
+        "gateway_action": action,
+        # 被拦截时请求未到后端，不展示状态码。
+        "server_status": None if action == "blocked" else server_status,
     }
 
 

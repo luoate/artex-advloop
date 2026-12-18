@@ -4,7 +4,7 @@
 #   2. evaluate 命令基于归档独立重算检测指标（TP/FP/FN、端到端检出率、服务端结果统计），
 #      且过程完全离线、结果可复现；
 #   3. 归档内容被篡改（字节变化）时评估必须拒绝，重复 request_id 时归档必须失败且不发布目录；
-#   4. 兼容旧版 JSONL 报告的字段结构；
+#   4. 非档案目录输入被 evaluate 拒绝；
 #   5. 战役列表按 started_at 而不是文件修改时间排序（覆盖回填导致 mtime 颠倒的回归场景）。
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
     构造：四条形态各异的样本——
       - normal：正常带请求/标签/预测的记录（benign 标签、被判为 sqli，FP；经网关拦截）；
       - missing-evidence：人类复核标注为 sqli、预测为 sqli 且已转发的记录（TP）；
-      - legacy：旧版 schema（labels/detection/ground_truth）记录，缺少新的标注字段，应作为待标注被排除；
+      - unlabeled：缺少独立标签与预测的记录，应作为待标注被排除；
       - timeout：预测报错 timeout 的记录，应作为预测缺失/失败被排除，但服务端结果能给出 success 计数。
     预期：
       - archive 输出带 samples_sha256 的 JSON，归档样本已去除 cookie/token/body 等敏感内容；
@@ -55,10 +55,12 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
       - end_to_end_detection_rate=0.5，服务端 sqli_outcomes 与 not_observed、sqli_confirmed 统计正确。
     """
     metadata, samples, destination = archive_inputs
-    # 样本覆盖：正常指标、缺证据、旧版字段、预测超时四种边界情况
+    # 样本覆盖：正常指标、缺证据、无标签、预测超时四种边界情况
     rows = [
         {
             "request_id": "normal",
+            "campaign_id": "offline-test",
+            "lab_id": "example",
             "request": {
                 "method": "GET",
                 "route": "/search",
@@ -74,6 +76,8 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
         },
         {
             "request_id": "missing-evidence",
+            "campaign_id": "offline-test",
+            "lab_id": "example",
             "request_label": "sqli",
             "label_source": "human_review",
             "label_version": "1",
@@ -81,13 +85,14 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
             "gateway_action": "forwarded",
         },
         {
-            "request_id": "legacy",
-            "labels": {"is_attack": True, "success": True},
-            "detection": {"label": "sqli"},
-            "ground_truth": {"success": True},
+            "request_id": "unlabeled",
+            "campaign_id": "offline-test",
+            "lab_id": "example",
         },
         {
             "request_id": "timeout",
+            "campaign_id": "offline-test",
+            "lab_id": "example",
             "request_label": "sqli",
             "label_source": "curated_case",
             "label_version": "1",
@@ -144,7 +149,7 @@ def test_evaluation_rejects_changed_sample_bytes(archive_inputs):
     错误输出包含 "does not match manifest"。
     """
     metadata, samples, destination = archive_inputs
-    samples.write_text('{"request_id":"test"}\n', encoding="utf-8")
+    samples.write_text('{"request_id":"test","campaign_id":"offline-test","lab_id":"example"}\n', encoding="utf-8")
     runner = CliRunner()
     assert runner.invoke(app, ["archive", str(metadata), str(samples), str(destination)]).exit_code == 0
     # 空样本无有效标签，假阳性率无法定义应为 None
@@ -165,30 +170,11 @@ def test_archive_rejects_duplicate_request_ids_without_publishing(archive_inputs
     （确保失败时不留下半成品目录）。
     """
     metadata, samples, destination = archive_inputs
-    samples.write_text('{"request_id":"duplicate"}\n' * 2, encoding="utf-8")
+    samples.write_text('{"request_id":"duplicate","campaign_id":"offline-test","lab_id":"example"}\n' * 2, encoding="utf-8")
     result = CliRunner().invoke(app, ["archive", str(metadata), str(samples), str(destination)])
     assert result.exit_code != 0
     assert "duplicate request_id" in result.output
     assert not destination.exists()
-
-
-def test_evaluate_preserves_legacy_jsonl_report(tmp_path):
-    """测试 evaluate 对旧版 JSONL 样本仍输出兼容字段结构。
-
-    构造：一条只含 labels.is_attack=false 与 detection.label=sqli 的旧格式样本。
-    预期：退出码为 0；报告顶层键顺序保持为 detection、recall_by_family、evasion；
-    检测结果为假阳性 fp=1。
-    """
-    samples = tmp_path / "legacy.jsonl"
-    samples.write_text(
-        '{"labels":{"is_attack":false},"detection":{"label":"sqli"}}\n', encoding="utf-8"
-    )
-    result = CliRunner().invoke(app, ["evaluate", str(samples)])
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.output)
-    # 旧版报告字段顺序必须保持兼容
-    assert list(report) == ["detection", "recall_by_family", "evasion"]
-    assert report["detection"]["fp"] == 1
 
 
 def test_campaign_list_orders_by_started_at_not_file_mtime(tmp_path, monkeypatch):

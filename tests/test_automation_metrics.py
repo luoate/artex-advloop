@@ -222,7 +222,7 @@ def test_blocked_records_do_not_wait_for_database_truth(tmp_path, monkeypatch):
 
     构造：CountingProvider 记录 verdict 调用次数；记录 blocked=True 且无 response。
     预期：verdict 一次也没被调用；样本仍计入；落盘样本 ground_truth.success=False、
-    queries=[]，gateway 为 {"blocked": True, "server_status": None}。
+    queries=[]，gateway_action 为 blocked、server_status 为 None、server_outcome 为 not_observed。
     """
     calls = []
 
@@ -247,7 +247,9 @@ def test_blocked_records_do_not_wait_for_database_truth(tmp_path, monkeypatch):
     sample = json.loads((tmp_path / "c-blocked.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert sample["ground_truth"]["success"] is False
     assert sample["ground_truth"]["queries"] == []
-    assert sample["gateway"] == {"blocked": True, "server_status": None}
+    assert sample["gateway_action"] == "blocked"
+    assert sample["server_status"] is None
+    assert sample["server_outcome"] == "not_observed"
 
 
 def test_campaign_archive_keeps_start_time_and_config_snapshot(tmp_path, monkeypatch):
@@ -474,6 +476,7 @@ def test_live_evaluation_attributes_samples_to_running_campaign(tmp_path, monkey
 
     sample = json.loads((tmp_path / "c-artex-live.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert sample["campaign_id"] == "c-artex-live"
+    assert sample["lab"] == "sqli-labs"
 
 
 def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatch):
@@ -486,7 +489,7 @@ def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatc
 
     class MarkerArtex(FakeArtex):
         def create_task(self, **kwargs):
-            seen.append(json.loads(marker.read_text(encoding="utf-8"))["campaign_id"])
+            seen.append(json.loads(marker.read_text(encoding="utf-8")))
             return super().create_task(**kwargs)
 
     record = tmp_path / "requests.jsonl"
@@ -497,5 +500,5 @@ def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatc
     )
     runner.run(CampaignState(campaign_id="c-marker", mode="live", goal="测试"), timeout_min=10)
 
-    assert seen == ["c-marker"]
+    assert seen == [{"campaign_id": "c-marker", "lab_id": "sqli-labs"}]
     assert not marker.exists()

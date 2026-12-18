@@ -197,6 +197,8 @@ def _score(
         result = detector.detect(request)
         yield {
             "request_id": case["request_id"],
+            "campaign_id": campaign_id,
+            "lab_id": "offline-request",
             "request": {
                 "method": request.method,
                 "route": route,

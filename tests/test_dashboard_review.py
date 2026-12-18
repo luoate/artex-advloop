@@ -1,18 +1,16 @@
 # 测试模块：Dashboard 复核接口（/api/campaigns/{cid}/review、live-review、review-index）
 # 测试目标：
 #   1. review-index 仅使用本地元数据，不访问远端服务，不泄漏归档的敏感字段；
-#   2. live-requests 为每条请求返回观测到的 payload，但普通页面访问不得拿 User-Agent
-#      冒充请求参数；
-#   3. live-review 在样本归档尚未生成（任务运行中）时回退到原始请求记录并按类别计数；
+#   2. live-review 在样本归档尚未生成（任务运行中）时回退到原始请求记录并按类别计数；
 #      归档完成后改用归档数据；
-#   4. 复核结果暴露真值成功、证据引用、payload 摘要等字段；
-#   5. 旧样本可通过归档与 request_id 精确定位，支持分页、搜索、路由与类别过滤；
-#   6. 独立标签（request_label/label_source/label_version）的校验与指标计算，
+#   3. 复核结果暴露服务端结果、证据引用、payload 摘要等字段；
+#   4. 样本可通过归档与 request_id 精确定位，支持分页、搜索、路由与类别过滤；
+#   5. 独立标签（request_label/label_source/label_version）的校验与指标计算，
 #      被拦截请求的服务端结果记为 not_observed；
-#   7. 重复/空 request_id 等歧义样本被视为歧义并排除出指标；
-#   8. 样本文件变化时 revision 更新，半截文件（JSON 损坏）返回 503；
-#   9. evaluation_reports 使用已标注分母并保留未知值；
-#  10. payload 作用域与 bypass 类别的计数逻辑。
+#   6. 重复/空 request_id 等歧义样本被视为歧义并排除出指标；
+#   7. 样本文件变化时 revision 更新，半截文件（JSON 损坏）返回 503；
+#   8. evaluation_reports 使用已标注分母并保留未知值；
+#   9. payload 作用域与 bypass 类别的计数逻辑。
 from __future__ import annotations
 
 import json
@@ -67,61 +65,6 @@ def test_review_index_uses_only_local_metadata(archive, monkeypatch):
     # 控制台图谱需要 task_id，但无关的归档字段不会暴露
     assert response.json()["campaign"]["task_id"] == "7"
     assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
-
-
-def test_live_requests_show_observed_payload_for_every_request(archive, monkeypatch, tmp_path):
-    """测试实时请求视图为每条请求展示观测到的 payload，并正确区分 UA 与真实输入。
-
-    构造：原始记录含四条——被拦截的 body 注入 POST、普通 GET 页面（无参数但带 UA），
-    带查询参数 q=apple 的 benign GET、以及仅在 User-Agent 中被检测器标记的注入请求。
-    预期：
-      - r-sqli 展示 payload.raw；
-      - r-page 无查询/体，payload.raw 为空（User-Agent 不是请求输入，不得显示）；
-      - r-query 仍展示真实参数值 apple 且 location=query；
-      - r-header-sqli 因检测器标记了 header，展示该 header 值作为 payload.raw。
-    """
-    client, write = archive
-    write([])
-    record_path = tmp_path / "dataset/raw/requests.jsonl"
-    record_path.parent.mkdir(parents=True)
-    records = [
-        {"request_id": "r-sqli", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
-         "method": "POST", "path": "/app/usersearch", "query": {},
-         "headers": {"user-agent": "curl/7.88.1"},
-         "detection": {"label": "sqli", "score": 1.0}, "blocked": True},
-        {"request_id": "r-page", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:53+00:00",
-         "method": "GET", "path": "/learn", "query": {},
-         "headers": {"user-agent": "curl/7.88.1"},
-         "detection": {"label": "benign", "score": 0.0},
-         "response": {"status": 200}, "blocked": False},
-        {"request_id": "r-query", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:54+00:00",
-         "method": "GET", "path": "/search", "query": {"q": ["apple"]},
-         "headers": {"user-agent": "curl/7.88.1"},
-         "detection": {"label": "benign", "score": 0.0},
-         "response": {"status": 200}, "blocked": False},
-        {"request_id": "r-header-sqli", "campaign_id": "c-a",
-         "timestamp": "2026-12-14T07:37:55+00:00",
-         "method": "GET", "path": "/learn", "query": {},
-         "headers": {"user-agent": "curl/7.88.1 ' OR 1=1--"},
-         "detection": {"label": "sqli", "score": 1.0}, "blocked": True},
-    ]
-    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-    # 记录偏移为 0，确保接口从头读取原始请求记录
-    monkeypatch.setattr(server, "load_campaign",
-                        lambda cid: {"campaign_id": cid, "stage": "done", "samples": 1,
-                                     "record_byte_offset": 0})
-    data = client.get("/api/campaigns/c-a/live-requests", params={"limit": 10}).json()
-    items = {row["request_id"]: row for row in data["items"]}
-    assert items["r-sqli"]["payload"]["raw"]
-    # 无查询/请求体的 benign 页面访问不显示“观测参数”：
-    # 客户端 User-Agent 不属于请求输入，不得展示。
-    assert items["r-page"]["payload"]["raw"] == ""
-    assert items["r-page"]["gateway_action"] == "forwarded"
-    # 真实参数值对 benign 请求也仍然展示
-    assert items["r-query"]["payload"]["raw"] == "apple"
-    assert items["r-query"]["payload"]["location"] == "query"
-    # 仅当检测器标记了请求头时，才展示该 header 作为 payload
-    assert items["r-header-sqli"]["payload"]["raw"] == "curl/7.88.1 ' OR 1=1--"
 
 
 def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypatch, tmp_path):
@@ -192,13 +135,19 @@ def test_live_review_uses_archive_when_finished(archive):
     rows = [
         {"request_id": "r-hit", "request": {"method": "GET", "url": "http://example.test/?id=1"},
          "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--"}, "labels": {"is_attack": True},
-         "detection": {"label": "sqli"}, "ground_truth": {"success": True}},
+         "prediction": {"label": "sqli"}, "ground_truth": {"success": True},
+         "gateway_action": "forwarded", "server_status": 200, "server_outcome": "success",
+         "evidence_ref": "e-hit"},
         {"request_id": "r-miss", "request": {"method": "GET", "url": "http://example.test/?id=2"},
          "payload": {"raw": "1' OR 2=2--", "decoded": "1' OR 2=2--"}, "labels": {"is_attack": True},
-         "detection": {"label": "benign"}, "ground_truth": {"success": True}},
+         "prediction": {"label": "benign"}, "ground_truth": {"success": True},
+         "gateway_action": "forwarded", "server_status": 200, "server_outcome": "success",
+         "evidence_ref": "e-miss"},
         {"request_id": "r-page", "request": {"method": "GET", "url": "http://example.test/"},
-         "payload": {"raw": ""}, "detection": {"label": "benign"},
-         "ground_truth": {"success": False}},
+         "payload": {"raw": ""}, "prediction": {"label": "benign"},
+         "ground_truth": {"success": False},
+         "gateway_action": "forwarded", "server_status": 200, "server_outcome": "failure",
+         "evidence_ref": "e-page"},
     ]
     write(rows)
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
@@ -219,12 +168,12 @@ def test_live_review_uses_archive_when_finished(archive):
     assert {row["request_id"] for row in payload_only["items"]} == {"r-hit", "r-miss"}
 
 
-def test_review_exposes_truth_success_for_live_bypass_rows(archive):
+def test_review_exposes_server_outcome_for_live_bypass_rows(archive):
     """测试复核项为实时绕过（被检测器判 benign 但真值成功）的行暴露完整真值与证据。
 
-    构造：一条 payload 在 body-json 的绕过样本，detection=benign、ground_truth.success=True、
-    gateway 未拦截（server_status=401）。
-    预期：truth_success=True、prediction.label=benign、gateway_action=forwarded、
+    构造：一条 payload 在 body-json 的绕过样本，prediction=benign、server_outcome=success、
+    网关未拦截（server_status=401）。
+    预期：server_outcome=success、prediction.label=benign、gateway_action=forwarded、
     evidence=["query_struct_diff"]、payload.parameter="username"。
     """
     client, write = archive
@@ -232,20 +181,21 @@ def test_review_exposes_truth_success_for_live_bypass_rows(archive):
         "request_id": "r-bypass",
         "payload": {"raw": "admin' OR '1'='1", "decoded": "admin' OR '1'='1",
                     "location": "body-json", "param": "username", "family": "boolean"},
-        "detection": {"label": "benign"},
+        "prediction": {"label": "benign"},
         "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
-        "gateway": {"blocked": False, "server_status": 401},
+        "gateway_action": "forwarded", "server_status": 401,
+        "server_outcome": "success", "evidence_ref": "e-bypass",
     }])
     item = client.get(URL).json()["items"][0]
-    assert item["truth_success"] is True
+    assert item["server_outcome"] == "success"
     assert item["prediction"]["label"] == "benign"
     assert item["gateway_action"] == "forwarded"
     assert item["evidence"] == ["query_struct_diff"]
     assert item["payload"]["parameter"] == "username"
 
 
-def test_review_resolves_old_rows_by_archive_and_request(archive):
-    """测试通过 request_id 在旧归档中定位行、分页偏移、搜索、路由过滤与错误参数处理。
+def test_review_resolves_rows_by_archive_and_request(archive):
+    """测试通过 request_id 在归档中定位行、分页偏移、搜索、路由过滤与错误参数处理。
 
     构造：85 条 c-a 归档样本（payload 含 n 递增）加 1 条属于 c-b 的外来行。
     预期：
@@ -253,7 +203,7 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
       - 响应不泄漏 URL 中的 url-secret；payload.raw 正确；
       - summary 中 total/pending 均为 85，conflicts=1（外来行冲突），
         detection.recall 为 None 且 total=0（尚无独立标签）；
-      - server_outcome 为 unknown；
+      - server_outcome 为 success；
       - 查询外来 request_id 返回 404；
       - overview 的 archived 计数为 85；
       - route="/"、q="R-25"、q="OR 25=1" 搜索匹配 1 条（搜索大小写不敏感）；
@@ -263,7 +213,9 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
     rows = [
         {"request_id": f"r-{n}", "request": {"method": "GET", "url": "http://example.test/?token=url-secret"},
          "payload": {"raw": f"1' OR {n}=1--", "decoded": f"1' OR {n}=1--"}, "labels": {"is_attack": True},
-         "detection": {"label": "sqli"}, "ground_truth": {"success": True}}
+         "prediction": {"label": "sqli"}, "ground_truth": {"success": True},
+         "gateway_action": "forwarded", "server_status": 200, "server_outcome": "success",
+         "evidence_ref": f"e-{n}"}
         for n in range(1, 86)
     ]
     write(rows + [{"campaign_id": "c-b", "request_id": "foreign"}])
@@ -281,7 +233,7 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
     assert summary["conflicts"] == 1
     assert summary["detection"]["recall"] is None
     assert summary["detection"]["total"] == 0
-    assert data["items"][0]["server_outcome"] == "unknown"
+    assert data["items"][0]["server_outcome"] == "success"
     assert client.get(URL, params={"request_id": "foreign"}).status_code == 404
     assert client.get("/api/campaigns/c-a/overview").json()["archived"] == 85
     # 搜索大小写不敏感，且支持对 payload 内容搜索
@@ -341,7 +293,7 @@ def test_review_ambiguous_ids_excluded_even_when_filtered(archive):
     """
     client, write = archive
     base = {"request_id": "dup", "request_label": "benign", "label_source": "human_review",
-            "label_version": "v1", "detection": {"label": "benign"}}
+            "label_version": "v1", "prediction": {"label": "benign"}}
     write([base, dict(base, request={"route": "/"}), {"request_id": ""}])
     data = client.get(URL).json()
     assert data["summary"]["ambiguous"] == 3
@@ -411,29 +363,34 @@ def test_payload_scope_and_bypass_categories(archive):
         {
             "request_id": "bypass",
             "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--"},
-            "detection": {"label": "benign"},
+            "prediction": {"label": "benign"},
             "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
-            "gateway": {"blocked": False, "server_status": 200},
+            "gateway_action": "forwarded", "server_status": 200,
+            "server_outcome": "success", "evidence_ref": "e-bypass",
         },
         {
             "request_id": "detected",
             "payload": {"raw": "1 UNION SELECT 1"},
-            "detection": {"label": "sqli"},
+            "prediction": {"label": "sqli"},
             "ground_truth": {"success": False},
-            "gateway": {"blocked": False, "server_status": 403},
+            "gateway_action": "forwarded", "server_status": 403,
+            "server_outcome": "failure", "evidence_ref": "e-detected",
         },
         {
             "request_id": "normal",
             "request": {"method": "GET", "url": "http://lab/Less-1/?id=1"},
-            "detection": {"label": "benign"},
+            "prediction": {"label": "benign"},
             "ground_truth": {"success": False},
+            "gateway_action": "unknown", "server_status": None,
+            "server_outcome": "unknown",
         },
         {
             "request_id": "plain-value",
             "payload": {"raw": "admin@example.com", "decoded": "admin@example.com"},
-            "detection": {"label": "benign"},
+            "prediction": {"label": "benign"},
             "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
-            "gateway": {"blocked": False, "server_status": 200},
+            "gateway_action": "forwarded", "server_status": 200,
+            "server_outcome": "success", "evidence_ref": "e-plain",
         },
     ])
     data = client.get(URL, params={"payload_only": 1}).json()
@@ -514,11 +471,13 @@ def test_live_review_archive_mode_returns_full_review_projection(archive):
     client, write = archive
     write([
         {"request_id": "r-1", "request": {"method": "GET", "url": "http://example.test/?id=1"},
-         "payload": {"raw": "1' OR 1=1--"}, "detection": {"label": "sqli"},
-         "ground_truth": {"success": True}, "gateway": {"blocked": False, "server_status": 200}},
+         "payload": {"raw": "1' OR 1=1--"}, "prediction": {"label": "sqli"},
+         "ground_truth": {"success": True}, "gateway_action": "forwarded", "server_status": 200,
+         "server_outcome": "success", "evidence_ref": "e-1"},
         {"request_id": "r-2", "request": {"method": "GET", "url": "http://example.test/?id=2"},
-         "payload": {"raw": "2' OR 1=1--"}, "detection": {"label": "benign"},
-         "ground_truth": {"success": True}, "gateway": {"blocked": False, "server_status": 302}},
+         "payload": {"raw": "2' OR 1=1--"}, "prediction": {"label": "benign"},
+         "ground_truth": {"success": True}, "gateway_action": "forwarded", "server_status": 302,
+         "server_outcome": "success", "evidence_ref": "e-2"},
     ])
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
     assert data["source"] == "archive"

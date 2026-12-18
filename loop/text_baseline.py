@@ -158,6 +158,8 @@ def _score(
         result = detector.detect(request)
         yield {
             "request_id": request_id,
+            "campaign_id": campaign_id,
+            "lab_id": "offline-text",
             "request": {"method": request.method, "route": ROUTE},
             "request_label": row.label,
             "label_source": "dataset_annotation",

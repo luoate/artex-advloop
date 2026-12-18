@@ -45,10 +45,13 @@ def _sample(request_id: str, *, attack: bool, success: bool, blocked: bool = Fal
         "source": "live",
         "request": {"method": "POST", "url": "http://lab/login", "headers": {"content-type": "application/json"}},
         # 拦截时无 server_status；未拦截时成功返回 401、失败返回 500
-        "gateway": {"blocked": blocked, "server_status": None if blocked else (401 if success else 500)},
+        "gateway_action": "blocked" if blocked else "forwarded",
+        "server_status": None if blocked else (401 if success else 500),
+        "server_outcome": "not_observed" if blocked else ("success" if success else "failure"),
+        "evidence_ref": None if blocked else "groundtruth:" + request_id,
         "payload": {"raw": "admin' OR '1'='1", "decoded": "admin' OR '1'='1",
                     "location": "body-json", "param": "username", "family": "boolean"},
-        "detection": {"label": "sqli" if detected else "benign", "score": 0.9 if detected else 0.0},
+        "prediction": {"label": "sqli" if detected else "benign", "score": 0.9 if detected else 0.0},
         "ground_truth": {"success": success, "evidence": ["query_struct_diff"] if success else [],
                          "confidence": "high" if success else "low",
                          "query_before": "select * from users where username = '123' limit 1",
@@ -97,7 +100,7 @@ def _write(tmp_path, rows):
     samples.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     # 按样本的 blocked 标记生成对应的原始请求记录
     records.write_text(
-        "".join(json.dumps(_record(row["request_id"], blocked=row["gateway"]["blocked"])) + "\n"
+        "".join(json.dumps(_record(row["request_id"], blocked=row["gateway_action"] == "blocked")) + "\n"
                 for row in rows),
         encoding="utf-8",
     )
@@ -195,7 +198,7 @@ def archive(tmp_path, monkeypatch):
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
     )
     (records_dir / "requests.jsonl").write_text(
-        "".join(json.dumps(_record(row["request_id"], blocked=row["gateway"]["blocked"])) + "\n"
+        "".join(json.dumps(_record(row["request_id"], blocked=row["gateway_action"] == "blocked")) + "\n"
                 for row in rows),
         encoding="utf-8",
     )

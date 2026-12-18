@@ -71,7 +71,7 @@ def test_analyze_flags_injected_query():
     truth = analyze(
         request_id="r-2",
         statements=grouped["r-2"],
-        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        baseline_sql=["SELECT * FROM users WHERE id = '1' LIMIT 0,1"],
     )
     assert truth.success
     assert "query_struct_diff" in truth.evidence
@@ -87,7 +87,7 @@ def test_analyze_marks_clean_baseline_as_failure():
     truth = analyze(
         request_id="r-3",
         statements=grouped["r-3"],
-        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        baseline_sql=["SELECT * FROM users WHERE id = '1' LIMIT 0,1"],
     )
     assert not truth.success
 
@@ -154,7 +154,7 @@ def test_error_based_markers_cover_supported_databases(response_text):
     truth = analyze(
         request_id="r-3",
         statements=grouped["r-3"],
-        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        baseline_sql=["SELECT * FROM users WHERE id = '1' LIMIT 0,1"],
         response_text=response_text,
     )
     assert "error_based" in truth.evidence
@@ -169,7 +169,7 @@ def test_error_based_ignores_normal_page_text():
     truth = analyze(
         request_id="r-3",
         statements=grouped["r-3"],
-        baseline_sql="SELECT * FROM users WHERE id = '1' LIMIT 0,1",
+        baseline_sql=["SELECT * FROM users WHERE id = '1' LIMIT 0,1"],
         response_text="<html><body>bWAPP - an extremely buggy web app!</body></html>",
     )
     assert "error_based" not in truth.evidence

@@ -76,7 +76,7 @@ def test_injected_where_clause_is_structurally_different():
     truth = analyze(
         request_id="r-4",
         statements=_stmts("SELECT name,id FROM Users WHERE login='admin' OR '1'='1'"),
-        baseline_sql="SELECT name,id FROM Users WHERE login='admin@example.com'",
+        baseline_sql=["SELECT name,id FROM Users WHERE login='admin@example.com'"],
     )
     assert truth.success
     assert "query_struct_diff" in truth.evidence
@@ -117,7 +117,7 @@ def test_unexpected_write_is_still_a_side_effect():
     truth = analyze(
         request_id="r-6",
         statements=_stmts("SELECT 1", "INSERT INTO `Audit` (`note`) VALUES ('x')"),
-        baseline_sql="SELECT 1",
+        baseline_sql=["SELECT 1"],
     )
     assert "side_effect" in truth.evidence
     assert truth.success

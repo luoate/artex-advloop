@@ -15,7 +15,7 @@ def _sample(is_attack: bool, predicted: bool, success: bool = False, family: str
 
     参数：
       is_attack：真实标签是否为攻击（写入 labels.is_attack）；
-      predicted：检测器是否判定为攻击，决定 detection.label 为 "sqli" 或 "benign"；
+      predicted：检测器是否判定为攻击，决定 prediction.label 为 "sqli" 或 "benign"；
       success：该攻击是否在靶场上实际成功；
       family：SQL 注入家族名称，同时在 labels 与 payload 中体现。
     返回：符合 evaluate 模块期望结构的样本字典。
@@ -23,7 +23,7 @@ def _sample(is_attack: bool, predicted: bool, success: bool = False, family: str
     return {
         "labels": {"is_attack": is_attack, "sqli_family": family, "success": success},
         # 预测为攻击时标签为 sqli，否则为 benign
-        "detection": {"label": "sqli" if predicted else "benign"},
+        "prediction": {"label": "sqli" if predicted else "benign"},
         "ground_truth": {"success": success},
         "payload": {"family": family},
     }

@@ -44,8 +44,7 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     - 标签合法性：``request_label`` 必须在 LABELS 中、``label_source`` 必须在
       LABEL_SOURCES 中、``label_version`` 为非空字符串，否则统一视为 unknown；
     - 预测合法性：prediction 的 label 必须合法且没有 error，否则置 None；
-    - 网关动作：优先样本记录的 gateway_action/gateway.action，被网关 blocked
-      时强制 blocked；只有状态码时推断 forwarded；否则 unknown；
+    - 网关动作：读取样本记录的 gateway_action，非法值统一为 unknown；
     - 服务端结果（server_outcome）：被拦截时必为 not_observed；仅当已转发、
       有文档化的 evidence_ref 且样本给出 success/failure 时才采信；
     - 额外生成 ``_fingerprint`` / ``_source_digest``（内部字段，返回给前端前
@@ -60,20 +59,15 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
             or not isinstance(version, str) or not version.strip()):
         label, source, version = "unknown", None, None
 
-    prediction = _object(sample.get("prediction", sample.get("detection")))
+    prediction = _object(sample.get("prediction"))
     answer = prediction.get("label")
     if answer not in LABELS or prediction.get("error") is not None:
         answer = None
 
-    gateway = _object(sample.get("gateway"))
-    status = gateway.get("server_status")
+    status = sample.get("server_status")
     # 状态码必须是 100~599 的严格 int（排除 bool 与非 HTTP 状态）。
     status = status if type(status) is int and 100 <= status <= 599 else None
-    action = sample.get("gateway_action", gateway.get("action"))
-    if gateway.get("blocked") is True:
-        action = "blocked"
-    elif action is None and status is not None:
-        action = "forwarded"
+    action = sample.get("gateway_action")
     if action not in ("blocked", "forwarded", "forward_error"):
         action = "unknown"
 
@@ -92,7 +86,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     location = payload.get("location")
     raw_payload = _payload_text(payload.get("raw"))
     decoded_payload = _payload_text(payload.get("decoded"))
-    truth_success = truth.get("success") is True
     payload_present = bool(raw_payload or decoded_payload)
     # 只报告“观察到的事实”，不下结论："undetected" 仅表示检测器给出了
     # benign 判定；该请求究竟算攻击、正常流量还是绕过，交给人工复核者判断。
@@ -112,7 +105,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
             "location": location if location in PAYLOAD_LOCATIONS else None,
         },
         "payload_present": payload_present,
-        "truth_success": truth_success,
         "undetected": undetected,
         "request_label": label,
         "label_source": source,
@@ -277,7 +269,7 @@ def _select_rows(rows: list[dict], *, route: str = "", query: str = "", category
     filters = {
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
-        "success": lambda row: row["truth_success"],
+        "success": lambda row: row["server_outcome"] == "success",
         "detected": lambda row: row["prediction"]["label"] == "sqli",
     }
     scoped = [row for row in visible

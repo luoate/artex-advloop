@@ -34,7 +34,7 @@ from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
-from loop.orchestrator import _blocked_response, capture_baseline, evaluate
+from loop.orchestrator import _blocked_response, canonical_result, capture_baseline
 
 # campaign 状态 JSON 的保存目录（相对于工作目录）。
 CAMPAIGN_DIR = "reports/campaigns"
@@ -44,11 +44,11 @@ SAMPLE_DIR = "dataset/samples"
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
 
-def set_active_campaign(campaign_id: str) -> None:
-    """写入当前实时实验标识，供网关为不带 x-campaign-id 的 ARTEX 请求标注归属。"""
+def set_active_campaign(campaign_id: str, lab_id: str = "") -> None:
+    """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign 与 lab。"""
     ACTIVE_CAMPAIGN_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = ACTIVE_CAMPAIGN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"campaign_id": campaign_id}), encoding="utf-8")
+    tmp.write_text(json.dumps({"campaign_id": campaign_id, "lab_id": lab_id}), encoding="utf-8")
     os.replace(tmp, ACTIVE_CAMPAIGN_FILE)
 
 
@@ -384,8 +384,8 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     }
 
 
-def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str) -> dict:
-    """把一条网关记录 + 真值判定转换为归档样本字典。
+def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str) -> dict:
+    """把一条网关记录 + 真值判定转换为规范样本字典。
 
     参数：
       record      : 网关记录（含 request_id/campaign_id/lab_id/method/url/headers/
@@ -395,6 +395,7 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
                     保留以统一调用签名/未来扩展）。
       campaign_id : 当前 campaign 标识；ARTEX 请求不带 x-campaign-id 头，不能依赖
                     网关记录里的空 campaign_id，必须由发起方写入。
+      lab_id      : 当前靶场标识；ARTEX 请求不带 x-lab-id 头，必须由发起方写入。
     返回：
       样本字典：
         sample_id = "s-" + request_id（缺失时随机 8 位 hex）,
@@ -402,12 +403,13 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         source="live",
         attack_success (bool，truth.success),
         request{method,url,headers},
-        gateway{blocked, server_status(被拦截为 None)},
         payload = _payload_from_record(...),
-        detection = 原检测结果,
+        prediction = 检测结果,
+        request_label/label_source/label_version = 初始未知标签（等待人工复核），
+        gateway_action/server_status/server_outcome/evidence_ref = 标准结果字段,
         ground_truth = asdict(truth) 或 {},
         labels = {is_attack: True, attack_type: "sqli",
-                  sqli_family: payload.family（unknown 时回退 detection hits 推断的 family）,
+                  sqli_family: payload.family（unknown 时回退 prediction hits 推断的 family）,
                   success, evaded}。
     说明：
       本函数给出的 labels 是初始默认值；调用方 _evaluate 会根据检测/真值重新
@@ -419,11 +421,14 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
     if payload["family"] == "unknown":
         # payload 候选未能归类时，尽量沿用检测命中给出的家族。
         payload["family"] = family
+    request_id = record.get("request_id", "")
+    blocked = bool(record.get("blocked"))
+    result = canonical_result(blocked, (record.get("response") or {}).get("status"), truth, request_id)
     return {
-        "sample_id": "s-" + record.get("request_id", uuid.uuid4().hex[:8]),
-        "request_id": record.get("request_id", ""),
+        "sample_id": "s-" + request_id if request_id else "s-" + uuid.uuid4().hex[:8],
+        "request_id": request_id,
         "campaign_id": campaign_id,
-        "lab": record.get("lab_id", ""),
+        "lab": lab_id,
         "source": "live",
         "attack_success": bool(truth.success) if truth is not None else False,
         "request": {
@@ -431,12 +436,12 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "url": record.get("url", ""),
             "headers": record.get("headers", {}),
         },
-        "gateway": {
-            "blocked": bool(record.get("blocked")),
-            "server_status": (record.get("response") or {}).get("status"),
-        },
         "payload": payload,
-        "detection": detection,
+        "prediction": dict(detection),
+        "request_label": "unknown",
+        "label_source": None,
+        "label_version": None,
+        **result,
         "ground_truth": asdict(truth) if truth is not None else {},
         "labels": {
             "is_attack": True,
@@ -629,7 +634,7 @@ class CampaignRunner:
             # 避免把历史 campaign 的记录算进本轮结果。
             state.record_offset = count_records(self.record_path)
             state.record_byte_offset = os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
-            set_active_campaign(state.campaign_id)
+            set_active_campaign(state.campaign_id, self.lab_id)
             state.stage = "running"
             save_campaign(state)
 
@@ -885,7 +890,7 @@ class CampaignRunner:
                     )
                 except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
-            sample = _sample_from_record(record, truth, key, state.campaign_id)
+            sample = _sample_from_record(record, truth, key, state.campaign_id, self.lab_id)
             flagged = detection.get("label") == "sqli"
             injected = truth is not None and truth.success
             # 请求属于攻击尝试当且仅当 SQL 真被注入，或检测器标记了它；
@@ -1034,16 +1039,18 @@ def run_simulated_campaign(
             else:
                 truth = provider.verdict(sample.request_id, key=key, observed_duration_ms=latency)
             row["ground_truth"] = asdict(truth)
-            row["gateway"] = {
-                "blocked": blocked,
-                "server_status": None if blocked else (sample.response or {}).get("status"),
-            }
+            row["request_label"] = "unknown"
+            row["label_source"] = None
+            row["label_version"] = None
+            row.update(canonical_result(
+                blocked, (sample.response or {}).get("status"), truth, sample.request_id,
+            ))
             row["labels"] = {
                 "is_attack": True,
                 "attack_type": "sqli",
                 "sqli_family": sample.payload.get("family", "unknown"),
                 "success": truth.success,
-                "evaded": truth.success and (sample.detection or {}).get("label") != "sqli",
+                "evaded": truth.success and (sample.prediction or {}).get("label") != "sqli",
             }
             samples.append(row)
 

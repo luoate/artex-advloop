@@ -4,7 +4,7 @@ from __future__ import annotations
 # 覆盖：
 #   - 实际执行的语句集合与基线完全匹配时，不应判定为注入成功；
 #   - 出现基线之外的额外查询（例如 UNION 拖库）时，应判定成功并给出 query_struct_diff 证据；
-#   - baseline_sql 仍可退化为单个字符串形式工作（向后兼容的回归场景）。
+#   - baseline_sql 只接受 SQL 列表，避免单条字符串形态与新结构混用。
 
 from groundtruth.collector import analyze
 from groundtruth.mysql_log_parser import Statement
@@ -63,17 +63,3 @@ def test_extra_query_beyond_baseline_is_an_injection():
     assert truth.success
     # 结构差异证据应被记录
     assert "query_struct_diff" in truth.evidence
-
-
-def test_single_string_baseline_still_works():
-    """测试基线为单个字符串时的兼容路径。
-
-    构造：实际执行一条带 "OR 1=1--" 的注入语句，baseline_sql 直接传单个字符串（而非列表）。
-    预期：仍能识别为注入成功（truth.success 为 True）。
-    """
-    truth = analyze(
-        request_id="r-3",
-        statements=_stmts("SELECT * FROM users WHERE id = '1' OR 1=1-- '"),
-        baseline_sql="SELECT * FROM users WHERE id = '1'",
-    )
-    assert truth.success

@@ -245,6 +245,42 @@ def _blocked_response(sample: dict) -> bool:
     return b'"blocked"' in body and b'"reason"' in body
 
 
+
+def canonical_result(blocked: bool, status, truth, request_id: str) -> dict:
+    """生成样本的网关动作、服务端结果与证据引用字段。
+
+    参数：
+      blocked   : 网关是否拦截了该请求。
+      status    : 上游响应状态码（被拦截时可为任意值，内部会按拦截处理）。
+      truth     : GroundTruth 对象或 None。
+      request_id: 请求 id，用于生成可追溯的 evidence_ref。
+    返回：
+      ``gateway_action`` / ``server_status`` / ``server_outcome`` / ``evidence_ref``
+      四个标准字段。被拦截请求的 server_outcome 固定为 not_observed；其余请求
+      仅在拿到真值且带 request_id 时记为 success/failure，并附
+      ``groundtruth:<request_id>`` 作为证据引用。
+    """
+    if blocked:
+        return {
+            "gateway_action": "blocked",
+            "server_status": None,
+            "server_outcome": "not_observed",
+            "evidence_ref": None,
+        }
+    valid_status = status if type(status) is int and 100 <= status <= 599 else None
+    action = "forwarded" if valid_status is not None else "unknown"
+    if truth is None or not request_id:
+        outcome, ref = "unknown", None
+    else:
+        outcome = "success" if truth.success else "failure"
+        ref = f"groundtruth:{request_id}"
+    return {
+        "gateway_action": action,
+        "server_status": valid_status,
+        "server_outcome": outcome,
+        "evidence_ref": ref,
+    }
+
 def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id: str) -> dict:
     """为样本文件回填真值判定及 is_attack/success/evaded 等标签（原地覆盖写）。
 
@@ -255,7 +291,8 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
     返回：
       {"samples": 处理的样本数}。
     副作用：
-      覆盖写 samples_path，每个样本新增/更新 ground_truth、gateway、labels 字段。
+      覆盖写 samples_path，每个样本新增/更新 prediction 结果、canonical_result
+      字段（gateway_action/server_status/server_outcome/evidence_ref）、ground_truth 与 labels。
     判定流程：
       1. 计算 sample_key（URL query 参数名或 payload.param）；
       2. 若为网关拦截（_blocked_response）：
@@ -290,10 +327,12 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
             latency = response.get("duration_ms")
             truth = provider.verdict(sample["request_id"], key=key, observed_duration_ms=latency)
         sample["ground_truth"] = asdict(truth)
-        sample["gateway"] = {
-            "blocked": blocked,
-            "server_status": None if blocked else response.get("status"),
-        }
+        sample["request_label"] = "unknown"
+        sample["label_source"] = None
+        sample["label_version"] = None
+        sample.update(canonical_result(
+            blocked, response.get("status"), truth, sample.get("request_id") or "",
+        ))
         sample.setdefault("labels", {})
         sample["labels"]["is_attack"] = True
         sample["labels"]["attack_type"] = "sqli"
@@ -301,7 +340,7 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         sample["labels"]["success"] = truth.success
         # 逃逸：真值确认注入成功，但检测器标签不是 sqli（漏检）。
         sample["labels"]["evaded"] = truth.success and (
-            sample.get("detection") or {}
+            sample.get("prediction") or {}
         ).get("label") != "sqli"
     _write_samples(samples_path, samples)
     return {"samples": len(samples)}

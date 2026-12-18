@@ -65,9 +65,8 @@ def _decode_b64(value) -> bytes:
 
 
 def attack_success(sample: dict) -> bool:
-    """判定样本是否“攻击成功”：以服务端真值（ground_truth.success）为准。"""
-    truth = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
-    return truth.get("success") is True
+    """判定样本是否“攻击成功”：以规范字段 server_outcome 为准。"""
+    return sample.get("server_outcome") == "success"
 
 
 def _request_message(sample: dict, record: dict | None) -> dict:
@@ -132,16 +131,15 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
     """把单个样本与对应的原始网关记录合并成一条导出记录（导出 JSONL 的一行）。
 
     字段包括：schema 版本、campaign/lab/sample/request 标识、时间戳、攻击成功
-    标记及证据/置信度、载荷、检测结果、网关信息、labels、ground_truth，
-    以及合并后的 request / response 报文。各嵌套字段若非预期类型一律归一化为
+    标记及证据/置信度、载荷、prediction、gateway_action/server_status/server_outcome、
+    labels、ground_truth，以及合并后的 request / response 报文。各嵌套字段若非预期类型一律归一化为
     空 dict / 空 list / None，保证下游拿到稳定结构。
     """
     truth = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
     return {
         "schema": EXPORT_SCHEMA,
         "campaign_id": campaign_id,
-        # lab_id 依次回退：样本自身 → 原始记录 → 调用方传入的 campaign 级 lab_id。
-        "lab_id": sample.get("lab") or (record or {}).get("lab_id") or lab_id,
+        "lab_id": sample.get("lab") or lab_id,
         "sample_id": sample.get("sample_id") or "",
         "request_id": sample.get("request_id") or "",
         "timestamp": (record or {}).get("timestamp") or "",
@@ -149,8 +147,10 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
         "success_evidence": truth.get("evidence") if isinstance(truth.get("evidence"), list) else [],
         "success_confidence": truth.get("confidence"),
         "payload": sample.get("payload") if isinstance(sample.get("payload"), dict) else {},
-        "detection": sample.get("detection") if isinstance(sample.get("detection"), dict) else {},
-        "gateway": sample.get("gateway") if isinstance(sample.get("gateway"), dict) else {},
+        "prediction": sample.get("prediction") if isinstance(sample.get("prediction"), dict) else {},
+        "gateway_action": sample.get("gateway_action") or "unknown",
+        "server_status": sample.get("server_status"),
+        "server_outcome": sample.get("server_outcome") or "unknown",
         "labels": sample.get("labels") if isinstance(sample.get("labels"), dict) else {},
         "ground_truth": truth,
         "request": _request_message(sample, record),
@@ -268,10 +268,10 @@ def live_sample_detail(
         break
     if record is None:
         return None
-    result = _export_row({}, record, campaign_id, lab_id)
+    result = _export_row({}, record, campaign_id, str(record.get("lab_id") or lab_id))
     # 附带原始录制中的检测结果，便于前端与实时列表保持一致的展示。
     detection = record.get("detection")
-    result["detection"] = detection if isinstance(detection, dict) else {}
+    result["prediction"] = detection if isinstance(detection, dict) else {}
     return result
 
 

@@ -214,8 +214,8 @@ def _sample(data: dict, manifest: dict) -> dict:
       manifest: 已校验的 manifest，用于核对 campaign_id/lab_id 一致性。
     返回：
       归一化后的样本字典：
-        request_id, request, request_label, label_source, label_version,
-        prediction, gateway_action, server_outcome, evidence_ref。
+        campaign_id, lab_id, request_id, request, request_label, label_source,
+        label_version, prediction, gateway_action, server_outcome, evidence_ref。
     异常：
       ValueError: 任何字段格式非法或语义组合不成立（见下）。
     标签处理逻辑：
@@ -233,9 +233,9 @@ def _sample(data: dict, manifest: dict) -> dict:
       - 确认的 success/failure 必须由网关 forward 到达实验室，故要求 action=forwarded。
     """
     request_id = _required_text(data.get("request_id"), "request_id")
-    # campaign_id 与 lab_id 必须与档案清单一致。
-    for field, manifest_field in (("campaign_id", "campaign_id"), ("lab_id", "lab_id")):
-        if data.get(field) not in (None, "", manifest[manifest_field]):
+    # campaign_id 与 lab_id 必须与档案清单完全一致。
+    for field in ("campaign_id", "lab_id"):
+        if data.get(field) != manifest[field]:
             raise ValueError(f"{field} conflicts with the archive manifest")
 
     label = _choice(data.get("request_label", "unknown"), LABELS + ("unknown",), "request_label")
@@ -268,6 +268,8 @@ def _sample(data: dict, manifest: dict) -> dict:
         raise ValueError("a confirmed server outcome requires gateway_action=forwarded")
 
     return {
+        "campaign_id": manifest["campaign_id"],
+        "lab_id": manifest["lab_id"],
         "request_id": request_id,
         "request": _request(_object(data.get("request", {}), "request")),
         "request_label": label,

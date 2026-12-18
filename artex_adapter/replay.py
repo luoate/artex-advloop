@@ -32,7 +32,7 @@ class ReplaySample:
         payload: 载荷元信息字典（raw/decoded/location/param/family）。
         request: 实际发出的请求信息（method/url/headers）。
         response: 响应信息（状态码、base64 正文、长度、耗时、后续请求状态）。
-        detection: 网关检测结果（label/score/hits/检测器名称与版本）。
+        prediction: 网关检测结果（label/score/hits/检测器名称与版本）。
         ground_truth: 服务端真值结果（由后续流程填充）。
         labels: 标签信息（由后续流程填充）。
     """
@@ -46,7 +46,7 @@ class ReplaySample:
     payload: dict
     request: dict
     response: dict
-    detection: dict = field(default_factory=dict)
+    prediction: dict = field(default_factory=dict)
     ground_truth: dict = field(default_factory=dict)
     labels: dict = field(default_factory=dict)
 
@@ -133,7 +133,7 @@ class ReplayHarness:
                 默认取 raw）、``decoded`` 与 ``family``。
 
         返回:
-            记录请求、响应与检测结果的 ``ReplaySample``。
+            记录请求、响应与预测结果的 ``ReplaySample``。
 
         异常:
             httpx 请求异常会向上抛出（由调用方处理）。
@@ -297,7 +297,7 @@ class ReplayHarness:
                 "follow_up_status": follow_up_status,
                 "pre_statuses": pre_statuses,
             },
-            detection={
+            prediction={
                 "label": response.headers.get("x-gt-label", ""),
                 # 请求头缺失或非法时回退为 0.0。
                 "score": float(response.headers.get("x-gt-score", 0) or 0),

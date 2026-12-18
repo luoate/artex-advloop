@@ -39,29 +39,31 @@ app = FastAPI(title="ARTEX detection gateway")
 state: dict = {}
 # 记录文件写入锁：多个并发请求同时追加 JSONL 时需要串行化，避免行内容交错。
 _record_lock = threading.Lock()
-# 当前实时实验标识文件：由控制台在运行实时实验期间写入，供没有 x-campaign-id 的 ARTEX 请求归属。
+# 当前实时实验归属文件：由控制台在运行实时实验期间写入，供没有 x-campaign-id /
+# x-lab-id 的 ARTEX 请求标注 campaign 与 lab。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
 
-def _active_campaign_id() -> str:
-    """读取当前实时实验 ID；文件不存在或格式异常时返回空字符串。"""
+def _active_marker() -> dict:
+    """读取当前实时实验归属（campaign_id 与 lab_id）；文件缺失或异常时返回空字段。"""
     try:
         info = ACTIVE_CAMPAIGN_FILE.stat()
     except OSError:
-        return ""
+        return {"campaign_id": "", "lab_id": ""}
     stamp = (info.st_mtime_ns, info.st_size)
-    cached = state.get("active_campaign_cache")
+    cached = state.get("active_marker_cache")
     if cached and cached[0] == stamp:
         return cached[1]
     try:
         data = json.loads(ACTIVE_CAMPAIGN_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    campaign_id = data.get("campaign_id") if isinstance(data, dict) else ""
-    if not isinstance(campaign_id, str):
-        campaign_id = ""
-    state["active_campaign_cache"] = (stamp, campaign_id)
-    return campaign_id
+    marker = {
+        key: data.get(key) if isinstance(data, dict) and isinstance(data.get(key), str) else ""
+        for key in ("campaign_id", "lab_id")
+    }
+    state["active_marker_cache"] = (stamp, marker)
+    return marker
 
 
 class _NoCookieJar(httpx.Cookies):
@@ -181,8 +183,8 @@ def _record_request(req: Request, body: bytes) -> dict:
     """
     return {
         "request_id": req.state.request_id,
-        "campaign_id": req.headers.get("x-campaign-id", "") or _active_campaign_id(),
-        "lab_id": req.headers.get("x-lab-id", ""),
+        "campaign_id": req.headers.get("x-campaign-id", "") or _active_marker()["campaign_id"],
+        "lab_id": req.headers.get("x-lab-id", "") or _active_marker()["lab_id"],
         "timestamp": req.state.started_at,
         "method": req.method,
         "url": str(req.url),
