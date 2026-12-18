@@ -2,16 +2,13 @@
 
 本模块管理所有可被对抗实验使用的靶场（如 sqli-labs、dvwa、dvna、juice-shop、
 bwapp、vulnado）：从 ``labs/catalog.json`` 读取目录条目（含启动/停止/重置脚本
-命令与元信息），结合本地覆盖文件与环境变量决定哪些靶场处于启用状态，并通过
-WSL 在 Docker 所在发行版里执行启停脚本、通过 HTTP 健康检查探测服务状态。
+命令与元信息），并通过 WSL 在 Docker 所在发行版里执行启停脚本、通过 HTTP
+健康检查探测服务状态。
 
 核心概念：
 - CATALOG：目录中全部靶场（含候选 candidate）；
-- LABS：仅当前启用的靶场（由 enabled 标志过滤）；
-- 启用优先级：环境变量 LABS_DISABLED / LABS_ENABLED（仅本次进程有效）>
-  本地覆盖文件 .local/labs.json > catalog.json 中的 enabled 默认值；
 - 实验开始时按需启动所选靶场（``start_for_experiment``），实验结束后关闭
-  （``stop_for_experiment``），不会把它持久标记为启用。
+  （``stop_for_experiment``）。
 
 与项目其他模块的关系：
 - dashboard/server.py /api/state、/api/labs/* 与启动实验接口调用本模块；
@@ -38,8 +35,6 @@ LABS_ROOT = Path(__file__).resolve().parent.parent / "labs"
 # 所有靶场（已集成 + 候选）的唯一数据来源。运行时可不可用由健康检查决定；
 # 实验（campaign）会按需启动所选靶场。
 CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
-# 旧版启用/禁用覆盖文件，仅为兼容旧 API 客户端而保留。
-OVERRIDE_PATH = Path(os.getenv("LABS_OVERRIDE", str(LABS_ROOT.parent / ".local" / "labs.json")))
 # 按需运行安装脚本时是否需要 sudo 前缀：Windows/WSL 默认用免密 sudo；
 # Linux 原生环境默认不使用 sudo（若用户需要可用 LAB_SUDO 环境变量覆盖）。
 LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n" if os.name == "nt" else "")
@@ -62,7 +57,6 @@ class LabSpec:
     notes: str = ""
     entry_url: str = ""
     reset_cmd: str = ""
-    enabled: bool = True
     status: str = "integrated"    # 集成状态："integrated"（已集成） | "candidate"（候选）
     language: str = ""
     framework: str = ""
@@ -109,35 +103,6 @@ def _substitute(value: str) -> str:
     return value.replace("{wsl_root}", _wsl_root())
 
 
-def _parse_env_set(name: str) -> set[str]:
-    """解析逗号分隔的环境变量为去空白、去空项的集合（如 LABS_ENABLED）。"""
-    return {item.strip() for item in os.getenv(name, "").split(",") if item.strip()}
-
-
-def _read_overrides() -> dict[str, bool]:
-    """读取本地覆盖文件中的启用状态映射；文件缺失或格式异常时返回空字典。
-
-    只信任 ``{"enabled": {lab_id: bool}}`` 结构；值统一转换为 bool 防止脏数据。
-    """
-    try:
-        data = json.loads(OVERRIDE_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    enabled = data.get("enabled") if isinstance(data, dict) else None
-    if not isinstance(enabled, dict):
-        return {}
-    return {str(key): bool(value) for key, value in enabled.items()}
-
-
-def _write_overrides(overrides: dict[str, bool]) -> None:
-    """原子写入本地覆盖文件：先写 .json.tmp 再 replace，避免写到一半损坏配置。"""
-    OVERRIDE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    pending = OVERRIDE_PATH.with_suffix(".json.tmp")
-    pending.write_text(json.dumps({"enabled": overrides}, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
-    pending.replace(OVERRIDE_PATH)
-
-
 def _read_catalog() -> dict[str, dict]:
     """读取靶场目录 JSON，返回 ``{lab_id: entry}`` 原始字典。
 
@@ -152,19 +117,7 @@ def _read_catalog() -> dict[str, dict]:
     return labs if isinstance(labs, dict) else {}
 
 
-def _resolve_enabled(lab_id: str, default: bool, overrides: dict[str, bool],
-                     env_on: set[str], env_off: set[str]) -> bool:
-    """按优先级决定某靶场是否启用：环境变量（仅本进程）> 本地覆盖 > 目录默认值。"""
-    if lab_id in env_off:
-        return False
-    if lab_id in env_on:
-        return True
-    if lab_id in overrides:
-        return overrides[lab_id]
-    return bool(default)
-
-
-def _spec_from_entry(lab_id: str, raw: dict, enabled: bool) -> LabSpec:
+def _spec_from_entry(lab_id: str, raw: dict) -> LabSpec:
     """把 catalog.json 中的原始条目字典规范化为 ``LabSpec``。
 
     对每个字段做类型兜底与默认值处理；
@@ -186,7 +139,6 @@ def _spec_from_entry(lab_id: str, raw: dict, enabled: bool) -> LabSpec:
         notes=str(raw.get("notes") or ""),
         entry_url=str(raw.get("entry_url") or raw.get("health_url") or raw.get("upstream") or ""),
         reset_cmd=_substitute(str(raw.get("reset_cmd") or "")),
-        enabled=enabled,
         status=str(raw.get("status") or ("integrated" if raw.get("start_cmd") else "candidate")),
         language=str(raw.get("language") or ""),
         framework=str(raw.get("framework") or ""),
@@ -202,46 +154,31 @@ def _spec_from_entry(lab_id: str, raw: dict, enabled: bool) -> LabSpec:
 
 
 def reload() -> None:
-    """（重新）加载靶场目录与运行时覆盖配置到模块全局变量 CATALOG / LABS。
+    """（重新）加载靶场目录到模块全局变量 CATALOG。
 
-    读取覆盖文件与环境变量 LABS_ENABLED/LABS_DISABLED，逐条构造 LabSpec，
-    跳过非 dict 的脏条目，并同步计算启用子集 LABS。模块导入时调用一次；
-    修改启用状态后也会调用以刷新内存缓存。
-    （原英文 docstring：(Re)load the catalog and its runtime overrides into module globals.）
+    逐条构造 LabSpec，跳过非 dict 的脏条目。模块导入时调用一次。
     """
-    global CATALOG, LABS
-    overrides = _read_overrides()
-    env_on, env_off = _parse_env_set("LABS_ENABLED"), _parse_env_set("LABS_DISABLED")
+    global CATALOG
     catalog: dict[str, LabSpec] = {}
     for lab_id, raw in _read_catalog().items():
         if not isinstance(raw, dict):
             continue
-        enabled = _resolve_enabled(lab_id, raw.get("enabled", False), overrides, env_on, env_off)
-        catalog[str(lab_id)] = _spec_from_entry(str(lab_id), raw, enabled)
+        catalog[str(lab_id)] = _spec_from_entry(str(lab_id), raw)
     CATALOG = catalog
-    LABS = {lab_id: spec for lab_id, spec in catalog.items() if spec.enabled}
 
 
-# 模块级缓存：CATALOG 为全部条目，LABS 仅包含已启用条目。
+# 模块级缓存：CATALOG 为全部条目。
 CATALOG: dict[str, LabSpec] = {}
-LABS: dict[str, LabSpec] = {}
 reload()
 
 
-def get(lab_id: str) -> LabSpec | None:
-    """按 ID 获取已启用的靶场规格；未启用或不存在返回 None。（仅限已启用靶场）"""
-    return LABS.get(lab_id)
-
-
-def list_catalog(active_lab_id: str | None = None) -> list[dict]:
+def list_catalog() -> list[dict]:
     """返回目录中全部靶场条目，附带当前健康状态与可执行操作标记。
 
     对状态为 integrated 且配置了 health_url 的靶场并发做健康探测（每个超时
     1 秒），用线程池缩短总等待时间；探测异常统一视为 ``{"ok": False, "status": 0}``。
-    返回每个条目包含 state_of 字段，以及 enabled、catalog_status、can_run
-    （有启停命令）、can_reset、语言/框架/数据库/场景等元数据。
-    参数 ``active_lab_id`` 目前未在函数体内使用（保留在接口签名中兼容调用方）。
-    （原英文 docstring：Every catalog entry with its current health and available operations.）
+    返回每个条目包含 state_of 字段，以及 catalog_status、can_run（有启停命令）、
+    can_reset、语言/框架/数据库/场景等元数据。
     """
     probe_specs = {
         lab_id: spec for lab_id, spec in CATALOG.items()
@@ -267,7 +204,6 @@ def list_catalog(active_lab_id: str | None = None) -> list[dict]:
         if lab_id in health_by_id:
             state.update({"running": health_by_id[lab_id]["ok"], "status": health_by_id[lab_id]["status"]})
         state.update({
-            "enabled": spec.enabled,
             "catalog_status": spec.status,
             "can_run": bool(spec.start_cmd and spec.stop_cmd),
             "can_reset": bool(spec.reset_cmd),
@@ -284,33 +220,6 @@ def list_catalog(active_lab_id: str | None = None) -> list[dict]:
         })
         output.append(state)
     return output
-
-
-def set_enabled(lab_id: str, enabled: bool) -> dict:
-    """持久设置某靶场的启用/禁用状态并刷新内存缓存。
-
-    写入策略：若目标状态与 catalog 默认值一致，则从本地覆盖中移除该条目
-    （保持覆盖文件精简）；否则写入覆盖。覆盖为空时删除覆盖文件。
-    返回 ``{ok, lab_id, enabled, running}``；未知靶场返回 ok=False。
-    若已启用，会同步探测其当前健康状态作为 running。
-    副作用：修改 .local/labs.json 并调用 reload()。
-    """
-    catalog = _read_catalog()
-    if lab_id not in catalog:
-        return {"ok": False, "error": "未知靶场"}
-    overrides = _read_overrides()
-    default_enabled = bool(catalog[lab_id].get("enabled", False))
-    if bool(enabled) == default_enabled:
-        overrides.pop(lab_id, None)
-    else:
-        overrides[lab_id] = bool(enabled)
-    if overrides:
-        _write_overrides(overrides)
-    else:
-        OVERRIDE_PATH.unlink(missing_ok=True)
-    reload()
-    return {"ok": True, "lab_id": lab_id, "enabled": bool(enabled),
-            "running": lab_id in LABS and health(LABS[lab_id])["ok"] if lab_id in LABS else False}
 
 
 def _run(script: str, timeout: int = 180) -> dict:
@@ -398,35 +307,10 @@ def state_of(spec: LabSpec, *, probe: bool = True) -> dict:
     }
 
 
-def list_states() -> list[dict]:
-    """返回所有已启用靶场的状态（带健康探测的条目并发探测）。
-
-    （原英文 docstring：Enabled labs only; candidates stay hidden until switched on.）
-    """
-    specs = list(LABS.values())
-    probe_specs = [spec for spec in specs if spec.health_url]
-    health_by_id = {}
-    if probe_specs:
-        with ThreadPoolExecutor(max_workers=max(1, len(probe_specs))) as executor:
-            futures = {spec.lab_id: executor.submit(health, spec) for spec in probe_specs}
-            for lab_id, future in futures.items():
-                try:
-                    health_by_id[lab_id] = future.result()
-                except Exception:
-                    health_by_id[lab_id] = {"ok": False, "status": 0}
-    output = []
-    for spec in specs:
-        state = state_of(spec, probe=False)
-        if spec.lab_id in health_by_id:
-            state.update(running=health_by_id[spec.lab_id]["ok"], status=health_by_id[spec.lab_id]["status"])
-        output.append(state)
-    return output
-
-
 def start(lab_id: str) -> dict:
-    """手动启动一个已启用靶场。
+    """手动启动一个已接入靶场。
 
-    前置校验：目录中存在、已启用、配置了 start_cmd；若健康检查已 ok 直接返回
+    前置校验：目录中存在、配置了 start_cmd；若健康检查已 ok 直接返回
     ``{ok: True, already_running: True}``，不重复执行脚本。启动脚本超时 300 秒，
     执行后通过健康检查确认 running。
     返回 _run 的结果并附加 lab_id 与 running。
@@ -434,8 +318,6 @@ def start(lab_id: str) -> dict:
     spec = CATALOG.get(lab_id)
     if spec is None:
         return {"ok": False, "error": "未知靶场"}
-    if not spec.enabled:
-        return {"ok": False, "error": "该靶场未启用；请先在「环境与设置」启用"}
     if not spec.start_cmd:
         return {"ok": False, "error": "该靶场尚未接入部署脚本"}
     if health(spec)["ok"]:
@@ -463,12 +345,10 @@ def stop(lab_id: str) -> dict:
 
 
 def start_for_experiment(lab_id: str) -> dict:
-    """为一次实验（campaign）按需启动目录中的靶场，但不把它持久标为启用。
+    """为一次实验（campaign）按需启动目录中的靶场。
 
-    与 ``start`` 的区别：
-    - 允许启动未启用的靶场（只要它已在目录中）；
-    - 要求靶场为 integrated 且同时具备 start_cmd 与 stop_cmd（保证实验结束
-      能关闭它）；
+    要求靶场为 integrated 且同时具备 start_cmd 与 stop_cmd（保证实验结束
+    能关闭它）；
     - 无 health_url 时以启动命令退出码作为 running 判断；
     - 如果命令成功但配置了 health_url 且探测未通过，则把 ok 改为 False 并
       给出中文错误，避免在服务不可用时开始实验。
@@ -490,7 +370,7 @@ def start_for_experiment(lab_id: str) -> dict:
 
 
 def stop_for_experiment(lab_id: str) -> dict:
-    """实验结束时停止对应靶场，即使它在持久目录中被标记为禁用。
+    """实验结束时停止对应靶场。
 
     需要 stop_cmd；若配置了 health_url 则以健康检查判断是否仍在运行，
     否则 running 记为 False。

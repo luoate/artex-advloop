@@ -5,8 +5,7 @@
 // 用 AsyncLocalStorage 贯穿异步调用，并在每次 mysql2 查询前执行
 // SET @gt_req='<id>'，让 MariaDB general log 能将 SQL 归属到网关请求。
 // 说明：本文件是 labs/dvna/gt-prepend.js 的精简版本，不包含 express router 层的
-// 上下文重入钩子；运行时脚本 setup-dvna-native.sh 会把上一级的完整版复制到运行目录，
-// 此处保留用于源码目录内的版本同步与归档。
+// 上下文重入钩子；Docker 构建时使用上一级完整版，此处保留用于源码目录内的版本同步与归档。
 // ============================================================================
 "use strict";
 

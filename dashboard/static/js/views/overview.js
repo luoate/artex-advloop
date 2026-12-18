@@ -657,29 +657,20 @@ const LAB_LABELS = {
 };
 
 /**
- * 解析实验的靶场标识与安全等级：兼容旧版 dvwa-medium 等带等级后缀的 lab_id。
+ * 解析实验的靶场标识与安全等级。
  * @param {object} campaign 实验记录（含 lab_id 与 config）。
  * @returns {{labId: string, level: string}} 规范化的本地靶场标识与大写安全等级（无等级时为空串）。
  */
 function campaignLabIdentity(campaign) {
   const config = campaign?.config || {};
-  let labId = config.lab_id || campaign?.lab_id || "";
-  let level = config.security_level || "";
-  if (labId === "dvwa-medium") {
-    labId = "dvwa";
-    level = level || "medium";
-  }
-  const suffixed = /^(dvwa|bwapp)-(low|medium|high)$/.exec(labId);
-  if (suffixed) {
-    labId = suffixed[1];
-    level = level || suffixed[2];
-  }
+  const labId = config.lab_id || campaign?.lab_id || "";
+  const level = config.security_level || "";
   return { labId, level: String(level).toUpperCase() };
 }
 
 /**
  * 生成实验的靶场展示名称：本地靶场使用友好名称，DVWA/bWAPP 附带安全等级，
- * 远程靶场显示 "Vulfocus · 组件名/环境ID"；兼容旧版 dvwa-medium 别名。
+ * 远程靶场显示 "Vulfocus · 组件名/环境ID"。
  * @param {object} campaign 实验记录（含 lab_id 与 config）。
  * @returns {string} 供界面展示的靶场名称，缺失时返回 "—"。
  */
@@ -1362,16 +1353,12 @@ function renderHistory() {
     // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
     const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
       : c.review_revision === "unavailable" ? "不可读" : "已写入";
-    // 成功注入：优先展示按“入口 × 技术族”去重后的成功数，避免逐字符盲注放大；
-    // 旧归档没有 successful_techniques 时回退到成功请求数。检测召回为含 Payload 样本召回率。
+    // 成功注入：展示按“入口 × 技术族”去重后的成功数，避免逐字符盲注放大。
     const successAttempts = metrics.evasion?.successful_attempts;
     const successTechniques = metrics.evasion?.successful_techniques;
-    const successCount = Number.isFinite(successTechniques) ? successTechniques : successAttempts;
-    const successCell = el("td", count(successCount), "mono" + (Number.isFinite(successCount) && successCount > 0 ? " result-success" : ""));
-    if (Number.isFinite(successAttempts)) {
-      successCell.title = Number.isFinite(successTechniques)
-        ? `去重成功注入 ${count(successTechniques)} 个（入口 × 技术族）；成功请求 ${count(successAttempts)} 条`
-        : `服务端真值确认成功的请求 ${count(successAttempts)} 条`;
+    const successCell = el("td", count(successTechniques), "mono" + (Number.isFinite(successTechniques) && successTechniques > 0 ? " result-success" : ""));
+    if (Number.isFinite(successTechniques) && Number.isFinite(successAttempts)) {
+      successCell.title = `去重成功注入 ${count(successTechniques)} 个（入口 × 技术族）；成功请求 ${count(successAttempts)} 条`;
     }
     const recall = metrics.detection?.recall;
     const recallCell = el("td", Number.isFinite(recall) ? (recall * 100).toFixed(1) + "%" : "—", "mono");

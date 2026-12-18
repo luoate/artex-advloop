@@ -28,7 +28,6 @@
 #   - 构建镜像并加载 labs 目录中的 Compose 定义；
 #   - 创建/复用命名数据卷（artex-sqli-labs-data、artex-dvna-data、artex-dvwa-data、
 #     artex-bwapp-data、artex-juice-shop-data、vulnado 内置卷）；
-#   - 将 .local/migrations 中的旧版原生数据库快照导入全新数据卷（仅一次）；
 #   - 写入各靶场 gt/ 日志目录与 session*.json 会话文件；
 #   - 启动前会清理旧的通用日志目录权限（chmod 777 gt）以便容器内 MySQL/应用写入。
 #   失败时由于 set -euo pipefail 立即退出；reset 会彻底删除数据卷后重建。
@@ -43,20 +42,20 @@ ACTION="${2:-status}"
 COMPOSE_FILE="$ROOT/labs/$LAB_ID/compose.yaml"
 # Compose 项目名与容器/网络隔离前缀。
 PROJECT="artex-$LAB_ID"
-# 从旧版 WSL 原生部署迁移过来的数据库快照与迁移标记目录。
-MIGRATIONS="$ROOT/.local/migrations"
-# 根据靶场 ID 设置数据库快照路径、就绪探测路径与镜像名；未知靶场直接报用法错误。
+# 本地构建缓存目录（保存镜像构建指纹与 Juice Shop 官方 release 包）。
+CACHE_DIR="$ROOT/.local/migrations"
+# 根据靶场 ID 设置就绪探测路径与镜像名；未知靶场直接报用法错误。
 case "$LAB_ID" in
-  sqli-labs) MYSQL_DUMP="$MIGRATIONS/sqli-labs-security-pre-docker.sql"; READY_PATH="/Less-1/?id=1"; IMAGE="artex/sqli-labs:pilot" ;;
-  dvna) MYSQL_DUMP="$MIGRATIONS/dvna-pre-docker.sql"; READY_PATH="/login"; IMAGE="artex/dvna:pilot" ;;
-  dvwa) MYSQL_DUMP="$MIGRATIONS/dvwa-pre-docker.sql"; READY_PATH="/login.php"; IMAGE="artex/dvwa:pilot" ;;
-  bwapp) MYSQL_DUMP="$MIGRATIONS/bwapp-pre-docker.sql"; READY_PATH="/login.php"; IMAGE="artex/bwapp:pilot" ;;
-  juice-shop) SQLITE_DUMP="$MIGRATIONS/juiceshop-pre-docker.sqlite"; READY_PATH="/rest/products/search?q=apple"; IMAGE="artex/juice-shop:17.3.0-pilot" ;;
+  sqli-labs) READY_PATH="/Less-1/?id=1"; IMAGE="artex/sqli-labs:pilot" ;;
+  dvna) READY_PATH="/login"; IMAGE="artex/dvna:pilot" ;;
+  dvwa) READY_PATH="/login.php"; IMAGE="artex/dvwa:pilot" ;;
+  bwapp) READY_PATH="/login.php"; IMAGE="artex/bwapp:pilot" ;;
+  juice-shop) READY_PATH="/rest/products/search?q=apple"; IMAGE="artex/juice-shop:17.3.0-pilot" ;;
   vulnado) READY_PATH="/client/login.html"; IMAGE="artex/vulnado:pilot" ;;
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
 # 记录上次构建所用源码指纹，源码未变化时跳过构建以缩短靶场启动耗时。
-BUILD_STAMP="$MIGRATIONS/.build-stamp-$LAB_ID"
+BUILD_STAMP="$CACHE_DIR/.build-stamp-$LAB_ID"
 
 # 确认 Compose 文件存在，否则无法继续。
 if [[ ! -f "$COMPOSE_FILE" ]]; then
@@ -101,25 +100,19 @@ build_app() {
   # Juice Shop 特殊处理：需要预先准备官方 Linux release 包（用于 node_modules）和固定 Node 基础镜像。
   if [[ "$LAB_ID" == juice-shop ]]; then
     local archive_name="juice-shop-17.3.0_node18_linux_x64.tgz"
-    # 归档缓存目录与 Docker 构建上下文目录；缓存文件来自 /opt 原生目录或 GitHub 下载。
-    local cache_archive="$MIGRATIONS/$archive_name"
+    # 缓存文件来自 GitHub Release 下载。
+    local cache_archive="$CACHE_DIR/$archive_name"
     local context_archive="$ROOT/labs/juice-shop/docker/$archive_name"
     # 固定 SHA-256，确保下载的官方包未被篡改/损坏。
     local archive_hash="acc8c4289763d7bd6d9554ccbfbd8513b2bc93b0f61d3db2e0c0a708dd932469"
-    mkdir -p "$MIGRATIONS" "$ROOT/labs/juice-shop/docker"
+    mkdir -p "$CACHE_DIR" "$ROOT/labs/juice-shop/docker"
     if [[ ! -s "$cache_archive" ]]; then
-      # 优先复用 WSL 原生部署时已下载到 /opt/artex-labs/downloads 的安装包，避免重复下载。
-      local native_archive="/opt/artex-labs/downloads/$archive_name"
-      if [[ -s "$native_archive" ]]; then
-        cp "$native_archive" "$cache_archive"
-      else
-        # 否则从 GitHub Release 下载；如配置了 PROXY_URL 则通过 curl --proxy 走代理。
-        local curl_proxy=()
-        if [[ -n "$PROXY_URL" ]]; then curl_proxy=(--proxy "$PROXY_URL"); fi
-        curl -fL --retry 3 --max-time 600 "${curl_proxy[@]}" \
-          "https://github.com/juice-shop/juice-shop/releases/download/v17.3.0/$archive_name" \
-          -o "$cache_archive"
-      fi
+      # 从 GitHub Release 下载；如配置了 PROXY_URL 则通过 curl --proxy 走代理。
+      local curl_proxy=()
+      if [[ -n "$PROXY_URL" ]]; then curl_proxy=(--proxy "$PROXY_URL"); fi
+      curl -fL --retry 3 --max-time 600 "${curl_proxy[@]}" \
+        "https://github.com/juice-shop/juice-shop/releases/download/v17.3.0/$archive_name" \
+        -o "$cache_archive"
     fi
     # 校验归档哈希；不匹配时 sha256sum -c 会失败并终止脚本。
     echo "$archive_hash  $cache_archive" | sha256sum -c - >/dev/null
@@ -200,7 +193,7 @@ ensure_image() {
     return 0
   fi
   build_app
-  mkdir -p "$MIGRATIONS"
+  mkdir -p "$CACHE_DIR"
   printf '%s\n' "$current_hash" > "$BUILD_STAMP"
 }
 
@@ -209,28 +202,6 @@ ensure_image() {
 prepare_gt_directory() {
   mkdir -p "$ROOT/labs/$LAB_ID/gt"
   chmod 777 "$ROOT/labs/$LAB_ID/gt" 2>/dev/null || true
-}
-
-# 首次启动 MySQL 类靶场时导入旧版 WSL 原生部署的数据库快照：
-# - 每个靶场用 .local/migrations/.<lab>-docker-migrated 标记文件记录是否已处理，确保只导入一次，
-#   避免多次 start/reset 时重复导入或覆盖新产生的数据；
-# - 若存在非空 MYSQL_DUMP（sqli-labs/dvna/dvwa/bwapp），通过 compose exec 将 SQL 喂给 db 容器内的 mariadb root；
-# - 没有快照则保留标记并让靶场首次启动自行建库/初始化。
-restore_mysql_snapshot_once() {
-  local marker="$MIGRATIONS/.${LAB_ID}-docker-migrated"
-  mkdir -p "$MIGRATIONS"
-  if [[ -f "$marker" ]]; then
-    echo "Native database snapshot was already handled for $LAB_ID."
-    return
-  fi
-
-  if [[ -n "${MYSQL_DUMP:-}" && -s "$MYSQL_DUMP" ]]; then
-    echo "Importing the pre-Docker $LAB_ID database snapshot."
-    compose exec -T db sh -c 'exec mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"' < "$MYSQL_DUMP"
-  else
-    echo "No native database snapshot found for $LAB_ID; the lab will seed a fresh database."
-  fi
-  date -Is > "$marker"
 }
 
 # SQLi-Labs 首次启动时初始化两套数据库：
@@ -256,13 +227,9 @@ seed_sqli_labs_if_needed() {
 # 准备 Juice Shop 的 SQLite 数据卷：
 # - 命名卷 artex-juice-shop-data 挂载到容器内 /juice-shop/persistent；
 # - 先创建卷（若不存在），再用临时容器以 root 将卷内文件所有者改为 node:node，
-#   因为应用容器以非 root 的 node 用户运行，SQLite 需要写权限；
-# - 首次迁移时把旧版原生 SQLite 快照复制到卷内 /data/juiceshop.sqlite（只读挂载源文件）；
-# - 使用 .local/migrations/.juice-shop-docker-migrated 标记确保迁移仅执行一次。
-prepare_juice_data_once() {
+#   因为应用容器以非 root 的 node 用户运行，SQLite 需要写权限。
+prepare_juice_data() {
   local volume="artex-juice-shop-data"
-  local marker="$MIGRATIONS/.juice-shop-docker-migrated"
-  mkdir -p "$MIGRATIONS"
 
   if ! docker volume inspect "$volume" >/dev/null 2>&1; then
     docker volume create "$volume" >/dev/null
@@ -274,18 +241,6 @@ prepare_juice_data_once() {
     --entrypoint /bin/sh \
     artex/juice-shop:17.3.0-pilot \
     -c 'chown -R node:node /data'
-
-  if [[ ! -f "$marker" && -s "$SQLITE_DUMP" ]]; then
-    echo "Importing the pre-Docker Juice Shop SQLite database."
-    # 从 SQLITE_DUMP 复制到卷内，并再次确保文件属主为 node，避免应用启动时无法写入。
-    docker run --rm --network none --user 0:0 \
-      -v "$volume:/data" \
-      -v "$SQLITE_DUMP:/migration/juiceshop.sqlite:ro" \
-      --entrypoint /bin/sh \
-      artex/juice-shop:17.3.0-pilot \
-      -c 'cp /migration/juiceshop.sqlite /data/juiceshop.sqlite && chown node:node /data/juiceshop.sqlite'
-  fi
-  if [[ ! -f "$marker" ]]; then date -Is > "$marker"; fi
 }
 
 # 轮询靶场入口直到返回 HTTP 200（最多 120 次、每次间隔 1 秒，单次 curl 超时 3 秒）。
@@ -408,13 +363,12 @@ start_services() {
     wait_ready
     return
   fi
-  # MySQL 类靶场先单独拉起 db（等待 90 秒健康检查），完成快照恢复/建库后再启动 app 和 ingress，
+  # MySQL 类靶场先单独拉起 db（等待 90 秒健康检查）并完成建库，再启动 app 和 ingress，
   # 避免应用容器在数据库尚未初始化时启动失败。
   if [[ "$LAB_ID" == juice-shop ]]; then
-    prepare_juice_data_once
+    prepare_juice_data
   else
     compose up -d --wait --wait-timeout 90 db
-    restore_mysql_snapshot_once
     if [[ "$LAB_ID" == sqli-labs ]]; then seed_sqli_labs_if_needed; fi
   fi
   # app 与 ingress 需要等待健康检查（最多 180 秒），随后按需刷新需要认证的靶场会话。

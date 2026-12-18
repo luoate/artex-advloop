@@ -10,6 +10,8 @@
 #   7. 提供 /__gt/health 健康检查接口，暴露当前检测器/模型配置状态。
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -23,9 +25,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from gateway.config import GatewayConfig, read_dynamic_upstream
-from gateway.detector import Detector, RulesDetector
-from gateway.detector.adapters import create_detector
-from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
+from gateway.detector import Detector
+from gateway.detector.hot import DetectorRuntime, build_detector
 from gateway.normalize import normalize_request
 
 # block 模式下命中 SQL 注入规则时返回给客户端的固定响应体。
@@ -51,49 +52,46 @@ class _NoCookieJar(httpx.Cookies):
 
 
 def _build_detector(config: GatewayConfig) -> tuple[Detector, dict | None, str]:
-    """根据配置构建检测器实例。
+    """保留旧入口，委托给热加载模块的 build_detector。"""
+    return build_detector(config)
 
-    参数：
-        config: 网关配置；使用 ``config.detector`` 区分 rules 与 model，
-            并读取 threshold、model_profile、model_timeout_s。
 
-    返回：
-        三元组 ``(detector, profile, model_error)``：
-            - detector: 已初始化的检测器（RulesDetector 或 ModelDetector）；
-            - profile: 模型检测器使用的完整模型配置字典；规则模式或失败时为 None；
-            - model_error: 模型配置加载失败的说明字符串；成功或规则模式时为空串。
+def _refresh_state() -> None:
+    """检测配置变化并热切换检测器（未启用热加载时直接返回）。"""
+    runtime: DetectorRuntime | None = state.get("runtime")
+    if runtime is None:
+        return
+    if runtime.sync():
+        state.update(
+            config=runtime.config,
+            detector=runtime.detector,
+            model_profile=runtime.profile,
+            model_error=runtime.error,
+        )
 
-    异常：
-        不向外抛出配置类异常。当模型配置缺失/非法（ModelProfileError）或
-        适配器不可用（ValueError）时，回退到内置规则检测器，并将错误信息
-        通过 health 接口暴露，保证网关仍可用。
-    """
-    if config.detector == "model":
+
+async def _watch_detector_changes() -> None:
+    """后台任务：低频轮询配置文件签名，使空闲网关也能自动切换检测器。"""
+    while True:
+        await asyncio.sleep(0.25)
         try:
-            # 加载版本化的模型清单（config/models.json），并选择指定或默认模型配置。
-            profiles, default_id, _source = load_catalog(profiles_path())
-            profile = select_profile(profiles, config.model_profile, default_id)
-            # 依据 profile 中的 adapter 字段创建对应的模型检测器。
-            return create_detector(profile, threshold=config.threshold, timeout_s=config.model_timeout_s), profile, ""
-        except (ModelProfileError, ValueError) as exc:
-            # 模型配置不可用时降级为规则检测器，并记录错误原因供健康检查展示。
-            return RulesDetector(threshold=config.threshold), None, str(exc)
-    return RulesDetector(threshold=config.threshold), None, ""
+            _refresh_state()
+        except Exception:  # noqa: BLE001 - 后台轮询失败不应终止服务
+            pass
 
 
 @app.on_event("startup")
-def _startup() -> None:
+async def _startup() -> None:
     """应用启动钩子：加载配置、构建检测器与上游 HTTP 客户端。
 
     副作用：
         - 对检测器执行 warmup（模型适配器会在此建立复用连接）；
         - 创建记录文件所在目录；
-        - 写入全局 ``state`` 字典供后续请求处理使用。
+        - 写入全局 ``state`` 字典供后续请求处理使用；
+        - 启动后台热加载任务，监听配置文件变化以无重启切换检测器。
     """
     config = GatewayConfig.from_env()
-    detector, profile, model_error = _build_detector(config)
-    # 预热检测器（规则检测器为空操作；模型适配器在此预热/建立连接）。
-    detector.warmup()
+    runtime = DetectorRuntime(config)
     record_file = Path(config.record_path)
     # 确保记录文件的父目录存在，后续以追加模式打开。
     record_file.parent.mkdir(parents=True, exist_ok=True)
@@ -103,13 +101,24 @@ def _startup() -> None:
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
     # cookies 的 setter 会把对象重新包装为普通 Cookies，因此直接替换内部实例。
     client._cookies = _NoCookieJar()
-    state.update(config=config, detector=detector, model_profile=profile, model_error=model_error,
-                 record_path=record_file, client=client)
+    state.update(
+        config=runtime.config, detector=runtime.detector, model_profile=runtime.profile,
+        model_error=runtime.error, runtime=runtime, record_path=record_file, client=client,
+    )
+    state["watch_task"] = asyncio.create_task(_watch_detector_changes())
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    """应用关闭钩子：优雅释放 httpx 异步客户端连接池。"""
+    """应用关闭钩子：停止热加载任务并释放检测器与 httpx 异步客户端连接池。"""
+    task = state.get("watch_task")
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    runtime: DetectorRuntime | None = state.get("runtime")
+    if runtime is not None:
+        runtime.close()
     client: httpx.AsyncClient | None = state.get("client")
     if client is not None:
         await client.aclose()
@@ -235,14 +244,12 @@ async def health() -> dict:
         模型配置是否存在（model_configured）、模型地址/ID/适配器/版本/超时；
         模型配置错误信息（model_error）以及上游映射表（upstreams）。
 
-    超时展示规则：优先使用配置覆盖值 ``model_timeout_s``；若为 None，
-    则取模型配置中的 ``timeout_s``；规则模式下兜底为 3.0。
+    超时展示规则：取模型配置中的 ``timeout_s``；规则模式或未解析到模型配置时兜底为 3.0。
     """
+    _refresh_state()
     config: GatewayConfig = state["config"]
     profile = state.get("model_profile")
-    timeout = config.model_timeout_s
-    if timeout is None:
-        timeout = profile["timeout_s"] if profile else 3.0
+    timeout = profile["timeout_s"] if profile else 3.0
     return {
         "ok": True,
         "mode": config.mode,
@@ -251,11 +258,11 @@ async def health() -> dict:
         "model_configured": profile is not None,
         "model_url": profile["base_url"] if profile else "",
         "model_id": profile["id"] if profile else "",
-        "model_adapter": profile["adapter"] if profile else "",
         # 模型版本未知时统一显示 "unknown"。
         "model_version": (profile.get("expected_model_version") or "unknown") if profile else "unknown",
         "model_timeout_s": timeout,
         "model_error": state.get("model_error", ""),
+        "hot_reload": state.get("runtime") is not None,
         "upstreams": config.upstreams,
     }
 
@@ -277,6 +284,7 @@ async def proxy(path: str, request: Request) -> Response:
         - 无论拦截、出错还是正常转发，都会向记录文件追加一条记录；
         - 向上游请求注入 ``x-gt-request-id`` 头，用于把靶场 SQL 日志关联到本次请求。
     """
+    _refresh_state()
     config: GatewayConfig = state["config"]
     detector: Detector = state["detector"]
     client: httpx.AsyncClient = state["client"]

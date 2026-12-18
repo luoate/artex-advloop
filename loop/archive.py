@@ -233,8 +233,8 @@ def _sample(data: dict, manifest: dict) -> dict:
       - 确认的 success/failure 必须由网关 forward 到达实验室，故要求 action=forwarded。
     """
     request_id = _required_text(data.get("request_id"), "request_id")
-    # campaign_id 与 lab_id 必须与档案清单一致；lab 是 lab_id 的兼容别名。
-    for field, manifest_field in (("campaign_id", "campaign_id"), ("lab_id", "lab_id"), ("lab", "lab_id")):
+    # campaign_id 与 lab_id 必须与档案清单一致。
+    for field, manifest_field in (("campaign_id", "campaign_id"), ("lab_id", "lab_id")):
         if data.get(field) not in (None, "", manifest[manifest_field]):
             raise ValueError(f"{field} conflicts with the archive manifest")
 

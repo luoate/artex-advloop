@@ -3,8 +3,7 @@
 本模块是配置约定的唯一实现，供控制台、检测网关、模型运行时和脚本共用：
 - ``.env``（项目根目录，可用 ``ADVLOOP_ENV_FILE`` 指向其他文件）保存环境差异，
   如端口、代理、数据目录、模型路径和 WSL 发行版名称；进程环境变量优先于 .env。
-- ``config/models.json`` 保存版本化的模型配置，路径使用 ``{root}``、``{models}``、
-  ``{venv_python}``、``{env:NAME}`` 等占位符，不写死某台机器的绝对路径。
+- ``config/models.json`` 保存版本化的 HTTP 检测服务配置（地址、超时、期望版本与失败策略）。
 - ``.local/`` 保存运行期状态（检测器当前选择、PID 文件、WSL 会话 PID）。
 
 命令行用法::
@@ -145,20 +144,6 @@ def wsl_distro(default: str = "DockerEngine") -> str:
     return os.getenv("ADVLOOP_WSL_DISTRO", "").strip() or default
 
 
-def models_dir(root: Path | None = None) -> Path:
-    """返回模型权重目录（绝对路径）。
-
-    优先读取环境变量 ``MODELS_DIR``；未设置时默认为 ``<root>/models``。
-    相对路径按项目根目录解析。
-    """
-    base = Path(root).resolve() if root is not None else ROOT
-    raw = os.getenv("MODELS_DIR", "").strip()
-    if not raw:
-        return base / "models"
-    path = Path(raw)
-    return path.resolve() if path.is_absolute() else (base / path).resolve()
-
-
 def venv_python(root: Path | None = None) -> Path:
     """返回项目虚拟环境解释器的平台路径（不检查文件是否存在）。
 
@@ -245,12 +230,12 @@ def check_config(root: Path | None = None, *, check_wsl: bool = True,
     """执行配置自检，返回检查项列表（每项含 level/item/message）。
 
     level 取值：``ok``（通过）、``warn``（可继续但功能可能降级）、``error``（配置错误）。
-    检查范围：.env 可读性、模型配置与运行时路径、运行目录可写性、WSL/Docker 前置、
+    检查范围：.env 可读性、检测服务配置、运行目录可写性、WSL/Docker 前置、
     常用服务端口占用。
     """
     base = Path(root).resolve() if root is not None else ROOT
     items: list[dict] = []
-    # 自检前先把 .env 加载进环境（不覆盖已有变量），使模型占位符检查与实际启动一致。
+    # 自检前先把 .env 加载进环境（不覆盖已有变量），与实际启动保持一致。
     load_dotenv(root=base)
 
     # 1) .env 文件：缺失不算错误，但提示使用进程环境变量与默认值。
@@ -267,11 +252,9 @@ def check_config(root: Path | None = None, *, check_wsl: bool = True,
             "message": f"未找到 {env_path}；将使用系统环境变量与默认值（可复制 .env.example）。",
         })
 
-    # 2) 模型配置与运行时依赖。
+    # 2) 检测服务配置。
     try:
-        from gateway.detector.profiles import (
-            ModelProfileError, load_catalog, profiles_path, resolve_runtime,
-        )
+        from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path
     except Exception as exc:  # noqa: BLE001 - 依赖导入失败作为配置错误报告
         items.append({"level": "error", "item": "models", "message": f"无法导入模型配置模块：{exc}"})
     else:
@@ -282,46 +265,8 @@ def check_config(root: Path | None = None, *, check_wsl: bool = True,
         else:
             items.append({
                 "level": "ok", "item": "models",
-                "message": f"{source} 有效：{len(profiles)} 个模型配置，默认 {default_id or '（未设置）'}",
+                "message": f"{source} 有效：{len(profiles)} 个检测服务，默认 {default_id or '（未设置）'}",
             })
-            for profile in profiles:
-                runtime = profile.get("runtime") or {}
-                if runtime.get("kind") != "command":
-                    continue
-                pid = profile["id"]
-                try:
-                    resolved = resolve_runtime(profile, base)
-                except (ModelProfileError, OSError) as exc:
-                    items.append({
-                        "level": "warn", "item": f"model:{pid}",
-                        "message": f"运行时配置无法解析：{exc}",
-                    })
-                    continue
-                executable = Path(resolved["argv"][0])
-                if not executable.is_file():
-                    items.append({
-                        "level": "warn", "item": f"model:{pid}",
-                        "message": f"找不到模型可执行文件：{executable}",
-                    })
-                if not Path(resolved["working_dir"]).is_dir():
-                    items.append({
-                        "level": "warn", "item": f"model:{pid}",
-                        "message": f"找不到模型工作目录：{resolved['working_dir']}",
-                    })
-                # 提示指向明显路径但文件不存在的环境变量（如权重路径）。
-                missing_paths = [
-                    f"{key}={value}"
-                    for key, value in resolved["env"].items()
-                    if (key.endswith("_PATH") or key.endswith("_FILE"))
-                    and value and not Path(value).exists()
-                ]
-                if missing_paths:
-                    items.append({
-                        "level": "warn", "item": f"model:{pid}",
-                        "message": "以下模型路径不存在：" + "；".join(missing_paths),
-                    })
-                elif executable.is_file() and Path(resolved["working_dir"]).is_dir():
-                    items.append({"level": "ok", "item": f"model:{pid}", "message": "运行时路径检查通过。"})
 
     # 3) 运行目录可写性（不存在时创建，因为启动流程本身也会创建）。
     for rel in ("logs", ".local", "dataset/raw", "dataset/samples", "reports"):

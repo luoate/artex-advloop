@@ -34,8 +34,9 @@ def archive(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True)
 
     def write(rows):
-        # 将样本行列表以 JSONL 形式写入 c-a.jsonl，并返回文件路径
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        # 补全当前战役 ID 后以 JSONL 形式写入 c-a.jsonl，并返回文件路径
+        normalized = [{"campaign_id": "c-a", **row} for row in rows]
+        path.write_text("".join(json.dumps(row) + "\n" for row in normalized), encoding="utf-8")
         return path
 
     with TestClient(server.app) as client:
@@ -250,7 +251,7 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
     预期：
       - request_id=r-25 定位到 offset=60（每页 25 条，25 属于第 3 页）且 items 只含 c-a；
       - 响应不泄漏 URL 中的 url-secret；payload.raw 正确；
-      - summary 中 total/inherited/pending 均为 85，conflicts=1（外来行冲突），
+      - summary 中 total/pending 均为 85，conflicts=1（外来行冲突），
         detection.recall 为 None 且 total=0（尚无独立标签）；
       - server_outcome 为 unknown；
       - 查询外来 request_id 返回 404；
@@ -275,7 +276,7 @@ def test_review_resolves_old_rows_by_archive_and_request(archive):
     assert "url-secret" not in response.text
     assert data["items"][0]["payload"]["raw"] == "1' OR 25=1--"
     summary = data["summary"]
-    assert summary["total"] == summary["inherited"] == summary["pending"] == 85
+    assert summary["total"] == summary["pending"] == 85
     # 外来行视为冲突，不计入本战役
     assert summary["conflicts"] == 1
     assert summary["detection"]["recall"] is None

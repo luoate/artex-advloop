@@ -1,5 +1,5 @@
 # 网关运行时配置模块。
-# 负责将「本地设置文件 .local/detector.json」与「进程级环境变量覆盖」合并为
+# 负责将「本地设置文件 .local/detector.json」与环境变量中的上游/记录路径合并为
 # 不可变的 GatewayConfig 数据对象，并提供按 Host 头查找上游靶场地址的能力。
 from __future__ import annotations
 
@@ -77,7 +77,6 @@ class GatewayConfig:
         default_upstream: 未在映射表中命中时使用的兜底上游地址。
         record_path: 请求/响应证据 JSONL 记录文件路径。
         model_profile: 模型检测器选用的模型配置 ID，空串表示使用清单默认模型。
-        model_timeout_s: 模型推理超时覆盖值（秒），None 表示使用模型配置中的默认超时。
         dynamic_upstream_file: 动态上游 JSON 文件路径；文件存在时其 url 优先于
             静态 upstreams/default_upstream（远程靶场网关使用）。
     """
@@ -89,22 +88,17 @@ class GatewayConfig:
     default_upstream: str = ""
     record_path: str = "dataset/raw/requests.jsonl"
     model_profile: str = ""
-    model_timeout_s: float | None = None
     dynamic_upstream_file: str = ""
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "GatewayConfig":
-        """构造配置对象：设置文件为主，环境变量作为进程级显式覆盖。
+        """构造配置对象：检测器设置来自设置文件，上游与路径来自环境变量。
 
-        配置项来源与优先级：
-            - mode:        ``GATEWAY_MODE`` 非空时优先，否则取设置文件。
-            - threshold:   ``GATEWAY_THRESHOLD`` 非空时优先，否则取设置文件。
-            - detector:    ``GATEWAY_DETECTOR`` 非空时优先，否则取设置文件。
+        配置项来源：
+            - mode / threshold / detector / model_profile: 设置文件。
             - upstreams:   仅来自 ``GATEWAY_UPSTREAMS``，格式见 ``_parse_upstreams``。
             - default_upstream: 仅来自 ``GATEWAY_DEFAULT_UPSTREAM``。
             - record_path: ``GATEWAY_RECORD``，未设置时默认 ``dataset/raw/requests.jsonl``。
-            - model_profile: ``GATEWAY_MODEL_PROFILE`` 非空时优先，否则取设置文件的 ``model_id``。
-            - model_timeout_s: 仅来自设置文件（不提供环境变量覆盖）。
             - dynamic_upstream_file: 仅来自 ``GATEWAY_DYNAMIC_UPSTREAM_FILE``（远程靶场网关）。
 
         参数：
@@ -114,25 +108,19 @@ class GatewayConfig:
             新构建的 GatewayConfig 实例。
 
         异常：
-            ``GATEWAY_UPSTREAMS`` 格式错误时由 ``_parse_upstreams`` 抛出 ValueError；
-            ``GATEWAY_THRESHOLD`` 无法转换为 float 时抛出 ValueError。
+            ``GATEWAY_UPSTREAMS`` 格式错误时由 ``_parse_upstreams`` 抛出 ValueError。
         """
         # 先加载项目根目录 .env（不覆盖已有进程环境变量），让 .env 中的 GATEWAY_* 生效。
         load_dotenv(root=Path(root) if root is not None else None)
-        # 设置文件是事实来源；少量环境变量保留为显式的进程级覆盖（供启动脚本和测试使用）。
         saved = gateway_settings(root)
-        # 环境变量为空串时回退到设置文件中的 detector 值。
-        detector = os.getenv("GATEWAY_DETECTOR", "").lower() or saved["detector"]
         return cls(
-            mode=os.getenv("GATEWAY_MODE", "").lower() or saved["mode"],
-            # 环境变量未设置或为空串时使用设置文件中的阈值；否则转换为浮点数。
-            threshold=float(os.getenv("GATEWAY_THRESHOLD", "") or saved["threshold"]),
-            detector=detector,
+            mode=saved["mode"],
+            threshold=float(saved["threshold"]),
+            detector=saved["detector"],
             upstreams=_parse_upstreams(os.getenv("GATEWAY_UPSTREAMS", "")),
             default_upstream=os.getenv("GATEWAY_DEFAULT_UPSTREAM", ""),
             record_path=os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
-            model_profile=os.getenv("GATEWAY_MODEL_PROFILE", "") or saved["model_id"],
-            model_timeout_s=saved["model_timeout_s"],
+            model_profile=saved["model_id"],
             dynamic_upstream_file=os.getenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", ""),
         )
 

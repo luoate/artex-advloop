@@ -4,7 +4,7 @@
 #   - Detector: 检测器协议接口；
 #   - RulesDetector: 内置正则规则检测器（gateway.detector.rules_v0）；
 #   - ModelDetector / ModelAdapter / ModelAdapterError: 模型服务检测器与适配器基类；
-#   - ADAPTERS: 已注册的模型适配器映射表；
+#   - ADAPTERS: 模型检测器协议映射表（http-v1）；
 #   - create_detector: 根据模型配置字典创建 ModelDetector 的工厂函数；
 #   - probe_profile: 探测模型服务是否健康并就绪。
 from gateway.detector.rules_v0 import RulesDetector

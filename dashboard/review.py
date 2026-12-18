@@ -92,9 +92,7 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     location = payload.get("location")
     raw_payload = _payload_text(payload.get("raw"))
     decoded_payload = _payload_text(payload.get("decoded"))
-    labels = _object(sample.get("labels"))
     truth_success = truth.get("success") is True
-    legacy_evaded = labels.get("evaded") is True
     payload_present = bool(raw_payload or decoded_payload)
     # 只报告“观察到的事实”，不下结论："undetected" 仅表示检测器给出了
     # benign 判定；该请求究竟算攻击、正常流量还是绕过，交给人工复核者判断。
@@ -104,8 +102,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "_fingerprint": fingerprint(sample),
         "_source_digest": source_fingerprint(sample),
         "request_id": _identifier(sample.get("request_id")),
-        # 没有 campaign_id 的样本视为从旧录制继承而来。
-        "inherited": not sample.get("campaign_id"),
         "method": method if isinstance(method, str) and method in METHODS else "",
         "route": _route(request.get("route") or request.get("url"), paths),
         "payload": {
@@ -129,7 +125,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         # 被网关拦截时请求未到达后端，证据一律为空。
         "evidence": evidence if action != "blocked" else [],
         "has_evidence": action != "blocked" and (bool(evidence) or documented),
-        "legacy_positive": labels.get("is_attack") is True,
     }
 
 
@@ -160,8 +155,8 @@ def _snapshot(path: Path, campaign_id: str, paths: frozenset[str], stamp: str) -
                 sample = json.loads(line)
                 if not isinstance(sample, dict):
                     raise ValueError("invalid archive row")
-                # 兼容旧归档中无 campaign_id（继承样本），其余轮次的样本计为冲突。
-                if sample.get("campaign_id") not in (None, "", campaign_id):
+                # 属于其他轮次的样本计为冲突并跳过。
+                if sample.get("campaign_id") != campaign_id:
                     conflicts += 1
                     continue
                 rows.append(_review_row(sample, paths))
@@ -202,8 +197,6 @@ def _snapshot(path: Path, campaign_id: str, paths: frozenset[str], stamp: str) -
         "total": len(rows),
         "conflicts": conflicts,
         "ambiguous": len(rows) - len(unique),
-        "inherited": sum(row["inherited"] for row in rows),
-        "legacy_positive": sum(row["legacy_positive"] for row in rows),
         "evidence": sum(row["has_evidence"] for row in rows),
         "pending": sum(row["request_label"] == "unknown" for row in rows),
         "detection": detection_report(unique),

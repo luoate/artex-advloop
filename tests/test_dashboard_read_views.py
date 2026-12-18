@@ -50,6 +50,7 @@ def test_trace_joins_response_and_redacts_raw_records(tmp_path, monkeypatch):
     samples = [
         {
             "request_id": request_id,
+            "campaign_id": "c-test",
             "request": {
                 "method": "GET", "url": f"http://lab.invalid{path}?token=query-secret",
                 "headers": {"cookie": "session-secret"},
@@ -60,6 +61,7 @@ def test_trace_joins_response_and_redacts_raw_records(tmp_path, monkeypatch):
             },
             "payload": {"location": "query", "param": "q", "decoded": "1' or 1=1", "raw": "1' or 1=1"},
             "ground_truth": {"success": True, "evidence": ["query_struct_diff"], "queries": ["private"]},
+            "labels": {"is_attack": True, "sqli_family": "boolean", "evaded": False},
         }
         for request_id, path in (
             ("forwarded", "/Less-1/"), ("blocked", "/"), ("missing", "/private/path"),
@@ -70,12 +72,12 @@ def test_trace_joins_response_and_redacts_raw_records(tmp_path, monkeypatch):
     )
     captures = [
         {
-            "request_id": "forwarded", "blocked": False,
+            "request_id": "forwarded", "campaign_id": "c-test", "blocked": False,
             "query": {"q": ["private"]}, "body_b64": "private",
             "headers": {"content-type": "application/json; charset=utf-8"},
             "response": {"status": 200, "body_b64": "private"},
         },
-        {"request_id": "blocked", "blocked": True, "mode": "block"},
+        {"request_id": "blocked", "campaign_id": "c-test", "blocked": True, "mode": "block"},
         {"request_id": "missing", "campaign_id": "c-other", "response": {"status": 200}},
     ]
     (tmp_path / "requests.jsonl").write_text(
@@ -249,8 +251,8 @@ def test_sample_summary_reports_gateway_block_and_forward():
     """测试 sample_summary 根据响应状态与 gateway 字段判定网关动作。
 
     构造：
-      - blocked：response.status=403，body 为 {"blocked":true,...}；
-      - forwarded：response.status=200，gateway.blocked=False、server_status=200。
+      - blocked：gateway.blocked=True（无服务端状态）；
+      - forwarded：gateway.blocked=False、server_status=200。
     预期：blocked 的 gateway 为 {"action": "blocked", "server_status": None}；
     forwarded 的 gateway 为 {"action": "forwarded", "server_status": 200}。
     """
@@ -266,18 +268,14 @@ def test_sample_summary_reports_gateway_block_and_forward():
     }
     blocked = {
         **base,
-        "response": {
-            "status": 403,
-            "body_b64": base64.b64encode(b'{"blocked":true,"reason":"sqli"}').decode(),
-        },
+        "gateway": {"blocked": True},
     }
     forwarded = {
         **base,
-        "response": {"status": 200},
         "gateway": {"blocked": False, "server_status": 200},
     }
 
-    # 网关注入的 blocked 响应体应被识别为拦截动作
+    # 网关拦截标记应被识别为拦截动作
     assert sample_summary(blocked, set())["gateway"] == {"action": "blocked", "server_status": None}
     assert sample_summary(forwarded, set())["gateway"] == {"action": "forwarded", "server_status": 200}
 

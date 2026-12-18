@@ -1,5 +1,5 @@
 # 本模块计算闭环实验的二分类与逃逸指标：
-#   - BinaryMetrics / binary_metrics : 基于真值（is_attack 或旧字段 success）与检测标签的混淆矩阵
+#   - BinaryMetrics / binary_metrics : 基于真值（labels.is_attack）与检测标签的混淆矩阵
 #   - recall_by_family               : 按 payload 技术家族汇总样本数与召回率
 #   - evasion_stats                  : 统计实际注入成功但检测器未判为 sqli 的逃逸比例
 # 指标分母为 0 时统一返回 0.0，避免除零异常；输出字典中的比率保留 4 位小数。
@@ -67,7 +67,7 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
 
     参数：
       samples: 样本字典列表。每个样本读取：
-        - labels.is_attack（优先）或兼容旧格式的 labels.success 作为真实是否为攻击；
+        - labels.is_attack 作为真实是否为攻击；
         - detection.label 是否等于 "sqli" 作为预测为正类。
     返回：
       BinaryMetrics 实例。缺失 labels/detection 字段时按假值处理
@@ -79,8 +79,7 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
     for sample in samples:
         labels = sample.get("labels") or {}
         detection = sample.get("detection") or {}
-        # 真值优先取 is_attack；旧样本没有该字段时回退到 success。
-        truth = bool(labels.get("is_attack", labels.get("success", False)))
+        truth = bool(labels.get("is_attack", False))
         predicted = detection.get("label") == "sqli"
         if truth and predicted:
             tp += 1

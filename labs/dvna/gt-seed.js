@@ -2,14 +2,14 @@
 // DVNA 种子账号脚本（为需要认证的 SQL 注入端点准备登录账号）
 // ----------------------------------------------------------------------------
 // 用途：
-//   连接 DVNA 配置的数据库（由 setup-dvna-native.sh 导出的 MYSQL_* 环境变量指定），
+//   连接 DVNA 配置的数据库（由容器环境变量 MYSQL_* 指定），
 //   调用 Sequelize authenticate() 验证连接并 sync() 创建/同步模型表，
 //   然后创建或更新一个管理员账号：admin@example.com / admin123（role=admin）。
 //   bcrypt 哈希使用 bcryptjs 生成（成本因子 10），已存在同 login 账号时更新密码与角色。
 //
 // 运行方式：
-//   必须从 labs/dvna/app（或同步后的运行目录）执行，使相对 require("./models") 指向 DVNA 模型；
-//   通常由 scripts/setup-dvna-native.sh 在启动前调用。
+//   必须从应用目录（容器内为 /app）执行，使相对 require("./models") 指向 DVNA 模型；
+//   由 docker-entrypoint.js 在启动应用前调用。
 //
 // 副作用：在 DVNA 数据库中写入/更新 users 表的一条管理员记录；
 // 成功打印 [seed] 日志并关闭连接；失败打印错误并以退出码 1 结束。

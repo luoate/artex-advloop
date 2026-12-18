@@ -21,7 +21,7 @@ function review(campaign_id, params) {
   }));
   return {
     campaign_id, offset, limit, matched: items.length, items: items.slice(offset, offset + limit),
-    summary: { present: true, total: 65, pending: 65, legacy_positive: 0, inherited: 65, evidence: 0,
+    summary: { present: true, total: 65, pending: 65, evidence: 0,
       detection: { known_labels: 0, total: 0, tp: 0, fn: 0, recall: null } },
     routes: [], counts: { all: 65, pending: 65, eligible: 0, blocked: 0, unresolved: 0 },
   };

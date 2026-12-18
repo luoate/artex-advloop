@@ -2,11 +2,9 @@
 # 测试目标：
 #   1. .env 键值写入与随机密钥生成；
 #   2. ensure_env_files 生成根 .env 与 artex/.env 并自动补全密钥/数据目录，已有值不被覆盖；
-#   3. 相邻 webdetect 模型路径探测；
-#   4. 启动器命令行 preflight/status 的 JSON 输出结构；
-#   5. restart_gateways 的网关环境变量、进程启动与 PID 文件写入（mock 进程）；
-#   6. DockerRunner 的命令行构造；
-#   7. dashboard._restart_gateways 委托给共享启动器实现。
+#   3. 启动器命令行 preflight/status 的 JSON 输出结构；
+#   4. restart_gateways 的网关环境变量、进程启动与 PID 文件写入（mock 进程）；
+#   5. DockerRunner 的命令行构造。
 from __future__ import annotations
 
 import json
@@ -65,23 +63,6 @@ def test_ensure_env_files_generates_secrets_and_preserves_existing(tmp_path):
     assert manual != "my-own-password"
 
 
-def test_detect_external_model_paths(tmp_path):
-    """测试探测相邻 webdetect 项目的模型解释器与权重路径。"""
-    root = tmp_path / "artex-advloop"
-    root.mkdir()
-    project = tmp_path / "webdetect" / "Final-project-SQL-injection-pipeline"
-    python_rel = Path(".eval_venv/Scripts/python.exe") if os.name == "nt" else Path(".eval_venv/bin/python")
-    python = project / python_rel
-    python.parent.mkdir(parents=True)
-    python.write_text("", encoding="utf-8")
-    model = project / "release_assets_retrained" / "svm" / "main_svm_seed42.pkl"
-    model.parent.mkdir(parents=True)
-    model.write_text("", encoding="utf-8")
-    python_value, model_value = boot._detect_external_model_paths(root)
-    assert python_value.startswith("{root}/../webdetect/")
-    assert model_value == "{root}/../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl"
-
-
 def test_wsl_path_on_windows(tmp_path):
     """Windows 下盘符路径应转换为 /mnt/<drive>/...；其他平台按 POSIX 路径返回。"""
     converted = wsl_path(tmp_path)
@@ -91,23 +72,25 @@ def test_wsl_path_on_windows(tmp_path):
         assert converted == tmp_path.as_posix()
 
 
-def test_read_detector_settings_defaults_to_model(tmp_path):
-    """没有 .local/detector.json 时默认使用 model 检测器，便于启动后自动回退 rules。"""
+def test_read_detector_settings_defaults_to_rules(tmp_path):
+    """没有 .local/detector.json 时默认使用 rules 检测器与 block 模式。"""
     settings = services.read_detector_settings(tmp_path)
-    assert settings["detector"] == "model"
+    assert settings["detector"] == "rules"
     assert settings["mode"] == "block"
 
 
-def test_gateway_env_and_matching(tmp_path):
-    """测试网关环境变量构造（rules 模式清空 model profile）与健康匹配判断。"""
+def test_gateway_env_and_matching(tmp_path, monkeypatch):
+    """测试网关环境变量只包含上游/记录路径，不再注入检测器覆盖变量，并验证健康匹配判断。"""
+    for key in ("GATEWAY_MODE", "GATEWAY_DETECTOR", "GATEWAY_THRESHOLD", "GATEWAY_MODEL_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
     item = services.GATEWAYS[0]
     env = services._gateway_env(tmp_path, {
         "detector": "rules", "mode": "observe", "threshold": 0.7, "model_id": "demo",
     }, item)
-    assert env["GATEWAY_DETECTOR"] == "rules"
-    assert env["GATEWAY_MODEL_PROFILE"] == ""
     assert env["GATEWAY_UPSTREAMS"] == item[2]
-    assert env["GATEWAY_THRESHOLD"] == "0.7"
+    assert env["GATEWAY_DEFAULT_UPSTREAM"] == item[3]
+    for key in ("GATEWAY_MODE", "GATEWAY_DETECTOR", "GATEWAY_THRESHOLD", "GATEWAY_MODEL_PROFILE"):
+        assert key not in env
 
     settings = {"detector": "rules", "mode": "observe", "threshold": 0.7, "model_id": ""}
     health = {"ok": True, "detector": "rules", "mode": "observe", "threshold": 0.7, "upstreams": {"x": "y"}}
@@ -214,7 +197,7 @@ def test_cli_preflight_json(tmp_path, monkeypatch, capsys):
         "schema_version": 1,
         "default_profile": "demo",
         "profiles": [{
-            "id": "demo", "name": "Demo", "adapter": "http-v1", "base_url": "http://127.0.0.1:9000",
+            "id": "demo", "name": "Demo", "base_url": "http://127.0.0.1:9000",
         }],
     }), encoding="utf-8")
     monkeypatch.setattr(services, "detect_docker", lambda: DockerRunner("native", docker="docker"))
@@ -225,20 +208,3 @@ def test_cli_preflight_json(tmp_path, monkeypatch, capsys):
     levels = {entry["item"]: entry["level"] for entry in payload["items"]}
     assert levels["models"] == "ok"
     assert levels["docker-transport"] == "ok"
-
-
-def test_dashboard_restart_gateways_delegates_to_launcher(monkeypatch):
-    """测试 dashboard._restart_gateways 调用共享启动器的 restart_gateways 并透传设置。"""
-    from dashboard import server
-
-    calls = []
-    expected = {"sqli-labs": {"ok": True}}
-
-    def fake_restart(root, settings, log=None, timeout=30):
-        calls.append((root, settings, timeout))
-        return expected
-
-    monkeypatch.setattr(server, "restart_gateway_processes", fake_restart)
-    settings = {"detector": "rules", "mode": "block", "threshold": 0.5, "model_id": "", "model_timeout_s": 3.0}
-    assert server._restart_gateways(settings) == expected
-    assert calls == [(server.ROOT, settings, 30)]

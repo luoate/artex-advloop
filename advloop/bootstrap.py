@@ -1,9 +1,8 @@
 """部署准备：虚拟环境、依赖、.env 生成与靶场镜像构建。
 
 把原 ``scripts/deploy.ps1`` 中的通用逻辑迁移到 Python，Windows 与 Linux 共用：
-- 创建/复用 ``.venv`` 并安装项目依赖（可选安装 ``.[model]`` 本地模型依赖）；
+- 创建/复用 ``.venv`` 并安装项目依赖；
 - 从模板生成根目录 ``.env`` 与 ``artex/.env``，自动填入随机密钥与本机数据目录；
-- 检测相邻 ``webdetect`` 项目并写入带 ``{root}`` 占位符的模型路径；
 - 运行配置自检；按需构建六个靶场镜像（仍复用 ``scripts/labs-docker.sh``）。
 """
 
@@ -43,11 +42,6 @@ def set_env_value(text: str, key: str, value: str) -> str:
     return text.rstrip("\n") + f"\n{key}={value}\n"
 
 
-def _has_env_value(text: str, key: str) -> bool:
-    """判断 .env 文本中是否已存在非空的 ``KEY=值`` 行。"""
-    return bool(re.search(rf"(?m)^{re.escape(key)}=\S+", text))
-
-
 def _read_template(path: Path) -> str:
     """读取 .env 模板；不存在时返回空串。"""
     try:
@@ -62,52 +56,19 @@ def ensure_dirs(root: Path) -> None:
         (Path(root) / rel).mkdir(parents=True, exist_ok=True)
 
 
-def _detect_external_model_paths(root: Path) -> tuple[str, str]:
-    """探测相邻 webdetect 项目的 DistilBERT-SVM 解释器与权重。
-
-    返回 ``(python_value, model_value)``；未找到时为空串。路径使用 ``{root}``
-    占位符，换机器后由模型运行时按实际根目录展开。
-    """
-    project = Path(root).parent / "webdetect" / "Final-project-SQL-injection-pipeline"
-    model = project / "release_assets_retrained" / "svm" / "main_svm_seed42.pkl"
-    for relative in (Path(".eval_venv/Scripts/python.exe"), Path(".eval_venv/bin/python")):
-        python = project / relative
-        if python.is_file() and model.is_file():
-            rel_python = "../webdetect/Final-project-SQL-injection-pipeline/" + relative.as_posix()
-            rel_model = "../webdetect/Final-project-SQL-injection-pipeline/release_assets_retrained/svm/main_svm_seed42.pkl"
-            return "{root}/" + rel_python, "{root}/" + rel_model
-    return "", ""
-
-
 def ensure_env_files(root: Path, log=print) -> None:
     """生成根目录 ``.env`` 与 ``artex/.env`` 并补全默认密钥/路径。
 
-    - 根目录 ``.env`` 缺失时从 ``.env.example`` 复制；若相邻 webdetect 项目存在
-      且模型路径尚未配置，则写入带 ``{root}`` 占位符的模型配置。
+    - 根目录 ``.env`` 缺失时从 ``.env.example`` 复制。
     - ``artex/.env`` 缺失时从 ``artex/.env.example`` 复制，并自动替换模板中
       的占位密码、空令牌与宿主机数据目录。
     已存在的用户配置不会被覆盖。
     """
     root = Path(root).resolve()
     env_path = root / ".env"
-    changed = False
     if not env_path.is_file():
-        text = _read_template(root / ".env.example")
-        env_path.write_text(text, encoding="utf-8")
+        env_path.write_text(_read_template(root / ".env.example"), encoding="utf-8")
         log("已从 .env.example 创建 .env。")
-        changed = True
-    else:
-        text = env_path.read_text(encoding="utf-8-sig")
-    python_value, model_value = _detect_external_model_paths(root)
-    if python_value and model_value:
-        if not _has_env_value(text, "SQLI_SVM_PYTHON"):
-            text = set_env_value(text, "SQLI_SVM_PYTHON", python_value)
-            changed = True
-        if not _has_env_value(text, "SQLI_SVM_MODEL_PATH"):
-            text = set_env_value(text, "SQLI_SVM_MODEL_PATH", model_value)
-            changed = True
-    if changed and env_path.is_file():
-        env_path.write_text(text, encoding="utf-8")
 
     artex_dir = root / "artex"
     artex_env = artex_dir / ".env"
@@ -156,19 +117,11 @@ def create_venv(root: Path, log=print) -> Path:
     return python
 
 
-def install_dependencies(root: Path, *, dev: bool = True, model: bool = False, log=print) -> None:
-    """在项目虚拟环境中以可编辑模式安装依赖。
-
-    dev=True 安装 ``.[dev]``；model=True 额外安装 ``.[model]`` 本地推理依赖。
-    """
+def install_dependencies(root: Path, *, dev: bool = True, log=print) -> None:
+    """在项目虚拟环境中以可编辑模式安装依赖；dev=True 安装 ``.[dev]``。"""
     root = Path(root).resolve()
     python = venv_python(root)
-    extras = []
-    if dev:
-        extras.append("dev")
-    if model:
-        extras.append("model")
-    spec = ".[" + ",".join(extras) + "]" if extras else "."
+    spec = ".[dev]" if dev else "."
     log(f"安装 Python 依赖：{spec} ...")
     result = subprocess.run(
         [str(python), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-e", spec],
@@ -227,7 +180,7 @@ def build_lab_images(root: Path, *, proxy_port: int = 0, log=print) -> None:
             raise RuntimeError(f"靶场 {lab} 镜像构建失败。")
 
 
-def bootstrap(root: Path = ROOT, *, install: bool = True, model: bool = False,
+def bootstrap(root: Path = ROOT, *, install: bool = True,
               build_labs: bool = True, proxy_port: int = 0, log=print) -> int:
     """执行完整部署准备流程，返回退出码（0 成功，1 失败）。"""
     root = Path(root).resolve()
@@ -235,7 +188,7 @@ def bootstrap(root: Path = ROOT, *, install: bool = True, model: bool = False,
     try:
         create_venv(root, log)
         if install:
-            install_dependencies(root, dev=True, model=model, log=log)
+            install_dependencies(root, dev=True, log=log)
         ensure_dirs(root)
         ensure_env_files(root, log)
         load_dotenv(root=root)

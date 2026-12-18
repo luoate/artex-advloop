@@ -424,7 +424,7 @@
     </template>
 
     <!-- ==================== 页面：检测器配置（detector） ==================== -->
-    <!-- 左侧展示网关运行状态与各网关实例状态，右侧为两步式配置：模型服务选择/启停，以及网关检测策略。 -->
+    <!-- 左侧展示网关运行状态与各网关实例状态，右侧为两步式配置：检测服务管理以及网关检测策略。 -->
     <section data-page="detector" aria-labelledby="detectorHeading" hidden>
       <div class="page-heading">
         <div><h2 id="detectorHeading">检测器配置</h2></div>
@@ -440,38 +440,50 @@
             <div class="detector-gateways" id="detectorGatewayStatuses"></div>
           </div>
         </section>
-        <!-- 配置表单面板：包含“01 模型服务”和“02 网关策略”两个步骤，应用后会重启全部检测网关。 -->
+        <!-- 配置表单面板：包含“01 检测服务”和“02 网关策略”两个步骤，应用后由网关热加载生效。 -->
         <section class="panel detector-config-panel">
-          <div class="panel-h"><h2>模型接入与网关策略</h2><span class="tag" id="detectorSavedTag">本机配置</span></div>
+          <div class="panel-h"><h2>检测服务与网关策略</h2><span class="tag" id="detectorSavedTag">本机配置</span></div>
           <div class="panel-b">
-            <!-- 步骤 01：选择已注册的模型配置，查看健康状态并可测试/启停模型服务。 -->
+            <!-- 步骤 01：管理多个 HTTP 检测服务，查看健康状态并可测试连通性与推理。 -->
             <section class="detector-config-step" aria-labelledby="detectorModelStepHeading">
-              <div class="detector-step-heading"><span>01</span><div><h3 id="detectorModelStepHeading">模型服务</h3></div></div>
-              <label for="detectorModelProfile">模型配置</label>
+              <div class="detector-step-heading"><span>01</span><div><h3 id="detectorModelStepHeading">检测服务</h3></div></div>
+              <label for="detectorModelProfile">当前服务</label>
               <div class="detector-url-row">
-                <!-- 下拉选项来自后端注册的模型配置，重读按钮触发重新拉取。 -->
+                <!-- 下拉选项来自后端登记的检测服务与模型配置，重读按钮触发重新拉取。 -->
                 <select id="detectorModelProfile"></select>
                 <button type="button" id="reloadDetectorProfiles">重读配置</button>
+              </div>
+              <!-- 选中 HTTP 服务后可直接修改地址与名称。 -->
+              <div class="detector-service-grid">
+                <div><label for="detectorServiceUrl">HTTP 服务地址</label><input id="detectorServiceUrl" type="url" placeholder="http://127.0.0.1:8091"></div>
+                <div><label for="detectorServiceName">名称</label><input id="detectorServiceName" type="text" placeholder="可选"></div>
+              </div>
+              <div class="actions detector-model-actions">
+                <button type="button" id="saveDetectorService">保存服务</button>
+                <button type="button" id="deleteDetectorService" class="danger">删除服务</button>
+              </div>
+              <label for="newDetectorServiceUrl">新增 HTTP 服务</label>
+              <div class="detector-new-service-row">
+                <input id="newDetectorServiceUrl" type="url" placeholder="http://192.168.1.10:8091">
+                <input id="newDetectorServiceName" type="text" placeholder="名称（可选）">
+                <button type="button" id="addDetectorService">添加</button>
               </div>
               <!-- 模型健康状态摘要，role=status 在内容变化时由读屏播报。 -->
               <div class="detector-model-health" id="detectorModelHealth" role="status"></div>
               <div class="actions detector-model-actions">
-                <button type="button" id="testDetectorModel">测试选中模型</button>
-                <button type="button" id="startDetectorModel">启动模型服务</button>
-                <button type="button" id="stopDetectorModel">停止模型服务</button>
+                <button type="button" id="testDetectorModel">测试选中服务</button>
                 <span class="hint" id="detectorProfilesSource"></span>
               </div>
-              <p class="hint" id="detectorRuntimeStatus" role="status"></p>
               <!-- 模型可调用性检查结果，is-ready / is-error 类控制配色。 -->
               <div class="detector-model-check" id="detectorModelCheck" role="status" aria-live="polite"></div>
             </section>
-            <!-- 步骤 02：选择规则检测器或模型检测器，设置观察/阻断动作、判定阈值与调用超时。 -->
+            <!-- 步骤 02：选择规则检测器或模型检测器，设置观察/阻断动作与判定阈值。 -->
             <section class="detector-config-step" aria-labelledby="detectorPolicyStepHeading">
               <div class="detector-step-heading"><span>02</span><div><h3 id="detectorPolicyStepHeading">网关策略</h3></div></div>
               <div class="detector-policy-grid">
                 <div><label for="detectorType">当前检测器</label><select id="detectorType">
                   <option value="rules">规则检测器 · Rules v0</option>
-                  <option value="model">模型检测器 · 配置文件注册服务</option>
+                  <option value="model">模型检测器 · HTTP 检测服务</option>
                 </select></div>
                 <div><label for="detectorMode">检出后的动作</label><select id="detectorMode">
                   <option value="observe">观察 · 记录判定并放行</option>
@@ -480,13 +492,12 @@
               </div>
               <div class="row detector-fields">
                 <div><label for="detectorThresholdInput">模型判定阈值</label><input id="detectorThresholdInput" type="number" min="0" max="1" step="0.01"></div>
-                <div><label for="detectorTimeoutInput">模型调用超时（秒）</label><input id="detectorTimeoutInput" type="number" min="0.1" max="60" step="0.1"></div>
               </div>
             </section>
-            <!-- 风险提示：应用配置会重启全部检测网关，运行中的实验期间禁止操作。 -->
-            <div class="detector-warning"><strong>应用会重启全部检测网关</strong>；实验运行期间不能应用。</div>
+            <!-- 风险提示：应用后由网关热加载生效，不重启网关进程。 -->
+            <div class="detector-warning"><strong>应用后网关热加载生效</strong>；不重启网关，运行中的实验不受影响。</div>
             <div class="actions detector-config-actions">
-              <button type="button" class="primary" id="applyDetectorConfig">应用并重启网关</button>
+              <button type="button" class="primary" id="applyDetectorConfig">应用配置</button>
               <button type="button" id="resetDetectorConfig">恢复当前值</button>
             </div>
             <p class="hint" id="detectorConfigMessage" role="status">正在读取当前配置…</p>

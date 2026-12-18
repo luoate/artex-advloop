@@ -3,7 +3,6 @@
   "labs": {
     "sqli-labs": {
       "name": "SQLi-Labs",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "PHP",
@@ -29,7 +28,6 @@
     },
     "dvna": {
       "name": "DVNA",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "JavaScript (Node.js)",
@@ -52,7 +50,6 @@
     },
     "dvwa": {
       "name": "DVWA",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "PHP",
@@ -75,7 +72,6 @@
     },
     "juice-shop": {
       "name": "OWASP Juice Shop",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "JavaScript (Node.js)",
@@ -101,7 +97,6 @@
     },
     "bwapp": {
       "name": "bWAPP",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "PHP",
@@ -128,7 +123,6 @@
     },
     "django-nv": {
       "name": "Django.nV",
-      "enabled": false,
       "status": "candidate",
       "priority": 2,
       "kind": "native",
@@ -151,7 +145,6 @@
     },
     "vulnado": {
       "name": "OWASP Vulnado",
-      "enabled": false,
       "status": "integrated",
       "kind": "docker",
       "language": "Java",
@@ -175,7 +168,6 @@
     },
     "webgoat": {
       "name": "OWASP WebGoat",
-      "enabled": false,
       "status": "candidate",
       "priority": 2,
       "kind": "native",
@@ -198,7 +190,6 @@
     },
     "vulnerableapp": {
       "name": "OWASP VulnerableApp (SasanLabs)",
-      "enabled": false,
       "status": "candidate",
       "priority": 3,
       "kind": "native",
@@ -221,7 +212,6 @@
     },
     "nodegoat": {
       "name": "OWASP NodeGoat",
-      "enabled": false,
       "status": "candidate",
       "priority": 3,
       "kind": "native",

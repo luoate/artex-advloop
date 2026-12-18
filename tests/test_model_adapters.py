@@ -1,29 +1,20 @@
 from __future__ import annotations
 
-# 测试目标：验证 gateway.detector.adapters 中各类检测器适配器与运行时生命周期。
+# 测试目标：验证统一 http-v1 检测协议适配器。
 # 覆盖：
-#   - http-v1 适配器的探活（probe）与阈值判定（score >= threshold -> sqli）；
+#   - 探活（probe）与阈值判定（score >= threshold -> sqli）；
 #   - 模型版本不匹配时按 on_error 策略（allow/block）降级并记录 model_error 证据；
-#   - 服务端 HTTP 500 与返回契约非法（label/score 不合法）的处理；
-#   - http-json 适配器按 profile.options 配置的路径、请求键与分数提取路径工作；
-#   - command 运行时：启动本地子进程模型、查询运行状态、停止进程；
-#   - external 运行时：启动不拉起子进程，stop 也不做任何停止动作。
+#   - 服务端 HTTP 500、返回契约非法与协议版本不匹配的处理；
+#   - 本机未监听端口的快速失败与探测客户端复用。
 
 import json
 import socket
-import subprocess
-import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-
-import pytest
 
 from gateway.detector.adapters import create_detector, probe_profile
 from gateway.detector.base import Candidate, NormalizedRequest
-from gateway.detector.profiles import ROOT
-from gateway.detector.runtime import runtime_status, start_profile, stop_profile
 
 
 def _request(candidate_text: str = "1' OR '1'='1") -> NormalizedRequest:
@@ -98,8 +89,12 @@ def _v1_handler(state: dict):
         def do_GET(self):
             # 仅 /health 返回就绪与健康信息，其余路径 404
             if self.path == "/health":
-                self._send(200, {"ready": True, "model_version": state.get("health_version", "demo-v1"),
-                                 "encoder": "tiny", "feature_dimensions": 4, "artifact_sha256": "ignored"})
+                self._send(200, {
+                    "protocol_version": state.get("protocol", 1), "ready": True,
+                    "model_version": state.get("health_version", "demo-v1"),
+                    "service_name": "demo-service",
+                    "metadata": {"encoder": "tiny", "feature_dimensions": 4},
+                })
             else:
                 self._send(404, {"error": "not found"})
 
@@ -109,14 +104,16 @@ def _v1_handler(state: dict):
             self.rfile.read(size)
             # 模拟服务端 500 错误
             if state.get("fail"):
-                self._send(500, {"error": "boom"})
+                self._send(500, {"error": {"code": "inference_error", "message": "boom"}})
                 return
-            # 模拟违反响应契约的返回：非法标签与越界分数
+            # 模拟违反响应契约的返回：越界分数
             if state.get("invalid"):
-                self._send(200, {"label": "maybe", "score": 5})
+                self._send(200, {"protocol_version": state.get("protocol", 1),
+                                 "model_version": "demo-v1", "score": 5})
                 return
-            # 正常响应：给出 label/score/hits/evidence 与模型版本
-            self._send(200, {"label": "benign", "score": state.get("score", 0.1),
+            # 正常响应：统一协议字段
+            self._send(200, {"protocol_version": state.get("protocol", 1),
+                             "request_id": "r-test", "score": state.get("score", 0.1),
                              "hits": ["v1"], "evidence": {"v1": True},
                              "model_version": state.get("version", "demo-v1")})
 
@@ -133,9 +130,9 @@ def _profile(base_url: str, **extra) -> dict:
     base_url 指向本次测试启动的本地模拟服务。
     """
     return {
-        "id": "demo", "name": "Demo", "adapter": "http-v1", "base_url": base_url,
+        "id": "demo", "name": "Demo", "base_url": base_url,
         "timeout_s": 2.0, "expected_model_version": extra.pop("expected_model_version", "demo-v1"),
-        "on_error": extra.pop("on_error", "allow"), "options": {}, "runtime": {"kind": "external"},
+        "on_error": extra.pop("on_error", "allow"),
         # 把剩余扩展字段覆盖到 profile 顶层
         **extra,
     }
@@ -157,8 +154,9 @@ def test_http_v1_probe_and_thresholding():
         # 探活应为就绪，且按 0.8 >= 0.5 判为 sqli
         assert probe["ready"] is True
         assert probe["inference"]["label"] == "sqli"
-        # 健康信息透传模型的特征维度
-        assert probe["health"]["feature_dimensions"] == 4
+        # 健康信息透传服务名与 metadata 中的扩展字段
+        assert probe["health"]["service_name"] == "demo-service"
+        assert probe["health"]["metadata"]["feature_dimensions"] == 4
 
         detector = create_detector(profile, threshold=0.5)
         result = detector.detect(_request())
@@ -220,70 +218,10 @@ def test_http_v1_service_error_and_bad_contract():
         # 契约校验失败，阶段标记为 contract
         assert probe["ready"] is False and probe["stage"] == "contract"
 
-
-def test_http_json_adapter_uses_configured_paths():
-    """测试 http-json 适配器：按 options 中的配置读写请求/响应。
-
-    构造：本地 handler 定义 GET /ping 返回 {"status": "ok"}，
-          POST /predict 校验请求体含非空 inputs 数组，返回嵌套分数 result.probability=0.73 与 model="json-v1"。
-    预期：
-      - probe 就绪且推理标签为 sqli（0.73 >= 0.5）；
-      - detect 返回 label=sqli、score=0.73，并正确读取模型版本 json-v1。
-    """
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            # 静默请求日志
-            return None
-
-        def _send(self, status: int, payload: dict):
-            # 统一发送 JSON 响应
-            body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            # 健康检查路径配置为 /ping
-            if self.path == "/ping":
-                self._send(200, {"status": "ok"})
-            else:
-                self._send(404, {})
-
-        def do_POST(self):
-            # 读取请求体并验证适配器确实发往 /predict、且包含非空 inputs 列表
-            size = int(self.headers.get("content-length", "0"))
-            body = json.loads(self.rfile.read(size))
-            assert self.path == "/predict"
-            assert isinstance(body.get("inputs"), list) and body["inputs"]
-            # 返回嵌套结构的概率分数与模型版本
-            self._send(200, {"result": {"probability": 0.73}, "model": "json-v1"})
-
-    with _Server(Handler) as server:
-        # 通过 options 指定健康检查路径、检测路径、请求形状/键名、分数与版本提取路径
-        profile = {
-            "id": "json-demo", "name": "JSON demo", "adapter": "http-json",
-            "base_url": server.base_url, "timeout_s": 2.0, "expected_model_version": "json-v1",
-            "on_error": "allow",
-            "options": {
-                "health_path": "/ping",
-                "health_ready_path": "",
-                "detect_path": "/predict",
-                "request_shape": "texts",
-                "request_key": "inputs",
-                "score_path": "result.probability",
-                "version_path": "model",
-            },
-            "runtime": {"kind": "external"},
-        }
+        # 协议版本不匹配时探活失败并标记协议阶段
+        state.update(invalid=False, protocol=2)
         probe = probe_profile(profile, threshold=0.5)
-        assert probe["ready"] is True, probe
-        # 分数 0.73 超过阈值 0.5，应判为 sqli
-        assert probe["inference"]["label"] == "sqli"
-        result = create_detector(profile, threshold=0.5).detect(_request())
-        assert result.label == "sqli" and result.score == 0.73
-        assert result.detector_id == "json-demo" and result.detector_version == "json-v1"
+        assert probe["ready"] is False and probe["stage"] == "protocol"
 
 
 def _free_port() -> int:
@@ -293,120 +231,11 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def test_command_runtime_start_status_and_stop(tmp_path):
-    """测试 command 运行时的完整生命周期：启动、状态查询、停止。
-
-    构造：
-      - 获取一个空闲端口，并在临时目录写入极简模型服务脚本 mini_model.py
-        （GET 返回 ready/model_version，POST 返回 benign/score=0.1）；
-      - profile 的 runtime.kind="command"，命令为 [python, "{root}/mini_model.py", port]，
-        工作目录为 {root}，并带环境变量 MINI_FLAG=1，健康超时 20 秒；
-      - root 目录中放置该脚本副本，然后调用 start_profile。
-    预期：
-      - 启动结果为 ready=True、started=True；
-      - runtime_status 显示 running=True 且 pid 与启动结果一致；
-      - stop_profile 成功（stopped=True），停止后状态 running=False。
-    清理：finally 中再次调用 stop_profile，保证子进程不会残留。
-    """
-    port = _free_port()
-    # 在临时目录写入一个可由子进程独立运行的极简 HTTP 模型服务脚本源码
-    script = tmp_path / "mini_model.py"
-    script.write_text(
-        "import json, sys\n"
-        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
-        "class H(BaseHTTPRequestHandler):\n"
-        "    def log_message(self, *a): pass\n"
-        "    def _send(self, obj):\n"
-        "        b = json.dumps(obj).encode()\n"
-        "        self.send_response(200); self.send_header('content-type', 'application/json')\n"
-        "        self.send_header('content-length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
-        "    def do_GET(self): self._send({'ready': True, 'model_version': 'mini-v1'})\n"
-        "    def do_POST(self):\n"
-        "        n = int(self.headers.get('content-length', '0')); self.rfile.read(n)\n"
-        "        self._send({'label': 'benign', 'score': 0.1, 'model_version': 'mini-v1'})\n"
-        "HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
-        encoding="utf-8",
-    )
-    # 配置 command 类型运行时，命令模板中使用 {root} 占位符
-    profile = {
-        "id": "mini", "name": "Mini", "adapter": "http-v1", "base_url": f"http://127.0.0.1:{port}",
-        "timeout_s": 2.0, "expected_model_version": "mini-v1", "on_error": "allow", "options": {},
-        "runtime": {
-            "kind": "command",
-            "working_dir": "{root}",
-            "command": [sys.executable, "{root}/mini_model.py", str(port)],
-            "env": {"MINI_FLAG": "1"},
-            "health_timeout_s": 20,
-        },
-    }
-    # 准备命令模板里的 {root} 目录，并把脚本复制进去
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / "mini_model.py").write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
-    try:
-        outcome = start_profile(profile, root, threshold=0.5)
-        # 子进程启动成功且健康检查就绪
-        assert outcome["ready"] is True, outcome
-        assert outcome["started"] is True
-        # 状态查询应显示运行中，且 pid 与启动返回一致
-        status = runtime_status(profile, root)
-        assert status["running"] is True and status["pid"] == outcome["pid"]
-        stopped = stop_profile(profile, root)
-        # 停止操作成功，且停止后不再运行
-        assert stopped["stopped"] is True
-        assert runtime_status(profile, root)["running"] is False
-    finally:
-        # 无论断言是否失败都尝试停止子进程，避免端口/进程泄漏
-        stop_profile(profile, root)
-
-
-@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="需要 Linux /proc")
-def test_is_alive_treats_zombie_process_as_dead():
-    """Linux 上已退出但未回收的僵尸进程应被判定为不存活，避免 stop 超时。"""
-    from gateway.detector import runtime
-
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            stat = Path(f"/proc/{child.pid}/stat").read_text(encoding="utf-8", errors="replace")
-            if stat.rsplit(")", 1)[-1].split()[0] in ("Z", "X"):
-                break
-            time.sleep(0.05)
-        assert runtime._is_alive(child.pid) is False
-    finally:
-        child.wait(timeout=5)
-
-
-def test_external_runtime_start_does_not_spawn(tmp_path):
-    """测试 external 运行时：启动不会拉起子进程，停止也不会执行停止。
-
-    构造：模拟外部 v1 服务，profile.runtime.kind="external"。
-    预期：
-      - start_profile 返回 ready=True、started=False（仅探活，不拉起进程）；
-      - runtime_status 显示 running=False、kind=="external"；
-      - stop_profile 返回 stopped=False。
-    """
-    state = {"score": 0.1}
-    profile_template = _profile
-    with _Server(_v1_handler(state)) as server:
-        profile = profile_template(server.base_url)
-        outcome = start_profile(profile, tmp_path, threshold=0.5)
-        # 外部服务已就绪，但不是由本流程启动的
-        assert outcome["ready"] is True and outcome["started"] is False
-        # 外部运行时在本系统中没有本地进程在跑
-        status = runtime_status(profile, tmp_path)
-        assert status["running"] is False and status["kind"] == "external"
-        stopped = stop_profile(profile, tmp_path)
-        # 无进程可停，返回 stopped=False
-        assert stopped["stopped"] is False
-
-
 def test_probe_profile_fast_fails_on_closed_local_port():
     """本机端口未监听时应在短预检内返回连接失败，不等待系统连接超时。"""
     port = _free_port()
     profile = {
-        "id": "demo", "name": "Demo", "adapter": "http-v1",
+        "id": "demo", "name": "Demo",
         "base_url": f"http://127.0.0.1:{port}", "timeout_s": 3.0,
     }
     started = time.perf_counter()

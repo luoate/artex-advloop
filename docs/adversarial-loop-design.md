@@ -40,7 +40,7 @@ flowchart LR
 | Server 与证据采集 | Server 处理请求。采集器保存可归属的执行证据、基线版本和观测状态 | 按请求 ID 向离线归档提供证据 |
 | 实验管理（`loop`） | 定义一轮实验的配置、状态和产物清单 | CLI 与 Dashboard 使用相同的实验定义。界面展示状态及报告 |
 | 数据集与评估 | 保存追加式标注、来源组切分、不可变数据集版本和离线运行结果 | Dashboard API；本地 SQLite 保存标注索引与版本清单，归档 JSONL 保持不变 |
-| 推理模型服务 | 加载模型权重并提供在线推理，不由各网关进程单独加载权重 | 版本化模型配置 + 网关适配器；内置 `http-v1` 与可配置的 `http-json` |
+| 推理模型服务 | 加载模型权重并提供在线推理，不由各网关进程单独加载权重 | 版本化模型配置 + 统一 HTTP 协议 `advloop-detect-v1` |
 | 训练提供方（后续） | 消费冻结训练/验证集并返回候选模型及训练来源元数据 | 按第 6.2 节交接契约扩展 |
 
 沿用单机部署。网关独立运行，证据关联和评估可在同一 Python 工程内离线执行。SQLi-Labs、DVNA、DVWA、bWAPP、Juice Shop 和 Vulnado 是现有靶场配置，均运行于独立 Compose 项目。DVWA 的 low、medium 与 high 指向同一运行实例，应以独立的实验配置记录。实验流量经网关进入受控靶场，管理入口、原始日志及数据库只供本地实验环境使用。现有启动方式见 [项目 README](../README.md)。
@@ -53,18 +53,18 @@ flowchart LR
 
 基础镜像固定到 digest；Juice Shop 使用 Node 18.20.4 与官方 v17.3.0 Linux release 包，release 包通过 SHA-256 校验并缓存在忽略提交的 `.local/migrations/`。构建代理由 Docker Engine 提供（当前端口 7897）。PHP 靶场共用仓库内 PHP 基础 Dockerfile，但各自构建镜像、数据库和网络。
 
-迁移前 SQL dump 和 SQLite 文件备份、迁移标记放在忽略提交的 `.local/migrations/`。MariaDB 靶场从各自 dump 导入独立卷；Juice Shop 从原 SQLite 文件导入。Vulnado 的 PostgreSQL 数据也已通过既有 Compose 卷迁移。原生 setup 脚本保留作回退参考，靶场目录和统一停止流程调用 Compose wrapper。数据库日志挂载在仓库 `labs/<lab>/gt/`，由 `X-GT-Request-ID` 关联请求；Juice Shop 使用 SQLite 查询 JSONL 日志。
+各靶场由 `scripts/labs-docker.sh` 与各自 Compose 文件管理，首次启动时自行初始化种子数据库。数据库日志挂载在仓库 `labs/<lab>/gt/`，由 `X-GT-Request-ID` 关联请求；Juice Shop 使用 SQLite 查询 JSONL 日志。
 
 普通登录曾在模型检测器 `block` 模式下被误判，随后切换规则检测器并逐靶场验证正常入口请求可通过。当前检测器由检测器配置和启动配置决定；切换到 `block` 前仍应先在观察模式确认正常请求的误报情况。
 
 | 维度 | 当前实现 |
 | --- | --- |
 | 运行时隔离 | 六个靶场分属 Compose 项目、应用网络和数据卷；四个 MariaDB 靶场各有独立数据库容器 |
-| 环境复现 | 基础镜像按 digest 固定，应用源码在仓库管理；数据库迁移快照本地保留 |
+| 环境复现 | 基础镜像按 digest 固定，应用源码在仓库管理；构建指纹与 release 包本地缓存 |
 | 生命周期 | 六个靶场通过统一的 `scripts/labs-docker.sh <lab> <action>` 入口管理；Vulnado 内部仍使用专属 Compose 实现；Dashboard 按需启动、关闭、重置 |
 | 资源占用 | 所有靶场默认关闭，仅运行选中的靶场及其数据库 |
 | 网络 | 入口绑定 `127.0.0.1`；数据库端口未发布；应用网络设为 internal |
-| 回退 | 原生 setup 脚本和迁移前快照保留；迁移标记避免重置时回灌旧数据 |
+| 回退 | 重置靶场时删除该靶场数据卷并重建种子数据库 |
 
 容器化改善靶场环境的一致性和生命周期管理，也会带来镜像维护、资源占用、Docker Engine 权限和网络联调成本。控制台、ARTEX、检测网关和模型服务继续保持现有部署。当前项目规模不需要 Kubernetes。
 
@@ -123,7 +123,7 @@ flowchart LR
 
 **方案边界**
 
-六个已接入靶场都使用 Docker Compose；迁移范围不包含 ARTEX、Dashboard、检测网关、模型服务和训练端。Docker Hub 下载受本机网络影响，构建通过宿主代理并复用固定基础镜像缓存；Juice Shop release 包还需 SHA-256 校验。原生 setup 脚本暂时保留作为回退工具，确认容器化版本稳定后再决定是否移除。
+六个已接入靶场都使用 Docker Compose；迁移范围不包含 ARTEX、Dashboard、检测网关、模型服务和训练端。Docker Hub 下载受本机网络影响，构建通过宿主代理并复用固定基础镜像缓存；Juice Shop release 包还需 SHA-256 校验。
 
 ## 4. 一条请求如何成为样本
 
@@ -250,7 +250,7 @@ flowchart LR
 | 调用失败 | 超时、连接错误和无效响应单列为检测失败。网关显式记录降级动作。如启用规则兜底，另外保存规则版本与判定 |
 | 首次接入验收 | 用替身验证普通请求的序列化、成功响应和超时分支。真实候选到位后，在同一批离线输入上对照规则 v0 |
 
-模型配置统一位于 `config/models.json`（无 `.local` 覆盖），可包含多个 profile；`.local/detector.json` 只保存当前检测器、模式、阈值和模型 ID。每个 profile 声明适配器（内置 `http-v1` 与通过 `options` 配置路径/字段映射的 `http-json`）、服务地址、期望版本、失败策略与运行时（`external` 或 `command`）。网关按 `adapter` 注册表构造统一封装的 `ModelDetector`，由其集中执行阈值判定、版本核对和调用失败策略，并随检测结果、网关健康状态和实验快照记录模型 ID 与版本。配置页调用适配器的 `probe`（健康检查 + 一次无害探测）后再允许应用；界面测试通过后才写入设置并重启网关。本地命令运行时由 `python -m gateway.detector.runtime` 统一启停，启动/停止脚本只调用该入口。本地模型推理脚本放在 `model_service/`（各模型一个模块，实现 `health()` 与 `detect(body)` 并复用 `http_api.run_service`），接入步骤见[本地模型服务说明](../model_service/README.md)。[模型配置说明](model-profiles.md) · [适配器目录](../gateway/detector/adapters/__init__.py)
+模型配置统一位于 `config/models.json`（无 `.local` 覆盖），可包含多个检测服务 profile；`.local/detector.json` 只保存当前检测器、模式、阈值和模型 ID。每个 profile 只声明服务地址、超时、期望版本与失败策略，所有检测服务统一实现 `advloop-detect-v1` 协议（`GET /health` 与 `POST /v1/detect`）。网关构造统一的 `ModelDetector`，集中执行阈值判定、版本核对和调用失败策略，并随检测结果、网关健康状态和实验快照记录模型 ID 与版本。配置页执行一次健康检查与无害推理探测后再允许应用；测试通过后写入设置，8080–8086 网关自动热加载，不重启网关进程。检测服务由外部独立部署和启停，本项目不管理其进程；DistilBERT-SVM 参考服务脚本位于相邻 `webdetect` 项目。详见[模型配置说明](model-profiles.md)。
 
 ### 6.2 离线训练接口
 

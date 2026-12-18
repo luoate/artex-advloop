@@ -2,7 +2,7 @@
 # ARTEX AdvLoop 统一停止脚本（Windows PowerShell 薄包装）
 # ----------------------------------------------------------------------------
 # 通用停止逻辑由跨平台启动器 ``python -m advloop down`` 完成：
-#   停止控制台、六个检测网关、模型服务、Docker 靶场、ARTEX Compose 与 WSL 保持会话。
+#   停止控制台、六个检测网关、Docker 靶场、ARTEX Compose 与 WSL 保持会话。
 #
 # 参数：
 #   -ProjectRoot   必填，项目根目录（Windows 盘符路径）。

@@ -67,6 +67,9 @@
 .detector-url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .detector-url-row button { margin-bottom: 0; white-space: nowrap; }
 .detector-config-step > .hint { margin: 5px 0 0; }
+.detector-service-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 10px; }
+.detector-new-service-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, .8fr) auto; gap: 8px; align-items: center; }
+.detector-new-service-row button { white-space: nowrap; }
 .detector-model-actions { align-items: center; margin-top: 8px; }
 .detector-model-actions .hint { margin: 0; }
 .detector-config-panel .detector-model-health { margin-top: 10px; }
@@ -405,6 +408,8 @@
   .detector-policy-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .detector-url-row { grid-template-columns: minmax(0, 1fr); }
   .detector-url-row button { justify-self: start; }
+  .detector-service-grid, .detector-new-service-row { grid-template-columns: minmax(0, 1fr); }
+  .detector-new-service-row button { justify-self: start; }
   .token-breakdown { grid-template-columns: minmax(0, 1fr); }
   .token-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .campaign-dialog { padding: 17px; }

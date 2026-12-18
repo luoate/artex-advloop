@@ -2,8 +2,8 @@
 
 容器内一个 ``gateway`` 服务需要同时监听 8080-8086 七个端口，前六个端口对应
 不同的本地上游靶场映射，8086 为远程靶场动态上游网关。本模块为每个端口启动一个 ``uvicorn gateway.proxy:app``
-子进程，注入该端口专属的 ``GATEWAY_UPSTREAMS`` / ``GATEWAY_DEFAULT_UPSTREAM``，
-并继承容器环境中的检测器配置（GATEWAY_MODE/DETECTOR/THRESHOLD/MODEL_PROFILE）。
+子进程，注入该端口专属的 ``GATEWAY_UPSTREAMS`` / ``GATEWAY_DEFAULT_UPSTREAM``；
+检测器配置由各子进程从挂载的 .local/detector.json 与 config/models.json 读取。
 
 子进程的标准输出/错误直接继承容器 stdout/stderr，由 ``docker compose logs``
 统一收集；父进程收到 SIGTERM/SIGINT 时优雅停止全部子进程，任一子进程异常
@@ -34,7 +34,7 @@ def build_child_env(base_env: dict[str, str], definition: tuple[int, str, str, s
     """构造单个网关子进程的环境变量。
 
     参数：
-        base_env: 父进程环境（包含检测器与模型配置）。
+        base_env: 父进程环境（上游与记录路径）。
         definition: ``(端口, 网关标识, 上游映射, 默认上游)``。
     """
     port, lab, upstreams, default_upstream = definition

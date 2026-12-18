@@ -3,8 +3,8 @@
 子命令：
     preflight   启动前检查（Python/虚拟环境/磁盘/配置/Docker 传输/端口）
     bootstrap   创建虚拟环境、安装依赖、生成 .env、自检并可选构建靶场镜像
-    up          启动 ARTEX、模型服务、检测网关与控制台
-    down        停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
+    up          启动 ARTEX、检测网关与控制台
+    down        停止控制台、网关、靶场、ARTEX 与 WSL 保持会话
     status      查看各服务当前健康状态
     smoke       Docker 冒烟测试（SQLi-Labs + gateway + dashboard + 真值校验）
     release     生成 .env、构建镜像并执行冒烟测试
@@ -69,7 +69,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bootstrap = sub.add_parser("bootstrap", parents=[root_parent], help="部署准备（虚拟环境、依赖、.env、镜像）")
     p_bootstrap.add_argument("--skip-install", action="store_true", help="跳过 pip 安装依赖")
-    p_bootstrap.add_argument("--model", action="store_true", help="同时安装本地模型推理依赖（.[model]）")
     p_bootstrap.add_argument("--skip-lab-images", action="store_true", help="跳过六个靶场镜像构建")
     p_bootstrap.add_argument("--docker-proxy-port", type=int, default=0, help="Docker 拉取代理端口（0 表示不配置）")
 
@@ -92,7 +91,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_release = sub.add_parser("release", parents=[root_parent], help="生成 .env、构建镜像并执行冒烟测试")
     p_release.add_argument("--pull", action="store_true", help="构建前拉取最新基础镜像")
-    p_release.add_argument("--with-model", action="store_true", help="同时构建可选模型镜像（profile: model）")
     p_release.add_argument("--skip-smoke", action="store_true", help="跳过 Docker 冒烟测试")
     p_release.add_argument("--keep", action="store_true", help="冒烟测试结束后保留容器")
     return parser
@@ -126,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         logger = TeeLogger(root / "logs" / "deploy.log")
         try:
             return bootstrap(
-                root, install=not args.skip_install, model=args.model,
+                root, install=not args.skip_install,
                 build_labs=not args.skip_lab_images, proxy_port=args.docker_proxy_port, log=logger,
             )
         except Exception as exc:  # noqa: BLE001 - 顶层错误转为退出码
@@ -181,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
         logger = TeeLogger(root / "logs" / "release.log")
         return release(
-            root, pull=args.pull, with_model=args.with_model,
+            root, pull=args.pull,
             skip_smoke=args.skip_smoke, keep=args.keep, log=logger,
         )
     return 2

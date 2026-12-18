@@ -40,8 +40,8 @@ def _sample(request_id: str, *, attack: bool, success: bool, blocked: bool = Fal
     sample = {
         "sample_id": "s-" + request_id,
         "request_id": request_id,
-        "campaign_id": "",
-        "lab": "",
+        "campaign_id": "c-test",
+        "lab": "vulnado",
         "source": "live",
         "request": {"method": "POST", "url": "http://lab/login", "headers": {"content-type": "application/json"}},
         # 拦截时无 server_status；未拦截时成功返回 401、失败返回 500
@@ -68,6 +68,7 @@ def _record(request_id: str, *, blocked: bool = False) -> dict:
     """构造一条原始请求记录；blocked=True 时不含 response 字段。"""
     record = {
         "request_id": request_id,
+        "campaign_id": "c-test",
         "timestamp": "2026-12-15T06:24:08+00:00",
         "method": "POST",
         "url": "http://lab/login",

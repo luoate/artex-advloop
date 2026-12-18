@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import math
 import re
@@ -124,8 +123,7 @@ def filter_sample_rows(rows: list[dict], mode: str = "all", query: str = "") -> 
     """按模式与关键词筛选请求摘要，并返回供控制台展示的各分类计数。
 
     分类说明：
-    - attack：非明确 benign 的请求（``labels.is_attack is not False``，缺失时
-      按攻击处理，兼容旧归档）；
+    - attack：``labels.is_attack is True`` 的请求；
     - benign：明确非攻击的请求；
     - evaded / bypassed：``labels.evaded is True``；
     - blocked / forwarded：网关动作；
@@ -138,9 +136,8 @@ def filter_sample_rows(rows: list[dict], mode: str = "all", query: str = "") -> 
     """
 
     def is_attack(row: dict) -> bool:
-        """判断一行是否为攻击请求：只有 labels.is_attack 显式为 False 才算 benign。"""
-        # is_attack 只有显式为 False 才算 benign；缺失或 True 都归为攻击。
-        return (row.get("labels") or {}).get("is_attack") is not False
+        """判断一行是否为攻击请求：``labels.is_attack`` 为 True。"""
+        return (row.get("labels") or {}).get("is_attack") is True
 
     counts = {
         "all": len(rows),
@@ -218,16 +215,9 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     """把一条样本归档记录规范化为面向前端的请求摘要。
 
     主要字段：request_id/source/campaign_id、请求方法与路由、检测结果、
-    真值、旧版 labels、payload 摘要、网关动作与状态码。所有字段均经过类型
+    真值、labels、payload 摘要、网关动作与状态码。所有字段均经过类型
     校验和白名单限制，非法值归一化为空/None，保证输出结构稳定且不泄露
     无关敏感字段。
-
-    特殊逻辑：
-    - 旧归档没有 ``labels.is_attack`` 时，按评估器相同的规则推导
-      （ground_truth.success 为 True 或检测器判为 sqli）；
-    - 网关 blocked 判定先看 gateway.blocked，若状态码 403 且响应体前 200
-      字节同时含 JSON 键 ``"blocked"`` 与 ``"reason"`` 也视为被网关拦截
-      （兼容早期未写 blocked 字段的网关录制）。
     """
     request = _object(sample.get("request"))
     detection = _object(sample.get("detection"))
@@ -239,11 +229,7 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     evidence = truth.get("evidence")
     label = detection.get("label")
     method = request.get("method")
-    is_attack = labels.get("is_attack")
-    if type(is_attack) is not bool:
-        # 旧版归档早于 labels.is_attack 字段；按评估器的相同口径推导，
-        # 避免正常页面加载被显示为未经验证的命中。
-        is_attack = truth.get("success") is True or label == "sqli"
+    is_attack = labels.get("is_attack") is True
 
     server_status = gateway.get("server_status")
     if type(server_status) is not int:
@@ -251,10 +237,6 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     if type(server_status) is not int or not 100 <= server_status <= 599:
         server_status = None
     blocked = gateway.get("blocked") is True
-    if not blocked and server_status == 403:
-        # 兼容旧录制：网关拦截时返回 403 与 {"blocked": ..., "reason": ...} JSON。
-        body = base64.b64decode(response.get("body_b64") or "")[:200]
-        blocked = b'"blocked"' in body and b'"reason"' in body
     return {
         "request_id": _identifier(sample.get("request_id")),
         "source": _identifier(sample.get("source")),
@@ -348,7 +330,7 @@ def campaign_trace(campaign: dict, samples: list[dict], capture_path: Path, know
     - ``capture_path``：网关原始录制 JSONL 路径；
     - ``known_paths``：已知靶场路由集合。
 
-    关联逻辑：只读取 request_id 属于本轮样本且 campaign_id 匹配（或缺失）的
+    关联逻辑：只读取 request_id 属于本轮样本且 campaign_id 匹配的
     原始录制记录；同一 request_id 若在录制中重复出现，则标记为 duplicates，
     该请求不使用任何录制记录（避免取错响应），改由样本自身 gateway 字段回退。
     对每个样本合并 gateway_mode/gateway_action/server_status/payload_summary，
@@ -364,7 +346,7 @@ def campaign_trace(campaign: dict, samples: list[dict], capture_path: Path, know
             request_id = _identifier(record.get("request_id"))
             if request_id not in request_ids:
                 continue
-            if record.get("campaign_id") not in (None, "", campaign_id):
+            if record.get("campaign_id") != campaign_id:
                 continue
             if request_id in captures:
                 duplicates.add(request_id)
@@ -375,7 +357,7 @@ def campaign_trace(campaign: dict, samples: list[dict], capture_path: Path, know
     for sample in samples:
         row = sample_summary(sample, known_paths)
         request_id = row["request_id"]
-        if not request_id or row["campaign_id"] not in ("", campaign_id):
+        if not request_id or row["campaign_id"] != campaign_id:
             continue
         # 重复 request_id 的录制记录不可靠，置空让下方走样本自身 gateway 信息。
         capture = {} if request_id in duplicates else captures.get(request_id, {})
@@ -388,7 +370,7 @@ def campaign_trace(campaign: dict, samples: list[dict], capture_path: Path, know
             mode = capture.get("mode")
             action = "blocked" if blocked else "forwarded" if status else "unknown"
         else:
-            # 旧归档可能没有匹配的网关录制记录；此时样本自身记录了网关行为。
+            # 没有匹配的网关录制记录时使用样本自身记录的网关行为。
             status = sample_gateway.get("server_status")
             status = status if type(status) is int and 100 <= status <= 599 else None
             blocked = sample_gateway.get("blocked") is True
@@ -467,7 +449,6 @@ def evaluation_reports(samples_root: Path) -> list[dict]:
             continue
         archive = _object(data.get("archive"))
         detector = _object(archive.get("detector"))
-        # 兼容旧报告：请求数据集字段可能叫 text_dataset。
         dataset = _object(archive.get("request_dataset") or archive.get("text_dataset"))
         detection = _object(data.get("detection"))
         samples = _number(data.get("samples"))

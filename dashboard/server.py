@@ -67,15 +67,17 @@ from groundtruth.collector import (
     ResponseOnlyProvider,
 )
 from gateway.detector.adapters import probe_profile, shared_probe_client
-from gateway.detector.profiles import ModelProfileError, load_catalog, profiles_path, select_profile
-from gateway.detector.runtime import (
-    runtime_status as model_runtime_status,
-    start_profile as start_model_runtime,
-    stop_profile as stop_model_runtime,
+from gateway.detector.profiles import (
+    PROFILE_ID_RE,
+    ModelProfileError,
+    load_catalog,
+    profiles_path,
+    save_catalog,
+    select_profile,
 )
 from gateway.detector import settings as detector_settings
 from project_config import load_dotenv, wsl_distro
-from advloop.services import restart_gateways as restart_gateway_processes
+from advloop.services import gateway_health_matches
 from loop.automation import (
     CampaignManager,
     CampaignRunner,
@@ -115,13 +117,11 @@ class DetectorConfigInput(BaseModel):
 
     detector 选择规则检测器 rules 或模型检测器 model；mode 为网关动作
     （observe 仅观察 / block 拦截）；threshold 为模型判定阈值（0~1）；
-    model_timeout_s 可选，取值 0.1~60 秒；model_id 指定模型配置 ID（空串表示
-    使用默认配置）。extra="forbid" 拒绝未知字段。
+    model_id 指定模型配置 ID（空串表示使用默认配置）。extra="forbid" 拒绝未知字段。
     """
     detector: Literal["rules", "model"]
     mode: Literal["observe", "block"]
     threshold: float = Field(..., ge=0, le=1)
-    model_timeout_s: float | None = Field(None, ge=0.1, le=60)
     model_id: str = Field("", max_length=64)
 
     class Config:
@@ -132,6 +132,24 @@ class DetectorConfigInput(BaseModel):
 class ModelConnectionCheckInput(BaseModel):
     """模型连接探测请求体：仅包含可选的 model_id（空串代表默认配置）。"""
     model_id: str = Field("", max_length=64)
+
+    class Config:
+        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
+        extra = "forbid"
+
+
+class HttpServiceInput(BaseModel):
+    """新增或更新 HTTP 检测服务的请求体模型。
+
+    控制台只关心服务地址与展示名称，协议固定为 advloop-detect-v1。
+    id 为空表示新增服务；更新时未传入的可选字段保持原值。
+    """
+    id: str = Field("", max_length=64)
+    name: str | None = Field(None, max_length=100)
+    base_url: str = Field(..., min_length=1, max_length=500)
+    timeout_s: float | None = Field(None, ge=0.1, le=60)
+    expected_model_version: str | None = Field(None, max_length=120)
+    on_error: Literal["allow", "block"] | None = None
 
     class Config:
         """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
@@ -197,10 +215,8 @@ REMOTE_UPSTREAM_RELATIVE = ".local/remote-upstream.json"
 # 网关原始录制文件与真值日志路径（相对于 ROOT 或直接由环境变量给出）。
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
 GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
-# 兼容旧接口的默认靶场及其基线/载荷配置路径。
-LAB_ID = os.getenv("LAB_ID", "sqli-labs")
-BASELINES = os.getenv("BASELINE_SPECS", "labs/sqli-labs/baselines.json")
-PAYLOADS = os.getenv("PAYLOADS", "labs/sqli-labs/payloads.jsonl")
+# 未指定 lab_id 时使用的默认靶场。
+DEFAULT_LAB_ID = "sqli-labs"
 # 可选的固定 ARTEX 回连地址（避免每次探测 WSL 宿主 IP）；为空则自动探测。
 ARTEX_TARGET = os.getenv("ARTEX_TARGET", "")
 
@@ -460,14 +476,9 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
 def _profile(lab_id: str, security_level: str | None = None) -> dict:
     """获取指定靶场的实验配置；带 ``security_levels`` 的靶场（DVWA/bWAPP）按安全等级合并子配置。
 
-    兼容旧调用：``dvwa-medium`` 别名会被归一化为 ``dvwa`` 且默认等级 medium
-    （同时保持旧实验归档与 API 调用可用，而新实验统一使用 dvwa + 独立等级字段）。
     安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场也抛 400。
     返回值：合并了等级配置的 profile 字典，并附加 ``security_level`` 字段。
     """
-    if lab_id == "dvwa-medium":
-        lab_id = "dvwa"
-        security_level = security_level or "medium"
     profile = LAB_PROFILES.get(lab_id)
     if profile is None:
         raise HTTPException(400, f"未知靶场: {lab_id}")
@@ -587,8 +598,7 @@ _campaign_start_lock = asyncio.Lock()        # 串行化“检查运行状态 + 
 _lock = threading.Lock()                      # 通用线程锁（保留给内部共享状态）
 _token_usage_lock = threading.Lock()         # 串行化 token 用量同步与快照写入
 _review_lock = threading.RLock()             # 串行化归档读取/标注/数据集冻结（可重入）
-_detector_apply_lock = threading.Lock()      # 串行化检测器配置应用与网关重启
-_detector_runtime_lock = threading.Lock()    # 防止模型运行时并发启停
+_detector_apply_lock = threading.Lock()      # 串行化检测器配置应用与服务清单修改
 # 与 ARTEX 服务通信的客户端单例。
 _artex = ArtexClient(ARTEX_URL)
 # 私有凭据文件（ARTEX 密码）和 LLM 配置缓存文件路径，可用环境变量覆盖。
@@ -720,13 +730,12 @@ def _artex_target(lab_id: str = "sqli-labs") -> str:
     return f"http://{host}:{port}" if host else gateway
 
 
-def _baseline_specs(lab_id: str | None = None, security_level: str | None = None) -> list[dict]:
-    """读取指定靶场（或默认配置）的基线请求规格列表。
+def _baseline_specs(lab_id: str, security_level: str | None = None) -> list[dict]:
+    """读取指定靶场的基线请求规格列表。
 
-    未指定 lab_id 时使用环境变量 BASELINES 路径；指定时取 profile（含 DVWA
-    安全等级）中的 baselines 相对路径。文件不存在返回空列表。
+    取 profile（含 DVWA 安全等级）中的 baselines 相对路径；文件不存在返回空列表。
     """
-    rel = (_profile(lab_id, security_level)["baselines"] if lab_id else BASELINES)
+    rel = _profile(lab_id, security_level)["baselines"]
     path = ROOT / rel
     if not path.exists():
         return []
@@ -835,8 +844,7 @@ def _effective_settings(source: dict | None, profiles: list[dict], default_id: s
     - detector 仅接受 rules/model，否则回退 rules；mode 仅接受 observe/block，
       否则回退 block；threshold 须为非 bool 数字，否则 0.5；
     - model_id 为空时使用 default_id 作为选择目标；能解析到 profile 时用其
-      规范 id，解析不到保留请求值（profile=None）；
-    - model_timeout_s 非法时回退该 profile 的 timeout_s 或 3.0 秒。
+      规范 id，解析不到保留请求值（profile=None）。
     返回 ``(settings_dict, profile_or_None)``。
     """
     source = source or {}
@@ -853,32 +861,25 @@ def _effective_settings(source: dict | None, profiles: list[dict], default_id: s
             profile = select_profile(profiles, selected_id, default_id)
         except ModelProfileError:
             profile = None
-    timeout = source.get("model_timeout_s")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        timeout = profile["timeout_s"] if profile else 3.0
     return {
         "detector": detector,
         "mode": mode,
         "threshold": threshold,
         "model_id": profile["id"] if profile else selected_id,
-        "model_timeout_s": float(timeout),
     }, profile
 
 
 def _detector_settings_from_health(health: dict) -> dict:
     """把网关 /__gt/health 返回的运行参数反向规范化为设置字典（用于页面回填）。
 
-    与 ``_effective_settings`` 相同的枚举/类型归一化；不同之处是这里把
-    model_timeout_s 缺失规范化为 None（而不是回退默认值），以便区分“未设置”。
+    与 ``_effective_settings`` 相同的枚举/类型归一化。
     """
     threshold = health.get("threshold")
-    timeout = health.get("model_timeout_s")
     return {
         "detector": health.get("detector") if health.get("detector") in ("rules", "model") else "rules",
         "mode": health.get("mode") if health.get("mode") in ("observe", "block") else "block",
         "threshold": float(threshold) if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else 0.5,
         "model_id": health.get("model_id") if isinstance(health.get("model_id"), str) else "",
-        "model_timeout_s": float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None,
     }
 
 
@@ -902,47 +903,51 @@ def _all_gateway_states() -> dict[str, dict]:
         return dict(zip(GATEWAY_URLS, results))
 
 
-def _restart_gateways(settings: dict) -> dict[str, dict]:
-    """按新的检测器配置重启全部检测网关并等待健康检查通过。
+def _wait_gateways_applied(settings: dict, timeout: float = 5.0) -> dict[str, dict]:
+    """等待在线网关热加载新配置，不重启网关进程。
 
-    实际启停逻辑由跨平台启动器 ``advloop.services.restart_gateways`` 完成：
-    校验并停止旧网关进程（核对命令行标记，避免误杀其他程序）、用当前 Python
-    解释器后台启动六个 uvicorn 网关、写入 logs/gateways 日志与 PID 文件，并轮询
-    ``/__gt/health`` 直到 detector/mode/threshold/模型信息/上游映射全部一致。
-    超时或启动失败抛出 RuntimeError，由调用方（detector_config_apply）做配置回滚。
-    返回 ``{lab_id: health_dict}``。
+    写入设置文件后轮询各网关 ``/__gt/health``（健康接口会触发网关同步配置），
+    直到所有在线网关都报告与目标设置一致；全部离线时直接返回。超时且仍有
+    在线网关未匹配则抛出 RuntimeError，由调用方回滚配置。
     """
-    try:
-        return restart_gateway_processes(ROOT, settings, log=lambda _message: None, timeout=30)
-    except RuntimeError as exc:
-        raise RuntimeError(str(exc)) from exc
+    deadline = time.monotonic() + timeout
+    while True:
+        latest = _all_gateway_states()
+        online = {lab: health for lab, health in latest.items() if health.get("ok")}
+        mismatched = [lab for lab, health in online.items() if not gateway_health_matches(health, settings)]
+        if not mismatched:
+            return latest
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"检测网关未在 {int(timeout)} 秒内热加载新配置：{', '.join(mismatched)}")
+        time.sleep(0.1)
 
 
-def _stop_model_service(profile: dict | None) -> None:
-    """在切换检测器/模型后尝试停掉旧模型服务；无 profile 或失败时忽略错误。
+def _service_id_from_url(base_url: str, existing: set[str]) -> str:
+    """根据服务地址生成唯一且符合 profile 规则的 ID。"""
+    parsed = urlsplit(base_url)
+    host = (parsed.hostname or "service").lower()
+    port = parsed.port
+    raw = f"http-{host}-{port}" if port else f"http-{host}"
+    slug = re.sub(r"[^a-z0-9._-]+", "-", raw).strip("-._")
+    if not slug or not slug[0].isalnum():
+        slug = f"http-{slug}"
+    slug = (slug[:56].rstrip("-._")) or "http-service"
+    if not PROFILE_ID_RE.fullmatch(slug):
+        slug = "http-service"
+    candidate = slug
+    index = 2
+    while candidate in existing:
+        suffix = f"-{index}"
+        candidate = slug[:64 - len(suffix)].rstrip("-._") + suffix
+        index += 1
+    return candidate
 
-    清理失败不影响规则网关继续可用，因此异常被主动吞掉。
-    """
-    if not profile:
-        return
-    try:
-        stop_model_runtime(profile, ROOT)
-    except Exception:  # noqa: BLE001 - 即使清理失败，仅规则模式的网关仍可用
-        pass
 
-
-def _lab_state() -> dict:
-    """返回控制台默认靶场（LAB_ID）的健康状态（为旧版客户端保留）。
-
-    手动启动的靶场即使旧版 enabled 标志为假也算在线，因此这里直接查 CATALOG
-    并在运行状态未知时通过 health 探测。
-    （原英文 docstring：Health of the console's default lab (kept for older clients).）
-    """
-    # 手动启动的靶场无论旧版 enabled 标志如何都视为在线。
-    spec = lab_registry.CATALOG.get(LAB_ID)
-    if spec is None:
-        return {"ok": False, "status": 0}
-    return lab_registry.health(spec)
+def _service_name_from_url(base_url: str) -> str:
+    """未填写名称时按地址生成展示名（host:port）。"""
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or base_url
+    return f"HTTP · {host}:{parsed.port}" if parsed.port else f"HTTP · {host}"
 
 
 def normalize_base_url(provider: str, base_url: str) -> str:
@@ -1615,7 +1620,6 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
                     "request_id": view["request_id"],
                     # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
                     "campaign_id": campaign_id,
-                    "inherited": False,
                     "identifiable": bool(view["request_id"]),
                     "method": view["method"],
                     "route": view["route"],
@@ -1640,7 +1644,6 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
                     "server_outcome": "not_observed" if action == "blocked" else "unknown",
                     "evidence": [],
                     "has_evidence": False,
-                    "legacy_positive": False,
                     "eligible": False,
                     "decision_seq": 0,
                     "decisions": [],
@@ -1755,8 +1758,7 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
         "revision": None,
         "summary": {
             "present": True, "total": len(rows), "conflicts": 0,
-            "ambiguous": len(rows) - unique_total, "inherited": 0,
-            "legacy_positive": 0, "evidence": 0,
+            "ambiguous": len(rows) - unique_total, "evidence": 0,
             "pending": sum(1 for row in rows if row["request_label"] == "unknown"),
             "detection": {},
         },
@@ -2049,15 +2051,8 @@ def state(include_samples: bool = True) -> dict:
 
     campaign, campaigns = _campaign_index()
     samples = _samples_for(campaign.get("campaign_id", "")) if include_samples and campaign else []
-    # 只探测一次靶场：从同一份目录结果中提取默认靶场与已启用靶场状态，避免重复健康检查。
-    lab_catalog = lab_registry.list_catalog(
-        active_lab_id=campaign.get("lab_id") if manager.running() else None
-    )
-    default_lab = next((item for item in lab_catalog if item["lab_id"] == LAB_ID), None)
-    lab_state = (
-        {"ok": default_lab["running"], "status": default_lab["status"]}
-        if default_lab else {"ok": False, "status": 0}
-    )
+    # 探测一次靶场目录状态供前端展示。
+    lab_catalog = lab_registry.list_catalog()
 
     return {
         "artex": {
@@ -2069,8 +2064,6 @@ def state(include_samples: bool = True) -> dict:
             "llm": _llm_state() if _artex.connected else _load_llm_cache(),
             "error": auth.get("error", ""),
         },
-        "lab": lab_state,
-        "labs": [item for item in lab_catalog if item.get("enabled")],
         "lab_catalog": lab_catalog,
         "remote_labs": {
             "configured": bool(remote_labs.base_url()),
@@ -2084,7 +2077,6 @@ def state(include_samples: bool = True) -> dict:
         "targets": {
             "gateway": GATEWAY_URL,
             "artex_target": _artex_target("sqli-labs"),
-            "lab_id": LAB_ID,
             # 每个靶场各自的网关地址与 ARTEX 可达目标地址。
             "by_lab": {
                 lab_id: {"gateway": url, "artex_target": _artex_target(lab_id)}
@@ -2132,7 +2124,7 @@ def campaign_live() -> dict:
         }
         campaign["config"]["gateway"] = {
             key: source_gateway[key]
-            for key in ("url", "mode", "detector", "model_id", "model_adapter", "model_version", "threshold", "model_timeout_s")
+            for key in ("url", "mode", "detector", "model_id", "model_version", "threshold", "model_timeout_s")
             if key in source_gateway
         }
         campaign["config"]["llm"] = {
@@ -2155,7 +2147,9 @@ def detector_config_view() -> dict:
     profiles, default_id, source = _model_catalog()
     gateways = _all_gateway_states()
     live = next((item for item in gateways.values() if item.get("ok")), {})
-    active = _detector_settings_from_health(live) if live else None
+    active = None
+    if live:
+        active = {**_detector_settings_from_health(live), "model_url": live.get("model_url", "")}
     saved = _load_detector_settings()
     desired, desired_profile = _effective_settings(saved or active, profiles, default_id)
     return {
@@ -2163,17 +2157,12 @@ def detector_config_view() -> dict:
         "active": active,
         "gateways": gateways,
         "model_service": _model_service_state(desired_profile),
-        "model_profiles": _profiles_with_runtime(profiles),
+        "model_profiles": profiles,
         "model_profiles_path": source,
         "default_profile": default_id,
         "saved": saved is not None,
         "catalog_error": "",
     }
-
-
-def _profiles_with_runtime(profiles: list[dict]) -> list[dict]:
-    """为每个模型配置附加运行时状态（runtime_state，用于展示进程是否已启动）。"""
-    return [{**profile, "runtime_state": model_runtime_status(profile, ROOT)} for profile in profiles]
 
 
 @app.get("/api/detector/models")
@@ -2183,89 +2172,11 @@ def detector_models_view() -> dict:
     settings, _profile = _effective_settings(_load_detector_settings(), profiles, default_id)
     return {
         "schema_version": 1,
-        "profiles": _profiles_with_runtime(profiles),
+        "profiles": profiles,
         "source": source,
         "default_profile": default_id,
         "selected_id": settings["model_id"],
     }
-
-
-def _model_in_use(model_id: str) -> bool:
-    """判断指定模型当前是否正被运行中的实验使用。
-
-    实验未在运行时直接返回 False；否则当已保存的检测器设置为 model 模式且
-    指向该模型，或默认网关健康信息显示 detector=model 且 model_id 匹配时
-    视为使用中（用于禁止在实验中途停止模型服务）。
-    """
-    if not manager.running():
-        return False
-    settings = _load_detector_settings() or {}
-    if settings.get("detector") == "model" and settings.get("model_id") == model_id:
-        return True
-    health = _gateway_state()
-    return health.get("detector") == "model" and health.get("model_id") == model_id
-
-
-def _require_command_runtime(profile: dict) -> None:
-    """校验该模型配置的运行时类型为 command（由控制台负责启停）。
-
-    外部推理服务（runtime.kind != "command"）不由控制台启停，调用启停接口会
-    返回 409 中文提示。
-    """
-    if (profile.get("runtime") or {}).get("kind") != "command":
-        raise HTTPException(409, "该模型是外部推理服务，不由控制台启停；请直接管理对应服务进程")
-
-
-@app.post("/api/detector/models/{model_id}/runtime/start")
-def detector_model_start(model_id: str) -> dict:
-    """按指定模型配置启动本地模型推理服务运行时。
-
-    流程：加载并解析模型配置 → 校验为可控的 command 运行时 → 非阻塞获取
-    ``_detector_runtime_lock``（已有其他启停操作进行中则返回 409，避免并发
-    启动/停止导致状态混乱）→ 使用当前有效阈值启动运行时 → 返回启动结果、
-    最新运行时状态与模型服务健康状态。无论成功失败都会在 finally 释放锁。
-    """
-    profiles, default_id, _source = _model_catalog()
-    profile = _resolve_model_profile(model_id, profiles, default_id)
-    _require_command_runtime(profile)
-    if not _detector_runtime_lock.acquire(blocking=False):
-        raise HTTPException(409, "另一个模型启停操作正在进行，请稍候")
-    try:
-        settings, _ = _effective_settings(_load_detector_settings(), profiles, default_id)
-        outcome = start_model_runtime(profile, ROOT, threshold=settings["threshold"])
-        return {
-            "outcome": outcome,
-            "runtime": model_runtime_status(profile, ROOT),
-            "model_service": _model_service_state(profile),
-        }
-    finally:
-        _detector_runtime_lock.release()
-
-
-@app.post("/api/detector/models/{model_id}/runtime/stop")
-def detector_model_stop(model_id: str) -> dict:
-    """停止指定模型的本地推理服务运行时。
-
-    安全校验：若当前实验正在使用该模型（``_model_in_use``），停止会导致检测
-    失败，返回 409 要求等待本轮结束；并发启停同样用非阻塞锁保护返回 409。
-    返回停止结果、最新运行时状态与模型服务状态。
-    """
-    profiles, default_id, _source = _model_catalog()
-    profile = _resolve_model_profile(model_id, profiles, default_id)
-    _require_command_runtime(profile)
-    if _model_in_use(model_id):
-        raise HTTPException(409, "当前实验正在使用该模型，停止后会导致检测失败；请等待本轮结束")
-    if not _detector_runtime_lock.acquire(blocking=False):
-        raise HTTPException(409, "另一个模型启停操作正在进行，请稍候")
-    try:
-        outcome = stop_model_runtime(profile, ROOT)
-        return {
-            "outcome": outcome,
-            "runtime": model_runtime_status(profile, ROOT),
-            "model_service": _model_service_state(profile),
-        }
-    finally:
-        _detector_runtime_lock.release()
 
 
 def _check_model_connection(profile: dict, *, threshold: float = 0.5, timeout_s: float | None = None) -> dict:
@@ -2279,7 +2190,7 @@ def _check_model_connection(profile: dict, *, threshold: float = 0.5, timeout_s:
     except Exception as exc:  # noqa: BLE001 - 把失败原因展示到配置页面
         result = {"ready": False, "stage": "adapter", "url": profile.get("base_url", ""),
                   "message": f"模型适配器探测失败：{exc}"}
-    result["profile"] = {key: profile.get(key) for key in ("id", "name", "adapter")}
+    result["profile"] = {key: profile.get(key) for key in ("id", "name")}
     return result
 
 
@@ -2291,25 +2202,102 @@ def detector_config_check(payload: ModelConnectionCheckInput) -> dict:
     return _check_model_connection(profile)
 
 
+@app.post("/api/detector/services")
+def detector_service_save(payload: HttpServiceInput) -> dict:
+    """新增或更新一个外部 HTTP 检测服务（写入 config/models.json）。
+
+    id 为空时新增：生成唯一 ID；id 非空时更新对应服务，未传入的可选字段保持原值。
+    保存后网关会监听 config/models.json 变化并自动热加载，无需重启。
+    """
+    with _detector_apply_lock:
+        profiles, default_id, source = _model_catalog()
+        base_url = payload.base_url.strip().rstrip("/")
+        if not base_url:
+            raise HTTPException(422, " HTTP 服务地址不能为空")
+        if payload.id:
+            existing = next((item for item in profiles if item["id"] == payload.id), None)
+            if existing is None:
+                raise HTTPException(404, f"HTTP 检测服务不存在：{payload.id}")
+            profile = dict(existing)
+            if payload.name is not None and payload.name.strip():
+                profile["name"] = payload.name.strip()
+            profile["base_url"] = base_url
+            if payload.timeout_s is not None:
+                profile["timeout_s"] = payload.timeout_s
+            if payload.expected_model_version is not None:
+                profile["expected_model_version"] = payload.expected_model_version.strip()
+            if payload.on_error is not None:
+                profile["on_error"] = payload.on_error
+            updated = [profile if item["id"] == payload.id else item for item in profiles]
+            saved_id = payload.id
+        else:
+            existing_ids = {item["id"] for item in profiles}
+            saved_id = _service_id_from_url(base_url, existing_ids)
+            profile = {
+                "id": saved_id,
+                "name": (payload.name or "").strip() or _service_name_from_url(base_url),
+                "description": "",
+                "base_url": base_url,
+                "timeout_s": payload.timeout_s if payload.timeout_s is not None else 3.0,
+                "expected_model_version": payload.expected_model_version or "",
+                "on_error": payload.on_error or "allow",
+            }
+            updated = [*profiles, profile]
+        new_default = default_id or saved_id
+        try:
+            saved_profiles, saved_default, _ = save_catalog(source, updated, new_default)
+        except ModelProfileError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        saved_profile = next((item for item in saved_profiles if item["id"] == saved_id), profile)
+        return {
+            "profile": saved_profile,
+            "profiles": saved_profiles,
+            "default_profile": saved_default,
+            "source": str(source),
+        }
+
+
+@app.delete("/api/detector/services/{model_id}")
+def detector_service_delete(model_id: str) -> dict:
+    """删除一个 HTTP 检测服务；正在使用的服务不允许删除。"""
+    with _detector_apply_lock:
+        profiles, default_id, source = _model_catalog()
+        existing = next((item for item in profiles if item["id"] == model_id), None)
+        if existing is None:
+            raise HTTPException(404, f"HTTP 检测服务不存在：{model_id}")
+        saved = _load_detector_settings()
+        if saved and saved.get("detector") == "model" and (
+            saved.get("model_id") == model_id or (not saved.get("model_id") and default_id == model_id)
+        ):
+            raise HTTPException(409, "该服务正在使用，请先切换到其他检测器或服务")
+        remaining = [item for item in profiles if item["id"] != model_id]
+        new_default = default_id
+        if default_id == model_id:
+            new_default = remaining[0]["id"] if remaining else ""
+        try:
+            saved_profiles, saved_default, _ = save_catalog(source, remaining, new_default)
+        except ModelProfileError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {
+            "deleted": model_id,
+            "profiles": saved_profiles,
+            "default_profile": saved_default,
+            "source": str(source),
+        }
+
+
 @app.post("/api/detector/config")
 def detector_config_apply(payload: DetectorConfigInput) -> dict:
-    """应用新的检测器配置：校验、写盘、重启全部网关并在失败时回滚。
+    """应用新的检测器配置：校验、写盘并由网关热加载生效，无需重启网关。
 
     前置校验：
-    - 实验运行期间禁止重启网关（返回 409），避免中途更换检测行为影响实验；
-    - 解析模型配置并规范化设置；若为 model 模式，先探测模型连接与阈值，
-      未就绪则返回 409（不写盘不重启）。
+    - 解析模型配置并规范化设置；若为 model 模式，先探测模型连接。
     在 ``_detector_apply_lock`` 保护下执行，保证同一时间只有一个应用操作：
-    1. 备份旧配置文件原始字节；
-    2. 记录当前网关实际参数作为“上一版配置”（用于失败回滚）；
-    3. 写入新配置并重启全部网关并等待就绪；
-    4. 若上一版是 model 模式且本次切到 rules 或换了模型，尝试停止旧的模型服务；
-    5. 任一步骤抛 OSError/RuntimeError/ValueError：恢复旧配置文件（原本不存在
-       则删除），尝试用旧配置再次重启网关，最后返回 502 中文错误。
-    成功后返回新设置、网关状态与模型服务状态。
+    1. 备份旧配置文件原始字节，记录当前生效设置用于失败回滚；
+    2. 写入新配置并等待所有在线网关热加载到新配置；
+    3. 任一步骤失败：恢复旧配置文件并等待网关热加载回旧配置，返回 502 中文错误。
+    成功后返回新设置、各网关状态与模型服务状态。
     """
-    if manager.running():
-        raise HTTPException(409, "实验运行中不能重启检测网关；请先停止或等本轮结束")
     profiles, default_id, source = _model_catalog()
     profile = _resolve_model_profile(payload.model_id, profiles, default_id)
     settings, _ = _effective_settings({
@@ -2317,8 +2305,7 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
         "model_id": profile["id"],
     }, profiles, default_id)
     if settings["detector"] == "model":
-        readiness = _check_model_connection(profile, threshold=settings["threshold"],
-                                            timeout_s=settings["model_timeout_s"])
+        readiness = _check_model_connection(profile, threshold=settings["threshold"])
         if not readiness.get("ready"):
             raise HTTPException(409, f"模型接口校验未通过：{readiness.get('message', '未知错误')}")
 
@@ -2326,32 +2313,31 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
         old_saved = DETECTOR_CONFIG_PATH.read_bytes() if DETECTOR_CONFIG_PATH.is_file() else None
         current_states = _all_gateway_states()
         current_health = next((item for item in current_states.values() if item.get("ok")), {})
-        previous, previous_profile = _effective_settings(
+        previous, _previous_profile = _effective_settings(
             _load_detector_settings() or (_detector_settings_from_health(current_health) if current_health else None),
             profiles, default_id,
         )
         try:
             _write_detector_settings(settings)
-            gateways = _restart_gateways(settings)
-            if previous.get("detector") == "model" and (
-                settings["detector"] != "model" or previous.get("model_id") != settings["model_id"]
-            ):
-                _stop_model_service(previous_profile)
+            gateways = _wait_gateways_applied(settings)
         except (OSError, RuntimeError, ValueError) as exc:
-            # 失败回滚：恢复旧的配置文件内容（原本没有则删除），并尝试用旧配置重启。
+            # 失败回滚：恢复旧的配置文件内容（原本没有则删除），并等待网关热加载回旧配置。
             if old_saved is None:
                 _write_detector_settings(None)
             else:
                 DETECTOR_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
                 DETECTOR_CONFIG_PATH.write_bytes(old_saved)
             try:
-                _restart_gateways(previous)
+                _wait_gateways_applied(previous)
             except RuntimeError:
                 pass
             raise HTTPException(502, f"应用检测器配置失败：{exc}") from exc
     return {
         "settings": settings,
-        "active": settings,
+        "active": {
+            **settings,
+            "model_url": profile["base_url"] if settings["detector"] == "model" else "",
+        },
         "gateways": gateways,
         "model_service": _model_service_state(profile),
         "model_profiles": profiles,
@@ -2714,38 +2700,13 @@ def remote_labs_snapshot() -> dict:
 
 @app.get("/api/labs/catalog")
 def lab_catalog() -> list[dict]:
-    """返回靶场目录及其实时状态；若实验正在运行则附带当前活动靶场 ID。"""
-    campaign = load_campaign(manager.current_id()) if manager.running() and manager.current_id() else None
-    return lab_registry.list_catalog(active_lab_id=(campaign or {}).get("lab_id"))
-
-
-@app.post("/api/labs/{lab_id}/enable")
-def lab_enable(lab_id: str) -> dict:
-    """启用指定靶场（写入持久覆盖）；未知靶场映射 404，其他失败 400。"""
-    result = lab_registry.set_enabled(lab_id, True)
-    if not result.get("ok"):
-        raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法启用靶场"))
-    return result
-
-
-@app.post("/api/labs/{lab_id}/disable")
-def lab_disable(lab_id: str) -> dict:
-    """禁用指定靶场：若该靶场已启用且当前在运行，会先尝试停止其服务再写禁用状态。
-
-    停止失败不阻断禁用操作；未知靶场返回 404，其他失败返回 400。
-    """
-    spec = lab_registry.get(lab_id)
-    if spec is not None and spec.stop_cmd and lab_registry.health(spec)["ok"]:
-        lab_registry.stop(lab_id)
-    result = lab_registry.set_enabled(lab_id, False)
-    if not result.get("ok"):
-        raise HTTPException(404 if result.get("error") == "未知靶场" else 400, result.get("error", "无法关闭靶场"))
-    return result
+    """返回靶场目录及其实时状态。"""
+    return lab_registry.list_catalog()
 
 
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
-    """手动启动指定靶场（需已启用；运行状态由 lab_registry.start 校验）。"""
+    """手动启动指定靶场。"""
     return lab_registry.start(lab_id)
 
 
@@ -2796,7 +2757,6 @@ def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
         return
     try:
         result = lab_registry.stop_for_experiment(lab_id)
-        lab_registry.set_enabled(lab_id, False)
         if result.get("running") is False:
             state.note(f"实验结束，已自动关闭靶场 {lab_id}")
         else:
@@ -2831,8 +2791,8 @@ async def start_campaign(request: Request) -> dict:
     """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
 
     请求体字段：mode（live/simulated，默认 live）、lab_id（本地靶场 ID 或
-    ``vulfocus:<远程环境ID>``）、security_level（DVWA 默认 low，兼容旧别名
-    dvwa-medium）、goal（默认用靶场 profile 目标）、path（基线路由，默认从 goal
+    ``vulfocus:<远程环境ID>``）、security_level（DVWA 默认 low）、goal（默认用靶场
+    profile 目标）、path（基线路由，默认从 goal
     推断或 profile 默认）、timeout_min（默认 30 分钟）。
 
     主要流程：
@@ -2860,11 +2820,8 @@ async def start_campaign(request: Request) -> dict:
         raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
     body = await request.json()
     mode = body.get("mode", "live")
-    lab_id = body.get("lab_id") or LAB_ID
+    lab_id = body.get("lab_id") or DEFAULT_LAB_ID
     security_level = body.get("security_level") or "low"
-    if lab_id == "dvwa-medium":
-        lab_id = "dvwa"
-        security_level = body.get("security_level") or "medium"
     remote_item_id = remote_labs.remote_item_id(lab_id)
     remote_item = None
     if remote_item_id:
@@ -2979,7 +2936,6 @@ async def start_campaign(request: Request) -> dict:
             "threshold": gateway_state.get("threshold"),
             "model_timeout_s": gateway_state.get("model_timeout_s"),
             "model_id": gateway_state.get("model_id"),
-            "model_adapter": gateway_state.get("model_adapter"),
             "model_version": gateway_state.get("model_version"),
             "model_configured": bool(gateway_state.get("model_configured")),
             "upstreams": gateway_state.get("upstreams") or {},
@@ -3087,9 +3043,8 @@ async def start_campaign(request: Request) -> dict:
             # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
             lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
             if not lab_start.get("ok") or not lab_start.get("running"):
-                # 启动失败时尽力收拾现场：停止并取消启用该靶场。
+                # 启动失败时尽力收拾现场：停止该靶场。
                 await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
-                await asyncio.to_thread(lab_registry.set_enabled, lab_id, False)
                 detail = lab_start.get("error") or "靶场健康检查未通过"
                 raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
             state.note(f"实验开始，已自动启动靶场 {lab_id}")

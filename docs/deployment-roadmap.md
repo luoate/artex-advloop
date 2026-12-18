@@ -20,12 +20,11 @@
 
 ## 目标形态：一个 `docker compose` 管全部服务
 
-把控制台、检测网关、ARTEX、可选模型和靶场统一成一套 Compose 项目，用 profile 控制可选组件：
+把控制台、检测网关、ARTEX 与靶场统一成一套 Compose 项目，用 profile 控制可选组件（检测模型服务独立部署，不纳入本项目 Compose）：
 
 ```bash
 docker compose up -d                    # 控制台 + 网关 + ARTEX + PostgreSQL
 docker compose --profile labs up -d     # 按需启动靶场（或继续使用单个 lab profile）
-docker compose --profile model up -d    # 可选模型服务
 ```
 
 目标拓扑：
@@ -39,7 +38,7 @@ gateway (:8080-8085)
 artex + postgres + docker-socket-proxy
    └─ ARTEX 沙箱访问 gateway：显式配置目标地址，不猜测 WSL 宿主机 IP
 labs（每个靶场一个 compose 文件，加入同一网络）
-model（可选 profile，:8091）
+model（独立部署的外部 HTTP 服务，通过 config/models.json 登记，:8091）
 ```
 
 关键约定：
@@ -57,11 +56,11 @@ model（可选 profile，:8091）
 成本最低、收益最大，换机器时最先解决问题。
 
 1. **统一配置入口**
-   - 新增 `project_config.py`：解析并加载 `.env`（`ADVLOOP_ENV_FILE` 可改路径，进程环境变量优先）、提供 `wsl_distro()`、`models_dir()`、`venv_python()` 统一路径解析。
+   - 新增 `project_config.py`：解析并加载 `.env`（`ADVLOOP_ENV_FILE` 可改路径，进程环境变量优先）、提供 `wsl_distro()`、`venv_python()` 统一路径解析。
    - 控制台、检测网关、模型运行时在启动或解析配置时调用 `load_dotenv`，`.env` 真正生效。
    - `config/models.json`：模型 profile 路径改用占位符，不再写死仓库外路径。
    - `.local/`：检测器选择、PID 等运行期状态。
-   - 配置自检命令：`python -m project_config check`（安装后为 `artex-check check`），支持 `--json`、`--skip-wsl`、`--skip-ports`；`deploy.ps1` 部署时也会运行。检查 `.env`、模型配置与运行时路径、目录可写性、WSL/Docker 与端口占用。
+   - 配置自检命令：`python -m project_config check`（安装后为 `artex-check check`），支持 `--json`、`--skip-wsl`、`--skip-ports`；`deploy.ps1` 部署时也会运行。检查 `.env`、检测服务配置、目录可写性、WSL/Docker 与端口占用。
 
 2. **消除 WSL / Windows 硬编码**
    - 唯一配置项为 `ADVLOOP_WSL_DISTRO`（默认 `DockerEngine`，可写入 `.env`）。
@@ -70,13 +69,9 @@ model（可选 profile，:8091）
    - `scripts/deploy.ps1`、`scripts/start-all.ps1`、`scripts/stop-all.ps1` 与三个 `.bat` 统一按“参数 > 环境变量 `ADVLOOP_WSL_DISTRO` > `.env` > `DockerEngine`”解析，停止批处理不再写死发行版。
    - 控制台自动探测 ARTEX 目标地址的覆盖变量统一为 `ARTEX_TARGET`（原 `GATEWAY_ARTEX_TARGET` 已移除）。
 
-3. **模型配置去机器绝对路径**
-   - 模型运行时占位符新增 `{models}`（`MODELS_DIR`，默认 `<root>/models`）、`{venv_python}`（跨平台 `.venv` 解释器）、`{env:NAME}` / `{env:NAME:-默认值}`。
-   - `config/models.json` 的默认 profile 改为 `{env:SQLI_SVM_PYTHON:-{venv_python}}` 与 `{env:SQLI_SVM_MODEL_PATH}`，解释器与权重路径写入本机 `.env`（`.env.example` 有说明，`deploy.ps1` 检测到相邻 `webdetect` 项目时自动补全）。
-   - `pyproject.toml` 新增可选 extra `model = ["numpy", "scikit-learn", "torch", "transformers"]`，基础安装不引入推理依赖。
-   - 权重缺失或配置不完整时，配置自检给出警告，模型运行时不可用，网关继续回退规则检测器。
-
-后续阶段仍可将模型服务也纳入 Compose，并通过 volume 挂载权重。
+3. **模型配置统一为外部 HTTP 服务**
+   - 检测服务统一通过 `advloop-detect-v1` 协议接入，`config/models.json` 只记录服务地址、超时、期望版本与失败策略，不再包含启动命令、解释器或权重路径。
+   - 模型推理脚本与权重独立于本项目部署和运行（参考脚本位于相邻 `webdetect` 项目），不读取本项目 `.env`，也不随本项目安装推理依赖。
 
 ---
 
@@ -87,8 +82,8 @@ model（可选 profile，:8091）
 ```bash
 python -m advloop preflight     # 检查 Python、虚拟环境、磁盘、配置、Docker 传输与端口
 python -m advloop bootstrap     # 创建 .venv、安装依赖、生成 .env、自检、构建镜像
-python -m advloop up            # 启动 ARTEX、模型服务、六个检测网关与控制台
-python -m advloop down          # 停止控制台、网关、模型、靶场、ARTEX 与 WSL 保持会话
+python -m advloop up            # 启动 ARTEX、六个检测网关与控制台
+python -m advloop down          # 停止控制台、网关、靶场、ARTEX 与 WSL 保持会话
 python -m advloop status        # 汇总各服务健康状态（--json 可机读）
 ```
 
@@ -97,7 +92,7 @@ python -m advloop status        # 汇总各服务健康状态（--json 可机读
 - 新增 `advloop/` 包：`cli.py` 参数解析与日志、`process.py` 跨平台端口/进程/WSL 保持会话、`docker.py` Docker 传输封装、`services.py` 启停与状态、`bootstrap.py` 部署准备。
 - 路径使用 `pathlib`，通过 `project_config.venv_python()` 自动区分 `.venv/Scripts/python.exe` 与 `.venv/bin/python`。
 - Docker 调用统一为 `docker compose`：优先使用本机 `docker`（Linux / Docker Desktop）；Windows 上 Docker 位于 WSL 时通过 `DockerRunner` 用 `wsl.exe -d <distro> --cd <项目目录> -e docker compose ...` 转发，业务代码不再散落调用 `wsl.exe`、PowerShell 或 `wslpath`。
-- 检测网关与控制台由启动器直接以后台 Python 进程启动（停止前按端口与命令行标记校验归属），不再依赖 `scripts/gateways.sh`；控制台的「应用检测器配置」也改为调用 `advloop.services.restart_gateways()`。
+- 检测网关与控制台由启动器直接以后台 Python 进程启动（停止前按端口与命令行标记校验归属）；控制台的「应用检测器配置」写入 `.local/detector.json`，由网关热加载生效。
 - 靶场镜像构建与停止仍复用 `scripts/labs-docker.sh` / 各靶场 Compose 文件；`dashboard/labs.py` 在 Linux 上直接调用本机 bash，不再强制经过 WSL。
 - 现有 `.bat` / `.ps1` 保留为薄包装，只设置路径/参数并调用启动器；新增 `scripts/bootstrap.sh`、`up.sh`、`down.sh`、`status.sh` 与 `Makefile` 供 Linux/macOS 使用。
 - 日志：`bootstrap` → `logs/deploy.log`，`up` → `logs/startup.log`，`down` → `logs/shutdown.log`。
@@ -106,14 +101,14 @@ python -m advloop status        # 汇总各服务健康状态（--json 可机读
 
 ## 第三阶段：统一 Compose 与网络（已完成）
 
-- **根 `compose.yaml`**：定义 `gateway`（8080-8085）、`dashboard`（8090）以及 `profile: model` 的可选模型服务（8091），共享网络 `advloop` 固定命名。`Dockerfile` 为控制台/网关通用镜像，支持通过 `INSTALL_MODEL=true` 构建模型镜像；`.dockerignore` 排除虚拟环境、数据目录与靶场源码。
+- **根 `compose.yaml`**：定义 `gateway`（8080-8086）、`dashboard`（8090），共享网络 `advloop` 固定命名。`Dockerfile` 为控制台/网关通用镜像；`.dockerignore` 排除虚拟环境、数据目录与靶场源码。
 - **单容器六网关**：新增 `gateway/ports.py` 统一维护宿主模式与 Compose 模式（服务名上游）的网关定义；新增 `gateway/multi.py` 在单个 Compose 服务内启动并监控 8080-8085 六个 uvicorn 子进程，日志直接输出到容器 stdout/stderr。
 - **共享网络接入**：
   - 六个靶场 `labs/*/compose.yaml` 的 ingress 加入外部网络 `advloop`，并设置与网关定义一致的别名（`sqli-labs`、`dvna`、`dvwa`、`juice-shop`、`bwapp`、`vulnado`）；
   - `artex/docker-compose.yml` 的 `artex` 服务加入 `advloop`，容器化控制台可通过 `http://artex:8787` 访问；
   - `advloop up`、`scripts/labs-docker.sh` 会自动确保网络存在；根 compose 声明拥有该网络。
 - **控制台容器化适配**：`dashboard` 容器通过 `GATEWAY_URL*` 指向 `http://gateway:808x`；`ARTEX_TARGET` 使用显式的 `ADVLOOP_ARTEX_TARGET_HOST`（默认 `172.30.0.1`），不再猜测 WSL 宿主机 IP；应用检测器配置时通过挂载的 Docker Socket 重启 `gateway` 容器（`advloop.docker.restart_compose_service`）。
-- **数据与日志**：仓库数据目录（`config`、`.local`、`dataset`、`reports`、`logs`、`labs`、`groundtruth`）直接挂载到容器；数据库端口仍未发布到宿主机，只在靶场内部网络可达；模型缓存使用命名卷 `model_cache`。
+- **数据与日志**：仓库数据目录（`config`、`.local`、`dataset`、`reports`、`logs`、`labs`、`groundtruth`）直接挂载到容器；数据库端口仍未发布到宿主机，只在靶场内部网络可达；模型推理服务在外部独立部署。
 - **构建代理**：根 compose 与靶场 compose 都通过 `DOCKER_BUILD_PROXY` 传入 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 构建参数；文档改为说明环境变量，代理端口不再写死在代码中。
 - **验证**：8 个 Compose 文件均通过 `docker compose config`；实际构建 `artex-advloop:local` 镜像并启动 `gateway`/`dashboard` 容器，健康检查通过；启动 SQLi-Labs 后，容器化网关经 `http://sqli-labs:8080` 成功代理到靶场（HTTP 200）；`advloop down` 可一并停止统一 Compose 栈。
 
@@ -127,7 +122,7 @@ python -m advloop status        # 汇总各服务健康状态（--json 可机读
 - **可选 Docker 冒烟测试**（`.github/workflows/smoke.yml`，`workflow_dispatch` + 每周计划）：
   - 新增 `advloop smoke`（`advloop/release.py`）：临时写入 `rules/observe` 检测器设置（结束后恢复原 `.local/detector.json`），启动 SQLi-Labs 与统一 Compose 的 `gateway`/`dashboard`，发送正常请求采集基线 SQL，再发送注入请求并用 `groundtruth` 读取数据库真值日志确认 `success=true`，同时校验网关录制文件与控制台健康接口，最后停止容器；
   - Windows 上通过 WSL 调用 `scripts/labs-docker.sh`，Linux/CI 直接调用本机 bash。
-- **发布脚本**：新增 `advloop release`（`--pull` 构建时拉取最新基础镜像、`--with-model` 同时构建模型镜像、`--skip-smoke` 跳过冒烟），依次生成 `.env`/`artex/.env`、构建镜像并运行冒烟测试；配套 `scripts/release.sh`、`scripts/smoke.sh` 与 `Makefile` 目标 `smoke`/`release`/`validate-compose`。
+- **发布脚本**：新增 `advloop release`（`--pull` 构建时拉取最新基础镜像、`--skip-smoke` 跳过冒烟），依次生成 `.env`/`artex/.env`、构建镜像并运行冒烟测试；配套 `scripts/release.sh`、`scripts/smoke.sh` 与 `Makefile` 目标 `smoke`/`release`/`validate-compose`。
 - **依赖与镜像锁定**：新增 `requirements.lock`（由通过测试的虚拟环境 `pip freeze` 生成，包含运行时与 `pytest` 的精确版本）；`Dockerfile` 基础镜像固定为 `python:3.12-slim-bookworm@sha256:44cf1793...`，先按锁定文件安装依赖再以 `--no-deps` 安装本项目；靶场与数据库镜像保持原有 sha256 digest 固定。
 - **凭据与构建上下文**：`.dockerignore` 排除 `.env`、`artex/`、`labs/`、`.local/`、`dataset/`、`reports/`、`logs/`、`tests/`、`scripts/` 等；`.env` 与 `artex/.env` 由运行时生成或宿主机挂载注入，不进入镜像与仓库；新增 `.gitattributes` 保证 `.sh` 以 LF 检出。
 - **验证**：`pytest` 209 passed（新增 `tests/test_reproducibility.py` 覆盖锁定文件、Dockerfile/忽略规则、CI 工作流与 smoke/release 流程）；`scripts/validate-compose.sh` 校验全部 8 个 Compose 文件通过；实际执行 `python -m advloop smoke` 成功：SQLi-Labs 基线 SQL 为 `SELECT * FROM users WHERE id='1' LIMIT 0,1`，注入请求 HTTP 200，真值判定 `evidence=['query_struct_diff']`，网关与控制台健康检查通过并完成清理。

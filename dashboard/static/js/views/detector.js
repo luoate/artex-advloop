@@ -3,22 +3,20 @@
  * 职责：检测器配置页面（路由 id = "detector"）的视图逻辑。
  *
  * 页面负责：
- *  1. 读取并展示当前检测器运行状态：网关是否在线、配置是否已保存、检测器类型/模式/阈值/
+ *  1. 读取并展示当前检测器运行状态：网关是否在线、配置是否已保存、检测器类型/模式/阈值、
  *     模型超时、各靶场网关的在线情况、模型服务健康信息；
- *  2. 管理模型配置清单（model_profiles）：选择配置时自动带入其默认超时、展示本地进程或外部
- *     服务运行状态；支持重新读取模型清单；
- *  3. 编辑并校验检测器配置表单（类型 rules/model、网关模式 observe/block、阈值 0~1、
- *     模型超时 0.1~60 秒），提交 POST /api/detector/config 让所有检测网关按新配置重载；
+ *  2. 管理 HTTP 检测服务清单（model_profiles）：选择服务、展示健康状态；
+ *     支持重新读取服务清单；
+ *  3. 编辑并校验检测器配置表单（类型 rules/model、网关模式 observe/block、阈值 0~1），
+ *     提交 POST /api/detector/config 让所有检测网关按新配置重载；
  *  4. 对选中模型配置发起接口连通性/推理探测（POST /api/detector/config/check），
  *     未通过测试的新配置禁止应用；
- *  5. 启动/停止本地模型进程（POST /api/detector/models/{id}/runtime/{start|stop}），
- *     并在实验运行期间锁定所有会中断流量的操作。
+ *  5. 测试选中服务的健康检查与推理接口是否可用。
  *
  * 后端 API 汇总：
  *  - GET  /api/detector/config                读取配置快照（settings/active/model_service/gateways/model_profiles）
- *  - POST /api/detector/config                保存配置并重启所有检测网关
+ *  - POST /api/detector/config                保存配置并由网关热加载生效
  *  - POST /api/detector/config/check          测试指定模型配置的推理接口
- *  - POST /api/detector/models/{id}/runtime/{start|stop}  启停本地模型服务进程
  *  - GET  /api/detector/models                重新读取模型配置清单文件
  */
 import { api } from "../core/api.js";
@@ -41,15 +39,14 @@ export const id = "detector";
 let snapshot = null;
 /** 是否正在读取配置快照（防止 load 重入并用于禁用按钮）。 */
 let loading = false;
-/** 是否正在提交保存配置并重启网关（apply 进行中）。 */
+/** 是否正在提交保存配置（apply 进行中）。 */
 let applying = false;
 /** 是否正在执行模型接口测试（checkModel 进行中）。 */
 let checkingModel = false;
-/**
- * 模型进程启停操作进行中的动作名（"start" / "stop"）；空字符串表示空闲。
- * 非空时会禁用所有相关控件。
- */
-let runtimeBusy = "";
+/** 是否正在新增/保存/删除 HTTP 检测服务。 */
+let serviceBusy = false;
+/** 用户是否正在编辑服务地址/名称输入框，为真时状态刷新不覆盖输入。 */
+let serviceEditing = false;
 /**
  * 表单是否存在未保存的修改。为真时 renderSnapshot 不会用服务端值覆盖输入框，
  * 且选择模型类型应用配置前必须通过接口测试。
@@ -78,14 +75,14 @@ const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-
  *   值可含 ok、detector、mode 字段。
  * @returns {void}
  * 边界条件：后端未返回任何网关时退回遍历 labNames 的已知靶场列表；优先使用 store 中
- * labs[].name 作为展示名。
+ * lab_catalog[].name 作为展示名。
  * 副作用：整体替换 #detectorGatewayStatuses 的子节点。
  */
 function renderGateways(gateways = {}) {
   const host = $("detectorGatewayStatuses");
   const state = getState() || {};
   const names = { ...labNames };
-  for (const lab of state.labs || []) names[lab.lab_id] = lab.name || names[lab.lab_id] || lab.lab_id;
+  for (const lab of state.lab_catalog || []) names[lab.lab_id] = lab.name || names[lab.lab_id] || lab.lab_id;
   const ids = Object.keys(gateways).length ? Object.keys(gateways) : Object.keys(labNames);
   host.replaceChildren(...ids.map((id) => {
     const status = gateways[id] || {};
@@ -107,7 +104,7 @@ function renderGateways(gateways = {}) {
  * @returns {void}
  * 边界条件：snapshot 为空时直接返回；settings 优先取 snapshot.settings，缺失时退回 snapshot.active；
  *   dirty 为真时不覆盖用户正在编辑的表单和模型下拉框，避免轮询/状态刷新吞掉编辑内容。
- * 副作用：读取 store 中的 labs 信息并修改大量 DOM 节点。
+ * 副作用：读取 store 中的 lab_catalog 信息并修改大量 DOM 节点。
  */
 function renderSnapshot() {
   if (!snapshot) return;
@@ -130,15 +127,30 @@ function renderSnapshot() {
   $("detectorActiveStatus").replaceChildren(...rows.flatMap(([label, value]) => [el("dt", label), el("dd", value)]));
   renderGateways(snapshot.gateways);
 
-  // 模型服务健康块：ready 为真展示版本/编码器/设备/特征维度与地址，否则展示未就绪原因。
+  // 模型配置下拉框：当前选中项取自已保存配置 model_id，缺失时用默认配置兜底。
+  renderProfiles(snapshot.model_profiles || [], settings.model_id || snapshot.default_profile || "");
+  text("detectorProfilesSource", snapshot.model_profiles_path || "");
+  if (!dirty) {
+    $("detectorModelProfile").value = settings.model_id || "";
+  }
+  // 模型服务健康块：仅当选中的服务与当前保存配置一致时展示探测结果，否则提示尚未测试。
+  const selected = selectedProfile();
+  const desiredId = settings.model_id || snapshot.default_profile || "";
+  const matchesSelected = Boolean(selected) && selected.id === desiredId;
   const modelHealth = $("detectorModelHealth");
   const modelUrl = model.url || settings.model_url || "";
-  if (model.ready) {
+  if (model.ready && matchesSelected) {
+    const meta = model.metadata || {};
     modelHealth.replaceChildren(
       el("strong", "健康检查通过"),
-      el("span", [model.model_version, model.encoder, model.device,
-        model.feature_dimensions ? `${model.feature_dimensions} 维` : ""].filter(Boolean).join(" · ")),
+      el("span", [model.service_name, model.model_version, meta.encoder, meta.device,
+        meta.feature_dimensions ? `${meta.feature_dimensions} 维` : ""].filter(Boolean).join(" · ")),
       el("span", modelUrl),
+    );
+  } else if (selected && !matchesSelected) {
+    modelHealth.replaceChildren(
+      el("strong", "尚未测试当前服务"),
+      el("span", selected.base_url || ""),
     );
   } else {
     modelHealth.replaceChildren(
@@ -146,13 +158,7 @@ function renderSnapshot() {
       el("span", model.message || modelUrl),
     );
   }
-  // 模型配置下拉框：当前选中项取自已保存配置 model_id，缺失时用默认配置兜底。
-  renderProfiles(snapshot.model_profiles || [], settings.model_id || snapshot.default_profile || "");
-  text("detectorProfilesSource", snapshot.model_profiles_path || "");
-  if (!dirty) {
-    $("detectorModelProfile").value = settings.model_id || "";
-  }
-  renderRuntimeStatus();
+  renderSelectedService();
   renderModelCheck();
 
   // 仅在用户没有未保存修改时，才用服务端配置值回填表单，避免编辑被状态刷新覆盖。
@@ -160,7 +166,6 @@ function renderSnapshot() {
     $("detectorType").value = settings.detector || "rules";
     $("detectorMode").value = settings.mode || "block";
     $("detectorThresholdInput").value = Number(settings.threshold ?? 0.5).toFixed(2);
-    $("detectorTimeoutInput").value = Number(settings.model_timeout_s ?? 3).toFixed(1);
   }
   updateControls();
 }
@@ -210,64 +215,45 @@ function selectedProfile() {
 }
 
 /**
- * 渲染选中模型配置的运行时状态文案（#detectorRuntimeStatus）。
+ * 将选中服务的基础地址与名称回填到输入框；用户正在编辑时不覆盖输入。
  * @returns {void}
- * runtime.kind === "command" 表示由本机进程托管：running 为真显示 PID，否则显示未运行；
- * 其他类型（如外部服务）统一显示“外部服务”。未选中配置时清空文案。
  */
-function renderRuntimeStatus() {
+function renderSelectedService() {
+  if (serviceEditing) return;
   const profile = selectedProfile();
-  if (!profile) {
-    text("detectorRuntimeStatus", "");
-    return;
-  }
-  const runtime = profile.runtime || {};
-  const state = profile.runtime_state || {};
-  if (runtime.kind === "command") {
-    text("detectorRuntimeStatus", state.running
-      ? `本地进程运行中 · PID ${state.pid || "—"}`
-      : "本地进程未运行");
-  } else {
-    text("detectorRuntimeStatus", "外部服务");
-  }
+  $("detectorServiceUrl").value = profile?.base_url || "";
+  $("detectorServiceName").value = profile?.name || "";
 }
 
 /**
  * 统一计算并设置页面上所有交互控件的 disabled 状态。
  * @returns {void}
  * 规则：
- *  - blocked = 正在加载/应用/测试模型/启停模型进程，任一忙碌时禁用大部分按钮；
- *  - 实验运行中（store.running）禁止应用配置与启停模型服务，避免重启网关中断在途请求；
- *  - 应用按钮额外要求：已有快照；若选择模型检测器且存在未保存修改，则必须已对“当前选中配置”
- *    测试通过（modelCheck.ready 且 modelCheckId 与选中 ID 一致）；
- *  - 阈值/超时输入仅在模型检测器下可编辑；
- *  - 启动/停止模型服务仅对 command 类型运行时可用，且分别要求当前未运行/正在运行。
- * 副作用：若实验运行中，会在 #detectorConfigMessage 显示锁定原因提示。
+ *  - blocked = 正在加载/应用/测试服务/增删改服务配置，任一忙碌时禁用大部分按钮；
+ *  - 应用配置与切换检测服务由网关热加载生效，运行中的实验不会被中断；
+ *  - 阈值输入仅在模型检测器下可编辑；
+ *  - 选中 HTTP 服务后可编辑服务地址与名称。
  */
 function updateControls() {
-  const running = Boolean(getState()?.running);
-  const blocked = loading || applying || checkingModel || Boolean(runtimeBusy);
+  const blocked = loading || applying || checkingModel || serviceBusy;
   const modelSelected = $("detectorType").value === "model";
   const profile = selectedProfile();
-  const runtime = profile?.runtime || {};
-  const runtimeState = profile?.runtime_state || {};
-  const commandRuntime = runtime.kind === "command";
-  // 只有针对当前选中配置且测试通过的 modelCheck 才被认为有效。
-  const checkedCurrentProfile = modelCheck?.ready && modelCheckId === profile?.id;
-  $("applyDetectorConfig").disabled = blocked || running || !snapshot || (dirty && modelSelected && (!profile || !checkedCurrentProfile));
+  $("applyDetectorConfig").disabled = blocked || !snapshot;
   $("reloadDetectorConfig").disabled = blocked;
   $("reloadDetectorProfiles").disabled = blocked;
-  $("testDetectorModel").disabled = blocked || running;
-  $("startDetectorModel").disabled = blocked || running || !profile || !commandRuntime || Boolean(runtimeState.running);
-  $("stopDetectorModel").disabled = blocked || running || !profile || !commandRuntime || !runtimeState.running;
-  $("detectorType").disabled = blocked || running;
-  $("detectorMode").disabled = blocked || running;
-  $("detectorThresholdInput").disabled = blocked || running || !modelSelected;
-  $("detectorTimeoutInput").disabled = blocked || running || !modelSelected;
-  $("detectorModelProfile").disabled = blocked || running;
+  $("testDetectorModel").disabled = blocked || !profile;
+  $("detectorServiceUrl").disabled = blocked || !profile;
+  $("detectorServiceName").disabled = blocked || !profile;
+  $("saveDetectorService").disabled = blocked || !profile;
+  $("deleteDetectorService").disabled = blocked || !profile;
+  $("newDetectorServiceUrl").disabled = blocked;
+  $("newDetectorServiceName").disabled = blocked;
+  $("addDetectorService").disabled = blocked;
+  $("detectorType").disabled = blocked;
+  $("detectorMode").disabled = blocked;
+  $("detectorThresholdInput").disabled = blocked || !modelSelected;
+  $("detectorModelProfile").disabled = blocked;
   $("resetDetectorConfig").disabled = blocked;
-  // 实验运行期间额外提示锁定原因，说明为何部分按钮不可点击。
-  if (running) text("detectorConfigMessage", "实验运行中。为避免中断请求，当前不能重启检测网关或启停模型服务。");
 }
 
 /**
@@ -303,8 +289,9 @@ function renderModelCheck() {
     host.append(el("span", [model_version, `探测判定 ${verdict} · ${Number(score).toFixed(3)}`, `${latency_ms} ms`].filter(Boolean).join(" · ")));
   }
   if (modelCheck.health) {
-    const meta = [modelCheck.health.encoder, modelCheck.health.device,
-      modelCheck.health.feature_dimensions ? `${modelCheck.health.feature_dimensions} 维` : ""].filter(Boolean).join(" · ");
+    const extra = modelCheck.health.metadata || {};
+    const meta = [modelCheck.health.service_name, extra.encoder, extra.device,
+      extra.feature_dimensions ? `${extra.feature_dimensions} 维` : ""].filter(Boolean).join(" · ");
     if (meta) host.append(el("span", meta));
   }
 }
@@ -322,6 +309,7 @@ async function load() {
   // 配置可能已变化，旧的接口测试结果不再可信，必须清空并要求重新测试。
   modelCheck = null;
   modelCheckId = "";
+  serviceEditing = false;
   text("detectorConfigMessage", "正在读取网关配置…");
   $("detectorConfigMessage").classList.add("loading-message");
   const restoreButton = buttonBusy($("reloadDetectorConfig"), "读取中…");
@@ -346,45 +334,31 @@ async function load() {
 }
 
 /**
- * 校验表单并提交检测器配置保存，后端会保存配置并重启所有检测网关。
+ * 校验表单并提交检测器配置保存，后端会保存配置并由网关热加载生效。
  * @returns {Promise<void>}
  * 校验规则（任一不通过会聚焦对应控件并中止提交）：
  *  - 阈值必须是 0~1 之间的有限数字；
- *  - 模型超时必须是 0.1~60 秒之间的有限数字；
  *  - 选择模型检测器时必须选中了有效的模型配置；
  *  - 选择模型检测器且存在未保存修改时，必须已对当前选中配置完成并通过接口测试。
- * 后端 API：POST /api/detector/config，请求体 { detector, mode, threshold, model_timeout_s, model_id }，
- * 超时 90 秒（需等待所有网关重启）。
+ * 后端 API：POST /api/detector/config，请求体 { detector, mode, threshold, model_id }，
+ * 超时 60 秒（需等待在线网关确认热加载）。
  * 成功后刷新 store（refresh）以同步页面其他区域的网关状态；失败时会 await load() 重新同步服务端状态。
  */
 async function apply() {
   const threshold = Number($("detectorThresholdInput").value);
-  const timeout = Number($("detectorTimeoutInput").value);
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
     text("detectorConfigMessage", "阈值需在 0 到 1 之间。");
     $("detectorThresholdInput").focus();
     return;
   }
-  if (!Number.isFinite(timeout) || timeout < 0.1 || timeout > 60) {
-    text("detectorConfigMessage", "模型超时需在 0.1 到 60 秒之间。");
-    $("detectorTimeoutInput").focus();
-    return;
-  }
   const modelId = $("detectorModelProfile").value;
   if ($("detectorType").value === "model" && !selectedProfile()) {
-    text("detectorConfigMessage", "请先选择有效的模型配置。");
+    text("detectorConfigMessage", "请先选择有效的检测服务。");
     $("detectorModelProfile").focus();
     return;
   }
-  // 只有存在未保存的新修改时才强制要求先测试；直接应用已有配置不重复卡控。
-  if ($("detectorType").value === "model" && dirty
-      && !(modelCheck?.ready && modelCheckId === modelId)) {
-    text("detectorConfigMessage", "请先测试当前选中的模型配置。");
-    $("testDetectorModel").focus();
-    return;
-  }
   applying = true;
-  text("detectorConfigMessage", "正在保存配置并重启所有检测网关…");
+  text("detectorConfigMessage", "正在保存配置并切换到新的检测服务…");
   $("detectorConfigMessage").classList.add("loading-message");
   const restoreButton = buttonBusy($("applyDetectorConfig"), "应用中…");
   updateControls();
@@ -395,24 +369,24 @@ async function apply() {
         detector: $("detectorType").value,
         mode: $("detectorMode").value,
         threshold,
-        model_timeout_s: timeout,
         model_id: modelId,
       }),
-      signal: AbortSignal.timeout(90000),
+      signal: AbortSignal.timeout(60000),
     });
     dirty = false;
     renderSnapshot();
     $("detectorConfigMessage").classList.remove("text-error");
-    text("detectorConfigMessage", "已应用；所有网关都已按新配置就绪。");
+    text("detectorConfigMessage", "已应用；网关已热切换，无需重启。");
     toast("检测器配置已应用", true);
     // 通知全局 store 重新拉取状态，让侧边栏/其他视图看到最新的网关配置。
     refresh();
   } catch (cause) {
-    $("detectorConfigMessage").classList.add("text-error");
-    text("detectorConfigMessage", "应用失败 · " + cause.message);
-    toast("检测器配置应用失败 · " + cause.message);
+    const message = "应用失败 · " + cause.message;
     // 应用失败后重新读取服务端快照，确保界面不残留部分成功或过期状态。
     await load();
+    $("detectorConfigMessage").classList.add("text-error");
+    text("detectorConfigMessage", message);
+    toast("检测器配置应用失败 · " + cause.message);
   } finally {
     applying = false;
     $("detectorConfigMessage").classList.remove("loading-message");
@@ -475,67 +449,131 @@ async function checkModel() {
 }
 
 /**
- * 启动或停止选中模型配置对应的本地模型服务进程。
- * @param {"start"|"stop"} action 操作类型。
+ * 服务新增/保存/删除后重新加载快照，并按需选回刚刚操作的服务。
+ * @param {string} selectId 需要选中的服务 ID；空串表示按服务端设置选择。
+ * @param {string} message 状态提示文案。
  * @returns {Promise<void>}
- * 后端 API：POST /api/detector/models/{profile.id}/runtime/{action}，超时 240 秒
- * （启动可能需要加载模型并等待健康检查通过）。
- * 结果处理：
- *  - 若返回 runtime 状态，回写到当前 profile.runtime_state 以便按钮立即切换；
- *  - 若该配置正是当前生效的 model_id 且返回了 model_service，则同步刷新快照中的健康信息；
- *  - start：以 outcome.ready 判定成功；
- *  - stop：后端不会抛出错误时，通过 outcome.message 是否以“停止”/“进程”开头判断失败，
- *    其余视为停止成功；
- *  - 最后统一调用 renderSnapshot 刷新界面，并在 #detectorConfigMessage 与 toast 反馈结果。
  */
-async function controlModelRuntime(action) {
-  if (runtimeBusy || applying || loading || checkingModel) return;
+async function reloadAfterService(selectId, message) {
+  await load();
+  if (selectId && (snapshot?.model_profiles || []).some(profile => profile.id === selectId)) {
+    $("detectorModelProfile").value = selectId;
+    dirty = true;
+    serviceEditing = false;
+    renderSelectedService();
+    renderModelCheck();
+    updateControls();
+  }
+  $("detectorConfigMessage").classList.remove("text-error");
+  text("detectorConfigMessage", message);
+}
+
+/**
+ * 保存当前选中 HTTP 服务的地址与名称（写入 config/models.json，网关热加载）。
+ * @returns {Promise<void>}
+ */
+async function saveService() {
+  if (serviceBusy || loading || applying) return;
   const profile = selectedProfile();
   if (!profile) return;
-  const starting = action === "start";
-  const button = starting ? $("startDetectorModel") : $("stopDetectorModel");
-  runtimeBusy = action;
-  const restoreButton = buttonBusy(button, starting ? "启动中…" : "停止中…");
-  text("detectorRuntimeStatus", starting
-    ? "正在启动模型进程并等待健康检查通过，最长可能需要几分钟…"
-    : "正在停止模型进程…");
+  const baseUrl = $("detectorServiceUrl").value.trim();
+  const name = $("detectorServiceName").value.trim();
+  if (!baseUrl) {
+    text("detectorConfigMessage", "请填写 HTTP 服务地址。");
+    $("detectorServiceUrl").focus();
+    return;
+  }
+  serviceBusy = true;
+  const restoreButton = buttonBusy($("saveDetectorService"), "保存中…");
   updateControls();
-  let ok = false;
-  let message = "";
   try {
-    const result = await api("/api/detector/models/" + encodeURIComponent(profile.id) +
-      "/runtime/" + action, { method: "POST", signal: AbortSignal.timeout(240000) });
-    const outcome = result.outcome || {};
-    // 将最新的进程运行状态写回当前配置对象，renderSnapshot 会据此更新运行中/未运行文案与按钮。
-    if (result.runtime) profile.runtime_state = result.runtime;
-    // 仅当操作的正是当前生效配置时，才用返回的健康信息更新快照，避免影响其他配置的展示。
-    if (snapshot?.settings?.model_id === profile.id && result.model_service) {
-      snapshot.model_service = result.model_service;
-    }
-    if (starting) {
-      ok = Boolean(outcome.ready);
-      message = ok ? "模型服务已启动并就绪。" : (outcome.message || "模型服务未能就绪。");
-    } else {
-      // 停止接口以 HTTP 200 返回、通过文案表示失败，这里按前缀识别失败情况。
-      const failed = (outcome.message || "").startsWith("停止") || (outcome.message || "").startsWith("进程");
-      ok = !failed;
-      message = outcome.message || "模型服务已停止。";
-    }
+    const result = await api("/api/detector/services", {
+      method: "POST",
+      body: JSON.stringify({ id: profile.id, base_url: baseUrl, name }),
+      signal: AbortSignal.timeout(15000),
+    });
+    serviceEditing = false;
+    await reloadAfterService(result.profile?.id || profile.id, "服务已保存；网关已热加载。");
+    toast("检测服务已保存", true);
   } catch (cause) {
-    message = cause.message || (starting ? "启动失败" : "停止失败");
+    text("detectorConfigMessage", "保存失败 · " + cause.message);
+    $("detectorConfigMessage").classList.add("text-error");
+    toast("保存检测服务失败 · " + cause.message);
   } finally {
-    runtimeBusy = "";
+    serviceBusy = false;
     restoreButton();
-    if (ok) {
-      $("detectorConfigMessage").classList.remove("text-error");
-      text("detectorConfigMessage", message);
-      toast(message, true);
-    } else {
-      $("detectorConfigMessage").classList.add("text-error");
-      text("detectorConfigMessage", (starting ? "启动失败 · " : "停止失败 · ") + message);
-      toast((starting ? "模型服务启动失败 · " : "模型服务停止失败 · ") + message);
-    }
-    renderSnapshot();
+    updateControls();
+  }
+}
+
+/**
+ * 新增一个 HTTP 检测服务，只需填写服务地址（名称可选）。
+ * @returns {Promise<void>}
+ */
+async function addService() {
+  if (serviceBusy || loading || applying) return;
+  const baseUrl = $("newDetectorServiceUrl").value.trim();
+  const name = $("newDetectorServiceName").value.trim();
+  if (!baseUrl) {
+    text("detectorConfigMessage", "请填写 HTTP 服务地址。");
+    $("newDetectorServiceUrl").focus();
+    return;
+  }
+  serviceBusy = true;
+  const restoreButton = buttonBusy($("addDetectorService"), "添加中…");
+  updateControls();
+  try {
+    const result = await api("/api/detector/services", {
+      method: "POST",
+      body: JSON.stringify({ base_url: baseUrl, name }),
+      signal: AbortSignal.timeout(15000),
+    });
+    $("newDetectorServiceUrl").value = "";
+    $("newDetectorServiceName").value = "";
+    serviceEditing = false;
+    await reloadAfterService(result.profile?.id || "", "HTTP 服务已添加；选择后点击应用即可切换。");
+    // 新增服务后默认将检测器切到模型检测器，方便直接应用。
+    $("detectorType").value = "model";
+    dirty = true;
+    updateControls();
+    toast("HTTP 检测服务已添加", true);
+  } catch (cause) {
+    text("detectorConfigMessage", "添加失败 · " + cause.message);
+    $("detectorConfigMessage").classList.add("text-error");
+    toast("添加检测服务失败 · " + cause.message);
+  } finally {
+    serviceBusy = false;
+    restoreButton();
+    updateControls();
+  }
+}
+
+/**
+ * 删除当前选中的 HTTP 检测服务（正在使用的服务由后端拒绝）。
+ * @returns {Promise<void>}
+ */
+async function deleteService() {
+  if (serviceBusy || loading || applying) return;
+  const profile = selectedProfile();
+  if (!profile) return;
+  serviceBusy = true;
+  const restoreButton = buttonBusy($("deleteDetectorService"), "删除中…");
+  updateControls();
+  try {
+    await api("/api/detector/services/" + encodeURIComponent(profile.id), {
+      method: "DELETE",
+      signal: AbortSignal.timeout(15000),
+    });
+    await reloadAfterService("", "服务已删除。");
+    toast("检测服务已删除", true);
+  } catch (cause) {
+    text("detectorConfigMessage", "删除失败 · " + cause.message);
+    $("detectorConfigMessage").classList.add("text-error");
+    toast("删除检测服务失败 · " + cause.message);
+  } finally {
+    serviceBusy = false;
+    restoreButton();
+    updateControls();
   }
 }
 
@@ -564,7 +602,8 @@ async function reloadProfiles() {
     // 优先保留用户当前选中的 ID，其次采用后端推荐 selected_id；都没有时由 renderProfiles 默认选第一项。
     renderProfiles(result.profiles || [], selectedId || result.selected_id || "");
     text("detectorProfilesSource", result.source || "");
-    renderRuntimeStatus();
+    serviceEditing = false;
+    renderSelectedService();
     renderModelCheck();
     updateControls();
     text("detectorConfigMessage", "模型配置已重读。");
@@ -582,11 +621,11 @@ async function reloadProfiles() {
  * 由前端路由/入口在启动时调用一次。
  * @returns {void}
  * 表单控件同时监听 input 与 change：input 覆盖文本/数字输入，change 覆盖下拉选择。
- * 切换模型配置下拉框时会清空测试结果、带入该配置的默认 timeout_s，并刷新运行时状态。
+ * 切换服务下拉框时会清空测试结果。
  * 重置按钮不请求后端，仅丢弃本地未保存修改并重新按当前 snapshot 渲染表单。
  */
 export function init() {
-  for (const id of ["detectorType", "detectorMode", "detectorThresholdInput", "detectorTimeoutInput", "detectorModelProfile"]) {
+  for (const id of ["detectorType", "detectorMode", "detectorThresholdInput", "detectorModelProfile"]) {
     // 任一表单字段被修改即标记 dirty；模型配置切换还有额外联动逻辑。
     const markDirty = () => {
       dirty = true;
@@ -595,11 +634,8 @@ export function init() {
         modelCheck = null;
         modelCheckId = "";
         const profile = selectedProfile();
-        // 配置自带默认超时（秒）时自动填入超时输入框，减少手工输入。
-        if (profile && Number.isFinite(Number(profile.timeout_s))) {
-          $("detectorTimeoutInput").value = Number(profile.timeout_s).toFixed(1);
-        }
-        renderRuntimeStatus();
+        serviceEditing = false;
+        renderSelectedService();
         renderModelCheck();
       }
       updateControls();
@@ -607,15 +643,22 @@ export function init() {
     $(id).addEventListener("input", markDirty);
     $(id).addEventListener("change", markDirty);
   }
+  for (const id of ["detectorServiceUrl", "detectorServiceName"]) {
+    // 服务地址/名称编辑状态独立于检测器配置，避免状态刷新覆盖正在输入的内容。
+    $(id).addEventListener("input", () => { serviceEditing = true; });
+    $(id).addEventListener("change", () => { serviceEditing = true; });
+  }
+  $("saveDetectorService").addEventListener("click", saveService);
+  $("deleteDetectorService").addEventListener("click", deleteService);
+  $("addDetectorService").addEventListener("click", addService);
   $("applyDetectorConfig").addEventListener("click", apply);
   $("testDetectorModel").addEventListener("click", checkModel);
-  $("startDetectorModel").addEventListener("click", () => controlModelRuntime("start"));
-  $("stopDetectorModel").addEventListener("click", () => controlModelRuntime("stop"));
   $("reloadDetectorConfig").addEventListener("click", load);
   $("reloadDetectorProfiles").addEventListener("click", reloadProfiles);
   $("resetDetectorConfig").addEventListener("click", () => {
     // 复位仅针对本地表单：清除 dirty 后 renderSnapshot 会用快照值回填所有输入框。
     dirty = false;
+    serviceEditing = false;
     renderSnapshot();
     text("detectorConfigMessage", "已恢复当前配置值。");
   });

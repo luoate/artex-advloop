@@ -65,18 +65,9 @@ def _decode_b64(value) -> bytes:
 
 
 def attack_success(sample: dict) -> bool:
-    """判定样本是否“攻击成功”：以服务端真值（ground_truth）为准。
-
-    优先读取 ``ground_truth.success``（由真值采集器/评估器确认的注入成功）；
-    若其不为 True，则回退到旧版归档字段 ``labels.success``。只要任一为
-    ``True`` 即视为成功（注意必须严格 ``is True``，避免字符串/数字误判）。
-    （原英文 docstring：The attack-success flag: the server-side truth confirmed the injection.）
-    """
+    """判定样本是否“攻击成功”：以服务端真值（ground_truth.success）为准。"""
     truth = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
-    if truth.get("success") is True:
-        return True
-    labels = sample.get("labels") if isinstance(sample.get("labels"), dict) else {}
-    return labels.get("success") is True
+    return truth.get("success") is True
 
 
 def _request_message(sample: dict, record: dict | None) -> dict:
@@ -133,18 +124,15 @@ def _response_message(record: dict | None) -> dict | None:
 
 
 def _campaign_sample(sample: dict, campaign_id: str) -> bool:
-    """判断样本是否属于指定 campaign；无 campaign_id 的继承样本也归入本轮。
-
-    旧归档中可能缺少 campaign_id（继承自全局录制），这里视为兼容匹配。
-    """
-    return sample.get("campaign_id") in (None, "", campaign_id)
+    """判断样本是否属于指定 campaign。"""
+    return sample.get("campaign_id") == campaign_id
 
 
 def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str) -> dict:
     """把单个样本与对应的原始网关记录合并成一条导出记录（导出 JSONL 的一行）。
 
     字段包括：schema 版本、campaign/lab/sample/request 标识、时间戳、攻击成功
-    标记及证据/置信度、载荷、检测结果、网关信息、旧版 labels、ground_truth，
+    标记及证据/置信度、载荷、检测结果、网关信息、labels、ground_truth，
     以及合并后的 request / response 报文。各嵌套字段若非预期类型一律归一化为
     空 dict / 空 list / None，保证下游拿到稳定结构。
     """
@@ -274,7 +262,7 @@ def live_sample_detail(
     for row in _iter_jsonl(records_path):
         if row.get("request_id") != request_id:
             continue
-        if row.get("campaign_id") not in (None, "", campaign_id):
+        if row.get("campaign_id") != campaign_id:
             continue
         record = row
         break

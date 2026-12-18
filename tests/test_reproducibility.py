@@ -47,7 +47,7 @@ def test_dockerfile_uses_pinned_base_image_and_locked_dependencies():
     assert "COPY pyproject.toml README.md requirements.lock project_config.py ./" in text
     assert "pip install -q -r requirements.lock" in text
     assert "--no-deps" in text
-    assert "INSTALL_MODEL" in text
+    assert "model_service" not in text
 
 
 def test_dockerignore_excludes_secrets_and_local_state():
@@ -286,7 +286,7 @@ def test_smoke_returns_failure_but_still_cleans_up(tmp_path, monkeypatch):
 
 
 def test_release_builds_images_and_runs_smoke(tmp_path, monkeypatch):
-    """release 生成 .env、构建核心/模型镜像并按需执行冒烟测试。"""
+    """release 生成 .env、构建核心镜像并按需执行冒烟测试。"""
     fake_docker = FakeDocker()
     smoke_calls: list[dict] = []
     monkeypatch.setattr(release_module, "ensure_dirs", lambda _root: None)
@@ -298,13 +298,10 @@ def test_release_builds_images_and_runs_smoke(tmp_path, monkeypatch):
     )
 
     code = release_module.release(
-        tmp_path, pull=True, with_model=True, skip_smoke=False, log=lambda _m: None,
+        tmp_path, pull=True, skip_smoke=False, log=lambda _m: None,
     )
     assert code == 0
-    assert fake_docker.compose_calls == [
-        ["build", "--pull", "gateway", "dashboard"],
-        ["--profile", "model", "build", "--pull", "model"],
-    ]
+    assert fake_docker.compose_calls == [["build", "--pull", "gateway", "dashboard"]]
     assert len(smoke_calls) == 1
     assert smoke_calls[0]["root"] == tmp_path
     assert smoke_calls[0]["skip_build"] is True
@@ -324,6 +321,6 @@ def test_cli_parses_smoke_and_release_subcommands():
     smoke = parser.parse_args(["smoke", "--keep", "--skip-build", "--timeout", "120"])
     assert smoke.command == "smoke"
     assert smoke.keep and smoke.skip_build and smoke.timeout == 120
-    release = parser.parse_args(["release", "--pull", "--with-model", "--skip-smoke"])
+    release = parser.parse_args(["release", "--pull", "--skip-smoke"])
     assert release.command == "release"
-    assert release.pull and release.with_model and release.skip_smoke
+    assert release.pull and release.skip_smoke

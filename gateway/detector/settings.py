@@ -1,8 +1,8 @@
 """本地检测器设置文件的共享读写模块。
 
 ``.local/detector.json`` 只决定网关运行什么（规则还是模型配置、运行模式、
-阈值以及可选的超时覆盖）。模型端点、适配器和运行时配置保存在版本化的
-模型配置文件中（config/models.json，由 profiles.py 管理）。
+阈值以及模型选择）。模型服务地址与单次推理超时等配置保存在版本化的模型
+配置文件（config/models.json，由 profiles.py 管理）。
 
 安全约束：所有配置在写入磁盘前都必须经过 ``parse_settings`` 校验，
 仅保留白名单字段并转换为固定类型，避免任意字段被持久化。
@@ -21,7 +21,6 @@ DEFAULTS = {
     "mode": "block",
     "threshold": 0.5,
     "model_id": "",
-    "model_timeout_s": None,
 }
 
 
@@ -48,14 +47,13 @@ def parse_settings(data) -> dict:
         - detector 只能是 ``rules`` 或 ``model``；
         - mode 只能是 ``observe`` 或 ``block``；
         - threshold 为 0~1 的数值（排除 bool）；
-        - model_id 为长度不超过 64 的字符串；
-        - model_timeout_s 可为 None（不覆盖超时），或 0.1~60 的数值（排除 bool）。
+        - model_id 为长度不超过 64 的字符串。
 
     参数：
         data: 待校验的设置（通常来自 JSON 或 HTTP 请求体）。
 
     返回：
-        规范化后的字典：threshold/model_timeout_s 转为 float（timeout 可为 None）。
+        规范化后的字典：threshold 转为 float。
 
     异常：
         ValueError: 任意字段类型或取值不合法。
@@ -76,18 +74,11 @@ def parse_settings(data) -> dict:
     model_id = data.get("model_id", DEFAULTS["model_id"])
     if not isinstance(model_id, str) or len(model_id) > 64:
         raise ValueError("model_id 必须是长度不超过 64 的字符串")
-    timeout = data.get("model_timeout_s")
-    # 空值表示没有单独覆盖超时设置。
-    if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0.1 <= timeout <= 60
-    ):
-        raise ValueError("model_timeout_s 必须在 0.1 到 60 秒之间")
     return {
         "detector": detector,
         "mode": mode,
         "threshold": float(threshold),
         "model_id": model_id,
-        "model_timeout_s": float(timeout) if timeout is not None else None,
     }
 
 

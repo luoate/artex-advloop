@@ -42,20 +42,19 @@ Mutillidae II 场景很多但体量大，bWAPP 的覆盖已足够。
 
 每接入一个新靶场，除了启动服务外还需要补齐三样东西，否则闭环不完整：
 
-1. **网关端口与上游**：当前 `scripts/gateways.sh` 按端口配置 8080/8081/8082/8083/8084/8085，新靶场需要新增端口与 upstream 配置；
+1. **网关端口与上游**：`gateway/ports.py` 按端口配置 8080/8081/8082/8083/8084/8085，新靶场需要新增端口与 upstream 配置；
 2. **基线文件**：在 `labs/<lab>/baselines.json` 准备正常请求与预期查询形状；
 3. **真值适配器**：MariaDB 走 `general_log + @gt_req`；PostgreSQL 用 `log_statement=all`；SQLite / Django / Sequelize 优先在驱动层挂钩子。
    优先选择能拿到逐请求 SQL 的靶场，否则真值判定需要重做。
 
 ## 配置化与运行方式
 
-所有靶场统一登记在 `labs/catalog.json`，控制台与启动逻辑都从这里读取。启动与停止由靶场服务的健康状态决定；`enabled` 是旧版兼容字段，不再用于控制台的启动入口。
+所有靶场统一登记在 `labs/catalog.json`，控制台与启动逻辑都从这里读取。启动与停止由靶场服务的健康状态决定。
 
 字段说明：
 
 | 字段 | 说明 |
 | --- | --- |
-| `enabled` | 旧版兼容字段；控制台不再通过此字段启停靶场 |
 | `status` | `integrated`（已接入）或 `candidate`（候选，仅有配置与说明） |
 | `language` / `framework` / `database` | 技术栈与后端数据库 |
 | `scenarios` | 覆盖的注入场景 |

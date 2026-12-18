@@ -4,7 +4,7 @@
 // 用途与上一级 labs/dvna/gt-shims.js 相同：无法用 node-gyp 编译 bcrypt 1.x 与
 // libxmljs 0.19，因此在 node_modules 下生成兼容包。bcrypt 转发到纯 JS 的 bcryptjs；
 // libxmljs 为最小桩实现（禁用 XML 解析，仅满足 DVNA 启动需要，XXE 课程不在 SQLi 范围内）。
-// 运行方式：由 setup-dvna-native.sh 复制到 WSL 运行目录后执行 `node gt-shims.js`；
+// 运行方式：在 DVNA 镜像构建阶段执行 `node gt-shims.js`；
 // 幂等覆盖生成文件，不修改应用源码。
 // ============================================================================
 "use strict";

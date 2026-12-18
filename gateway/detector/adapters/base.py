@@ -67,26 +67,10 @@ class ModelAdapter:
     因此每种协议对网关的行为保持一致。
 
     属性：
-        name: 适配器 ID（在 ADAPTERS 中注册的键，如 ``http-v1``、``http-json``）。
+        name: 协议标识，固定为 ``http-v1``。
     """
 
     name = ""
-
-    @classmethod
-    def validate_options(cls, profile: dict) -> None:
-        """校验该适配器专属的 ``profile["options"]``。
-
-        基类默认不做任何校验；子类可覆盖此方法，
-        在配置加载阶段发现非法选项并抛出 ValueError。
-
-        参数：
-            profile: 已通过公共字段校验的模型配置字典。
-
-        异常：
-            ValueError: 适配器选项不合法。
-        """
-        # 子类可覆盖此方法，检查协议专属选项。
-        return None
 
     @classmethod
     def probe(cls, profile: dict, *, timeout_s: float, threshold: float) -> dict:
@@ -213,7 +197,7 @@ class ModelDetector:
             if not math.isfinite(score) or not 0.0 <= score <= 1.0:
                 raise ModelAdapterError("推理服务返回的 score 超出 0 到 1 范围", stage="contract")
             version = str(raw.get("model_version") or "")
-            # 仅当配置要求了版本且服务报告了版本时才比较，避免旧服务无版本字段时误判。
+            # 仅当配置要求了版本且服务报告了版本时比较。
             if self.expected_version and version and version != self.expected_version:
                 raise ModelAdapterError(
                     f"模型版本不匹配；配置要求 {self.expected_version}，服务报告 {version}", stage="version"

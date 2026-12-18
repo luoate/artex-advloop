@@ -37,7 +37,7 @@ ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测
 | 远程靶场 | 接入 Vulfocus 管理服务，按需启停远程环境，经 8086 网关动态转发；暂无数据库日志时使用响应报错和耗时特征判定。 |
 | 可视化控制台 | 实验总览、实时请求复核、请求/响应报文、真值证据、攻击链路图、历史实验、Token 用量、检测器配置、靶场启停与重置。 |
 | 复核与数据集 | 按分类、路由、状态码、关键词筛选请求；支持人工标注、导出当前筛选样本为 JSONL；支持冻结数据集版本、登记外部预测运行并对比两次运行。 |
-| 模型服务接入 | 模型配置统一写在 `config/models.json`；内置 `http-v1` 与 `http-json` 适配器，支持本地 `command` 运行时管理或外部推理服务。 |
+| 模型服务接入 | 模型配置统一写在 `config/models.json`；支持多个 HTTP 检测服务（可部署在其他机器），控制台直接填写服务地址、测试连通性并在不重启网关的情况下热切换。 |
 | 跨平台部署 | Python 启动器 `python -m advloop` 统一 Windows（WSL + Docker Engine）与 Linux/macOS；另提供根目录统一 Compose 部署。 |
 
 ## 系统架构
@@ -96,9 +96,8 @@ flowchart LR
 - Docker Engine 与 Docker Compose v2
 - Windows 额外需要 WSL2 发行版运行 Docker（默认发行版名 `DockerEngine`，可通过 `.env` 中的 `ADVLOOP_WSL_DISTRO` 修改）
 - 至少一个 LLM 配置（仅 `live` 真实攻击模式需要；`simulated` 模拟回放不需要）
-- 可选：本地模型推理依赖（`pip install -e ".[model]"`）与模型权重文件，仅在启用本地模型检测器时需要
 
-端口 `8090`、`8787`、`8080–8086`、`18080–18085`、`8091` 在首次启动前应空闲。
+端口 `8090`、`8787`、`8080–8086`、`18080–18085` 在首次启动前应空闲；检测服务端口（默认 `8091`）由独立部署的服务使用。
 
 ## 快速开始
 
@@ -151,7 +150,7 @@ python -m advloop down                            # 停止控制台、网关、�
 
 常用选项：
 
-- `bootstrap --skip-install`：跳过依赖安装；`--skip-lab-images`：跳过六个靶场镜像构建；`--model`：安装本地模型依赖 `.[model]`；`--docker-proxy-port 7897`：配置 Docker 拉取代理。
+- `bootstrap --skip-install`：跳过依赖安装；`--skip-lab-images`：跳过六个靶场镜像构建；`--docker-proxy-port 7897`：配置 Docker 拉取代理。
 - `up --no-artex`：不启动 ARTEX Compose；`up --no-dashboard`：不启动控制台。
 - `down --no-artex` / `down --no-labs`：停止时保留 ARTEX 或靶场容器。
 - `preflight --skip-wsl --skip-ports --json`：跳过对应检查或以 JSON 输出。
@@ -178,13 +177,11 @@ python -m venv .venv
 
 ```bash
 docker compose up -d --build                # gateway（8080-8086）与 dashboard（8090）
-docker compose --profile model up -d        # 可选：额外启动本地模型服务（8091）
-docker compose down                         # 停止核心容器，保留挂载的数据目录
+docker compose down                         # 停止容器，保留挂载的数据目录
 ```
 
 - **gateway**：容器内运行 `python -m gateway.multi`，在 8080–8086 启动七个网关进程；前六个上游使用共享网络中的靶场 ingress 服务名，8086 为远程靶场动态上游网关。
-- **dashboard**：容器内通过 `http://gateway:808x` 访问网关、通过 `http://artex:8787` 访问 ARTEX；应用检测器配置时通过挂载的 Docker Socket 重启 `gateway` 容器。
-- **model（可选 profile）**：权重目录默认为 `./models`（`MODELS_DIR` 可覆盖）；容器模式下模型 profile 的 `base_url` 应写成共享网络地址（例如 `http://model:8091`）。
+- **dashboard**：容器内通过 `http://gateway:808x` 访问网关、通过 `http://artex:8787` 访问 ARTEX；检测器配置写入挂载的 `.local/detector.json` 与 `config/models.json`，网关自动热加载。
 - **labs / artex**：六个靶场的 ingress 与 `artex/docker-compose.yml` 的 ARTEX 服务都以 external 方式加入 `advloop` 网络。根 `compose.yaml` 或 `advloop up` 会自动创建该网络；单独启动靶场前可先执行 `docker network create advloop`。
 - Docker 构建代理通过 `DOCKER_BUILD_PROXY` 传入 BuildKit，不写死本机代理地址。
 
@@ -242,7 +239,7 @@ bash scripts/labs-docker.sh <lab> reset
 - **默认状态**：所有靶场默认关闭，项目总启动脚本不会拉起靶场。
 - **按需启停**：实验创建时自动启动所选靶场，实验结束或手动停止后自动关闭。
 - **数据保留**：`stop` 只停止容器并保留数据卷；`reset` 删除该靶场数据卷、重新初始化种子并启动。
-- **镜像构建**：`labs-docker.sh` 按源码指纹复用已有镜像，源码变化时才重新构建；首次启动时如存在迁移快照（`.local/migrations/`）会导入专属数据卷。
+- **镜像构建**：`labs-docker.sh` 按源码指纹复用已有镜像，源码变化时才重新构建；构建指纹与 Juice Shop release 包缓存在 `.local/migrations/`。
 - **会话刷新**：DVNA、DVWA、bWAPP 启动时会自动生成或刷新登录会话文件，供基线与回放请求复用。
 
 在控制台“环境与设置 → 靶场运行与重置”中也可以手动启动、关闭或重置每个已接入靶场；候选靶场只作展示，不能启动。
@@ -270,118 +267,93 @@ VULFOCUS_URL=http://<管理服务地址>:18091
 
 ### 检测器配置
 
-在控制台“检测器配置”页选择检测器（Rules v0 或 `config/models.json` 中登记的模型 profile），设置阈值、`observe`/`block` 模式和模型超时，测试通过后点击“应用并重启网关”。当前选择保存在 `.local/detector.json`；实验运行期间禁止修改检测器配置。
+检测服务独立于本项目部署和启停（可以运行在本机或其他机器），本项目只负责在控制台填写 HTTP 服务地址、测试可用性并切换检测服务。
+
+在控制台“检测器配置”页可以：
+
+- 选择检测器（Rules v0 或已登记的 HTTP 检测服务）；
+- 直接填写并保存多个 HTTP 服务地址（`http://host:port`），每个服务自动生成唯一 ID；
+- 对选中的服务执行“测试选中服务”（健康检查 + 一次无害推理探测）；
+- 设置阈值与 `observe`/`block` 模式；
+- 点击“应用配置”切换检测服务或调整策略：配置写入 `.local/detector.json`，8080–8086 网关自动热加载，**不重启网关进程**，运行中的实验也不会中断。
 
 检测器相关的配置分两层：
 
-- **模型配置**：唯一来源是 [config/models.json](config/models.json)，描述模型是什么、使用哪种适配器、地址是什么、运行时如何启动。不再读取 `.local/models.json` 覆盖。
-- **检测器设置**：`.local/detector.json`，只记录当前网关使用哪个检测器、阈值、动作模式和模型超时，由检测器配置页写入。
+- **检测服务清单**：唯一来源是 [config/models.json](config/models.json)，记录每个 HTTP 服务的地址、超时、期望版本与失败策略。
+- **检测器设置**：`.local/detector.json`，只记录当前网关使用哪个检测器、阈值、动作模式和模型 ID，由检测器配置页写入。
 
 ### 检测器模型接入流程
 
-接入一个新的检测器模型分为四步：**实现推理服务 → 登记模型 profile → 准备依赖与自检 → 启动测试并应用**。网关负责统一的阈值判定、版本校验和失败降级，模型服务只需要返回原始 `score` 和 `model_version`。
+接入一个新的检测器模型分为四步：**实现统一 HTTP 接口 → 登记模型 profile → 准备依赖与自检 → 启动测试并应用**。所有检测服务使用同一套协议（`advloop-detect-v1`），网关负责阈值判定、版本校验和失败降级；**不需要在 advloop 项目中新增任何后端模块或适配器**，服务也不限定语言和框架。
 
-#### 1. 选择接入方式并实现推理服务
+#### 1. 实现统一 HTTP 接口（`advloop-detect-v1`）
 
-根据模型现状选择一种方式：
+检测服务独立运行（本机或远程机器均可），只需固定实现两个接口，请求与响应均为 UTF-8 JSON。
 
-| 接入方式 | 适用场景 | 需要做什么 |
-| --- | --- | --- |
-| 本地模型服务（`http-v1`） | 新建 Python 模型，或希望由平台管理启动/停止 | 在 `model_service/` 新增后端模块，实现 `health()` 与 `detect(body)`，并调用 `run_service(...)` |
-| 已有 JSON 推理服务（`http-json`） | 服务已经存在且不方便改代码 | 无需写适配器，在 profile 的 `options` 中配置路径和字段映射 |
-| 自定义协议适配器 | 协议既不满足 `http-v1` 也不满足 `http-json` | 在 `gateway/detector/adapters/` 新增 `ModelAdapter` 子类并注册 |
+**健康检查：`GET /health`**
 
-**方式 A：本地模型（`model_service/` + `http-v1`，推荐）**
+```json
+{
+  "protocol_version": 1,
+  "ready": true,
+  "service_name": "sqli-method-1",
+  "model_version": "sqli-method-1-v1",
+  "metadata": {
+    "framework": "sklearn",
+    "description": "TF-IDF + 线性模型"
+  }
+}
+```
 
-在 `model_service/` 下新建一个模块（例如 `model_service/my_model.py`），推理后端只需要实现两个方法：
+- `protocol_version` 必须为 `1`，`ready` 必须为 `true`。
+- `model_version` 必填，用于核对配置中的 `expected_model_version`。
+- `service_name` 与 `metadata` 可选，仅用于控制台展示。
 
-- `health() -> dict`：返回健康信息，至少包含 `model_version` 字符串；`http_api` 会自动补充 `ready: true`。
-- `detect(body: dict) -> dict`：读取 `body["request"]["candidates"]` 中的候选参数并打分，返回 `label`（`sqli` 或 `benign`）、`score`（0–1 概率）、`model_version`，可选返回 `hits`（字符串列表）与 `evidence`（对象）。
+**推理检测：`POST /v1/detect`**
 
-入口调用 `model_service/http_api.py` 提供的 `run_service(inference, host=..., port=...)` 即可暴露统一的 `http-v1` 接口：
+请求：
 
-```text
-GET  /health
-  -> {"ready": true, "model_version": "my-model-v1"}
+```json
+{
+  "protocol_version": 1,
+  "request_id": "r-xxxx",
+  "method": "GET",
+  "path": "/Less-1/",
+  "candidates": [
+    {
+      "location": "query",
+      "name": "id",
+      "raw": "1' OR 1=1-- ",
+      "decoded": "1' OR 1=1-- ",
+      "skeleton": "1 OR 1=1-- "
+    }
+  ],
+  "options": { "return_features": true }
+}
+```
 
-POST /v1/detect
-  <- {
-       "request": {
-         "request_id": "r-xxxx",
-         "method": "GET",
-         "path": "/Less-1/",
-         "candidates": [
-           {"location": "query", "name": "id", "raw": "1' OR 1=1-- ", "decoded": "...", "skeleton": "..."}
-         ]
-       },
-       "options": {"threshold": 0.5, "return_features": true}
-     }
-  -> {
-       "label": "sqli",
-       "score": 0.93,
-       "model_version": "my-model-v1",
-       "hits": ["my_model"],
-       "evidence": {}
-     }
+响应：
+
+```json
+{
+  "protocol_version": 1,
+  "request_id": "r-xxxx",
+  "model_version": "sqli-method-1-v1",
+  "score": 0.93,
+  "hits": ["union_select"],
+  "evidence": { "matched": ["union", "select"] },
+  "latency_ms": 12.4
+}
 ```
 
 约定与注意点：
 
-- `candidates` 是网关从请求中归一化提取出的参数值，每个候选包含 `location`、`name`、`raw`、`decoded`、`skeleton`；模型通常只需对 `raw` 或 `decoded` 打分。
-- `label` 必须是 `benign` 或 `sqli`，`score` 必须是 0–1 的有限数字；否则网关记为 `contract` 错误并按 `on_error` 降级。
-- `score` 返回原始概率即可，阈值判定由网关按检测器配置执行。
-- 完整的后端骨架代码、字段说明与示例见 [model_service/README.md](model_service/README.md)。
-
-**方式 B：已有 JSON 推理服务（`http-json`）**
-
-如果模型已经作为独立 HTTP 服务运行，在 profile 中使用 `adapter: "http-json"`，通过 `options` 把统一请求映射到该服务的接口和字段：
-
-```json
-{
-  "id": "external-model-v1",
-  "name": "外部 JSON 模型",
-  "adapter": "http-json",
-  "base_url": "http://127.0.0.1:9200",
-  "timeout_s": 3.0,
-  "expected_model_version": "external-v1",
-  "options": {
-    "detect_path": "/predict",
-    "health_path": "/ping",
-    "health_ready_path": "",
-    "request_shape": "texts",
-    "request_key": "inputs",
-    "score_path": "result.probability",
-    "version_path": "model",
-    "headers": {}
-  },
-  "runtime": { "kind": "external" }
-}
-```
-
-常用 `options` 字段：
-
-| 选项 | 默认 | 说明 |
-| --- | --- | --- |
-| `detect_path` | `/v1/detect` | 推理路径 |
-| `health_path` | `/health` | 健康检查路径；设为 `""` 跳过健康检查 |
-| `health_ready_path` | `ready` | 健康响应中表示就绪的字段路径（点分路径，支持数组下标）；设为 `""` 表示 HTTP 200 即就绪 |
-| `request_shape` | `candidates` | 请求体形状：`advloop`（同 `http-v1`）、`candidates`（候选对象数组）或 `texts`（候选文本数组） |
-| `request_key` | `candidates` / `texts` | 非 `advloop` 形状时外层 JSON 字段名 |
-| `score_path` | `score` | 推理响应中 0–1 分数的字段路径，例如 `result.probability` |
-| `version_path` | `model_version` | 模型版本字段路径；设为 `""` 不读取版本 |
-| `headers` | `{}` | 额外请求头 |
-
-`runtime.kind` 为 `external` 时，控制台不会启动或停止该服务，需要自行保证服务已运行。
-
-**方式 C：自定义协议适配器**
-
-如果模型服务使用完全不同的协议，在 `gateway/detector/adapters/` 下新增文件，继承 `ModelAdapter`，实现：
-
-- `infer(req) -> dict`：把 `NormalizedRequest` 转换为目标服务请求，并返回 `{"score", "hits", "evidence", "model_version"}`；
-- `@classmethod probe(profile, *, timeout_s, threshold) -> dict`：执行健康检查与一次无害推理探测，返回 `{"ready", "stage", "url", "message", ...}`；
-- 可选 `validate_options(profile)`：校验该适配器专属的 `options`。
-
-然后在 `gateway/detector/adapters/__init__.py` 的 `ADAPTERS` 中注册适配器名称。阈值判定、版本核对、超时和失败降级仍由 `ModelDetector` 统一处理。
+- 请求字段固定：`protocol_version`、`request_id`、`method`、`path`、`candidates`（每项包含 `location`、`name`、`raw`、`decoded`、`skeleton`）、`options`。
+- 响应中 `score` 必须是 `0~1` 的有限数字，`model_version` 必须是非空字符串，`protocol_version` 必须为 `1`；`hits` 为字符串数组、`evidence` 为 JSON 对象，均可省略。
+- 服务只返回原始 `score`，**不返回判定标签、也不做阈值判断**；阈值由网关按检测器配置统一执行。`request_id` 原样回传便于日志关联。
+- 非 200 或非法响应由网关记为对应错误阶段，并按 `on_error` 策略降级。
+- 错误响应建议统一为 `{"error": {"code": "invalid_request", "message": "..."}}`。
+- 配套的 DistilBERT-SVM 参考服务脚本见 [webdetect 仓库说明文档](docs/model-profiles.md#参考模型服务distilbert-svm)。
 
 #### 2. 在 `config/models.json` 登记模型 profile
 
@@ -390,33 +362,16 @@ POST /v1/detect
 ```json
 {
   "schema_version": 1,
-  "default_profile": "distilbert-svm-seed42",
+  "default_profile": "my-model-v1",
   "profiles": [
     {
       "id": "my-model-v1",
       "name": "My Model",
       "description": "自定义 SQLi 检测模型",
-      "adapter": "http-v1",
-      "base_url": "http://127.0.0.1:8101",
+      "base_url": "http://192.168.1.10:8101",
       "timeout_s": 3.0,
       "expected_model_version": "my-model-v1",
-      "on_error": "allow",
-      "runtime": {
-        "kind": "command",
-        "working_dir": ".",
-        "command": [
-          "{env:MY_MODEL_PYTHON:-{venv_python}}",
-          "-m",
-          "model_service.my_model"
-        ],
-        "env": {
-          "MY_MODEL_PATH": "{models}/my_model/weights.pkl",
-          "MY_MODEL_VERSION": "my-model-v1",
-          "MY_MODEL_HOST": "127.0.0.1",
-          "MY_MODEL_PORT": "8101"
-        },
-        "health_timeout_s": 120
-      }
+      "on_error": "allow"
     }
   ]
 }
@@ -428,119 +383,70 @@ POST /v1/detect
 | --- | --- |
 | `id` | 唯一模型标识，归档、网关健康状态和 `.local/detector.json` 都引用它 |
 | `name` / `description` | 控制台显示名称与说明 |
-| `adapter` | 适配器 ID：`http-v1`、`http-json`，或自定义注册的适配器 |
 | `base_url` | 模型服务根地址（不带 `/health`、`/v1/detect` 等路径）；同一端口不能被两个 profile 使用 |
 | `timeout_s` | 单次推理超时，范围 0.1–60 秒 |
 | `expected_model_version` | 要求服务报告的版本；留空表示不核对版本 |
 | `on_error` | 模型调用失败时的降级策略：`allow`（默认，判为 benign 并记录 `model_error` 证据）或 `block`（判为 sqli） |
-| `options` | 适配器专属选项，例如 `http-json` 的路径与字段映射 |
-| `runtime` | `{"kind": "external"}`（默认，只连接已启动的服务）或 `{"kind": "command"}`（由平台启动/停止本地进程） |
 
-`runtime.kind` 为 `command` 时的字段：
+服务独立运行说明：
 
-| 字段 | 说明 |
-| --- | --- |
-| `working_dir` | 工作目录，相对路径基于项目根目录，支持占位符 |
-| `command` | 非空字符串数组；第一个元素是可执行文件，相对路径基于 `working_dir` |
-| `env` | 追加到子进程环境的键值，值支持占位符 |
-| `health_timeout_s` | 启动后等待 `base_url` 健康检查通过的最长秒数（1–600，默认 120） |
+- 每个服务对应一个独立的 HTTP 地址与端口；`base_url` 可以指向本机或局域网/远程主机，同一地址不能被两个 profile 使用。
+- `expected_model_version` 必须与服务的 `health()` / `detect()` 返回的 `model_version` 完全一致；留空表示不核对版本。
+- 控制台填入服务地址即可，无需填写启动命令；服务不可用时可在控制台“测试选中服务”查看失败阶段与原因（见下方排查表）。
 
-路径与命令中可使用以下占位符，运行时先加载项目根目录 `.env`（进程环境变量优先）：
+#### 3. 启动服务并执行配置自检
 
-| 占位符 | 解析结果 |
-| --- | --- |
-| `{root}` | 项目根目录绝对路径 |
-| `{working_dir}` | 解析后的工作目录 |
-| `{models}` | 模型权重目录：`MODELS_DIR`（相对路径基于项目根目录），默认 `<root>/models` |
-| `{venv_python}` | 项目虚拟环境解释器：Windows 为 `.venv/Scripts/python.exe`，其他平台为 `.venv/bin/python` |
-| `{env:NAME}` | 环境变量 `NAME` 的值；未设置时校验报错 |
-| `{env:NAME:-默认值}` | 环境变量未设置或为空时使用默认值，默认值内可继续写其他占位符 |
-
-登记时注意：
-
-- `base_url` 的端口必须与模型服务实际监听端口一致，且不能与已有 profile 重复；`id` 也不能重复。
-- `command[0]` 是运行脚本的 Python 解释器：默认 `{venv_python}` 指向项目 `.venv`；模型依赖装在别的虚拟环境时，在 `.env` 中设置 `MY_MODEL_PYTHON` 指向该解释器。
-- 机器相关路径写入 `.env`（或使用 `{models}` 约定目录），不要把本机绝对路径写死进 `config/models.json`。
-- `expected_model_version` 必须与 `health()` / `detect()` 返回的 `model_version` 完全一致；替换权重后应同步更新版本号。
-
-#### 3. 准备依赖、权重并执行配置自检
-
-1. 安装项目基础依赖与模型推理依赖。使用本地模型时，在模型所用解释器中安装 `.[model]`（包含 `numpy`、`scikit-learn`、`torch`、`transformers`）：
-
-```bash
-pip install -e ".[model]"
-```
-
-2. 将权重放到 `{models}/...`（由 `MODELS_DIR` 控制，默认项目根目录 `models/`），或通过 `.env` 指定路径：
-
-```dotenv
-# 使用非默认目录或独立解释器时配置；也可直接修改 profile 中的 env
-# MODELS_DIR=models
-# MY_MODEL_PYTHON={root}/path/to/python
-```
-
-3. 运行配置自检，检查 `config/models.json`、占位符展开、解释器、工作目录、权重路径和端口占用：
+1. 在运行模型的机器/环境中准备依赖并独立启动 HTTP 检测服务（例如 `webdetect/Final-project-SQL-injection-pipeline/advloop_detect_service.py`，参数通过命令行传入，不读取 `.env`）。
+2. 运行配置自检，检查 `config/models.json` 的结构与唯一性：
 
 ```bash
 python -m project_config check
 # 或安装项目后：artex-check check
 ```
 
-自检或运行时提示模型 profile 不可用时，检测网关不会崩溃，而是继续回退到规则检测器。
+#### 4. 启动服务、测试并切换到网关
 
-#### 4. 启动模型、测试并应用到网关
+先在外部独立启动 HTTP 检测服务（例如 `python advloop_detect_service.py --port 8091`，或使用 systemd / Docker / 其他机器上的服务进程），确认服务可访问。
 
 控制台操作顺序（“检测器配置”页）：
 
-1. 点击“重读配置”，让控制台重新读取 `config/models.json`。
-2. 在“模型服务”下拉框选择新 profile。`runtime.kind` 为 `command` 时点击“启动模型服务”，等待健康检查通过；`external` 方式需先自行启动外部服务。
-3. 点击“测试选中模型”：控制台调用对应适配器的 `probe`，执行健康检查与一次无害推理探测（`http-v1` 为 `GET /health` 和 `POST /v1/detect`），校验响应格式、分数范围和 `expected_model_version`，并显示延迟与服务返回信息。
+1. 在“新增 HTTP 服务”中填写服务地址（如 `http://192.168.1.10:8101`），名称可留空；点击“添加”。
+2. 在“当前服务”下拉框选择目标服务；需要修改地址或名称时直接编辑后点击“保存服务”。服务地址写入 `config/models.json`，网关自动热加载。
+3. 点击“测试选中服务”：控制台按统一协议执行 `GET /health` 和一次无害的 `POST /v1/detect` 探测，校验协议版本、响应格式、分数范围和 `expected_model_version`，并显示延迟与服务返回信息。
 4. 设置判定阈值、动作模式和模型调用超时；**新模型建议先将动作模式设为 `observe`**，确认召回与误报后再切换 `block`。
-5. 点击“应用并重启网关”。配置写入 `.local/detector.json` 并重启 8080–8086 全部检测网关；实验运行期间禁止修改检测器配置。切换到其他模型并应用成功后，原来由平台启动的旧模型进程会被自动停止。
+5. 点击“应用配置”。配置写入 `.local/detector.json`，8080–8086 网关即时热加载新检测器，不重启网关进程，实验运行中也可切换。
 
-也可以通过命令行管理 `command` 运行时：
+说明：
 
-```bash
-python -m gateway.detector.runtime start my-model-v1 --root .
-python -m gateway.detector.runtime status my-model-v1 --root .
-python -m gateway.detector.runtime stop my-model-v1 --root .
-python -m gateway.detector.runtime stop-all --root .
-```
-
-- PID 记录在 `.local/runtime/<profile_id>.pid.json`；
-- 运行日志写入 `logs/runtime/<profile_id>.out.log` 与 `.err.log`；
-- `python -m advloop up` 在当前检测器为模型模式时会自动启动对应 `command` 运行时；若启动或健康检查未就绪，则回退到规则检测器并停止刚启动的进程；
-- `python -m advloop down` 会停止所有 `command` 运行时；
-- 远程或外部推理服务（`runtime.kind: "external"`）不由控制台或 `advloop` 启停。
+- 检测服务的启动、停止与进程管理完全独立于本项目，控制台只做地址填写、连通性/推理测试与热切换；`advloop up` / `advloop down` 不会启停模型服务，也不会停止外部服务。
+- 服务暂时不可用时，网关按 profile 的 `on_error` 策略降级（默认放行并记录 `model_error` 证据）；恢复后无需重启网关即可继续使用。
+- 网关以 0.25 秒间隔检测 `config/models.json` 与 `.local/detector.json` 的变化，每个请求处理前也会同步一次配置，保证切换无感生效。
 
 **接入常见报错排查：**
 
 | 探测阶段 `stage` | 常见原因 | 处理方式 |
 | --- | --- | --- |
 | `connection` | 服务未启动、端口不匹配、地址写错或网络不通 | 确认 `base_url` 与监听端口一致，本机服务先检查进程和日志 |
-| `health` | `/health` 非 200、返回非 JSON 或 `ready` 不为真 | 按 `http-v1` 约定修正健康接口，或调整 `http-json` 的 `health_path` / `health_ready_path` |
-| `inference` | `/v1/detect` 返回非 200 或响应不是 JSON | 检查服务日志与 `detect_path`，确认服务能处理探测请求 |
-| `contract` | `label` 不是 `benign`/`sqli`，或 `score` 不是 0–1 的数字 | 按协议返回合法字段；`http-json` 检查 `score_path` 映射 |
+| `health` | `/health` 非 200、返回非 JSON 或 `ready` 不为真 | 按统一协议修正健康接口 |
+| `protocol` | `protocol_version` 缺失或不为 `1` | 按 `advloop-detect-v1` 返回 `protocol_version: 1` |
+| `inference` | `/v1/detect` 返回非 200 或响应不是 JSON | 检查服务日志，确认服务能处理探测请求 |
+| `contract` | `score` 不在 0–1 或缺失 `model_version` 等字段 | 按协议返回合法字段 |
 | `version` | 配置的 `expected_model_version` 与服务报告版本不一致 | 对齐版本号，或留空 `expected_model_version` 跳过核对 |
 
-完整的模型配置字段、适配器说明与更多示例见 [docs/model-profiles.md](docs/model-profiles.md)。
+完整的模型配置字段与协议说明见 [docs/model-profiles.md](docs/model-profiles.md)。
 
 ### 默认本地模型（可选）
 
-仓库默认 profile 为 `distilbert-svm-seed42`（DistilBERT `[CLS]` 向量 + SVM 分类器），脚本位于 `model_service/`，监听 `127.0.0.1:8091`。模型权重不在仓库中，需要在 `.env` 配置权重路径并安装推理依赖：
+仓库默认 profile 为 `distilbert-svm-seed42`（DistilBERT `[CLS]` 向量 + SVM 分类器），指向 `http://127.0.0.1:8091`。推理脚本位于相邻项目 `webdetect/Final-project-SQL-injection-pipeline/advloop_detect_service.py`，使用该项目的 `.eval_venv` 独立启动（不读取 `.env` 环境变量）：
 
 ```bash
-pip install -e ".[model]"
+# 在 webdetect/Final-project-SQL-injection-pipeline 目录下
+.eval_venv/Scripts/python.exe advloop_detect_service.py \
+  --host 127.0.0.1 --port 8091 \
+  --model-version distilbert-svm-samples-black-white-seed42-v1
 ```
 
-```dotenv
-SQLI_SVM_PYTHON={root}/path/to/python
-SQLI_SVM_MODEL_PATH={root}/path/to/main_svm_seed42.pkl
-```
-
-权重缺失或服务未就绪时，该模型不可用，网关自动回退到规则检测器。推理时还需要 `torch`、`transformers`、`scikit-learn` 以及 `distilbert-base-uncased` 编码器缓存（首次使用可能需要联网下载）。
-
-在控制台“检测器配置”页可以直接“启动模型服务”和“停止模型服务”，无需重启整个项目。
+脚本默认加载 `release_assets_retrained/svm/main_svm_seed42.pkl`，其他权重、端口、编码器与线程数通过命令行参数指定。首次运行需要 `distilbert-base-uncased` 编码器缓存（可能联网下载）。服务未启动时，可在控制台“测试选中服务”查看原因；网关按 `on_error` 策略降级。
 
 ### 命令行闭环工具
 
@@ -567,18 +473,17 @@ artex-loop pipeline \
 
 ## 配置说明
 
-配置优先级：**进程环境变量 > 项目根目录 `.env` > 代码默认值**。控制台、检测网关与模型运行时会自动加载 `.env`。从 [.env.example](.env.example) 复制为 `.env` 后按需修改；`python -m advloop bootstrap` 会自动生成 `.env` 与 `artex/.env` 并补全随机密钥。
+配置优先级：**进程环境变量 > 项目根目录 `.env` > 代码默认值**。控制台与检测网关会自动加载 `.env`。从 [.env.example](.env.example) 复制为 `.env` 后按需修改；`python -m advloop bootstrap` 会自动生成 `.env` 与 `artex/.env` 并补全随机密钥。
 
 ### 配置文件
 
 | 路径 | 作用 | 是否提交 |
 | --- | --- | --- |
-| `.env` | 本地运行配置（端口、网关模式、模型路径、远程靶场等） | 否 |
+| `.env` | 本地运行配置（端口、网关模式、远程靶场等） | 否 |
 | `artex/.env` | ARTEX 部署配置（数据库密码、令牌、数据目录等） | 否 |
-| `config/models.json` | 模型 profile 清单与运行时定义 | 是 |
+| `config/models.json` | 模型 profile 清单（HTTP 检测服务地址与调用配置） | 是 |
 | `labs/catalog.json` | 靶场目录、端口、技术栈与启停命令 | 是 |
 | `.local/detector.json` | 当前检测器选择、阈值与动作模式 | 否 |
-| `.local/labs.json` | 旧的靶场启用覆盖配置（仅兼容保留） | 否 |
 
 ### 常用环境变量
 
@@ -593,14 +498,11 @@ artex-loop pipeline \
 | `CONSOLE_HOST` / `CONSOLE_PORT` | `127.0.0.1` / `8090` | 控制台监听地址与端口 |
 | `ADVLOOP_WSL_DISTRO` | `DockerEngine` | Windows 下运行 Docker 的 WSL 发行版 |
 | `ADVLOOP_ENV_FILE` | `<root>/.env` | 自定义 `.env` 路径 |
-| `MODELS_DIR` | `<root>/models` | 模型权重目录，对应配置中的 `{models}` 占位符 |
-| `SQLI_SVM_PYTHON` | `{venv_python}` | 本地 DistilBERT-SVM 使用的 Python 解释器 |
-| `SQLI_SVM_MODEL_PATH` | 无 | 本地 DistilBERT-SVM 的 SVC 权重路径 |
 | `VULFOCUS_URL` | 空 | Vulfocus 管理服务地址，配置后启用远程靶场 |
 | `DOCKER_BUILD_PROXY` | 空 | 传给镜像构建的代理地址 |
 | `ADVLOOP_SUBNET` | `172.16.254.0/24` | `advloop` 共享 Docker 网络子网 |
 
-`config/models.json` 支持占位符：`{root}`、`{working_dir}`、`{models}`、`{venv_python}`、`{env:NAME}` 与 `{env:NAME:-默认值}`。完整模板和说明见 [.env.example](.env.example)。提交或部署前可运行配置自检：
+检测服务独立运行，权重路径、端口等由服务自身的启动参数决定，不属于本项目 `.env` 配置。提交或部署前可运行配置自检：
 
 ```bash
 python -m project_config check
@@ -637,7 +539,7 @@ python -m advloop smoke
 
 # 生成 .env、构建镜像并运行冒烟测试
 python -m advloop release
-python -m advloop release --pull --with-model
+python -m advloop release --pull
 ```
 
 GitHub Actions 工作流：
@@ -656,13 +558,12 @@ artex-advloop/
 ├── artex_adapter/    # ARTEX API 客户端、流量提取、多步请求回放
 ├── loop/             # 闭环编排、自动化 campaign、评估、归档、变异
 ├── dashboard/        # 控制台（FastAPI + 原生 ES Module 前端）
-├── model_service/    # 本地模型推理服务（通用 HTTP 接口 + DistilBERT-SVM 后端）
 ├── labs/             # 六个 Docker 靶场、目录与基线和载荷
 ├── config/           # models.json 模型配置清单
 ├── scripts/          # 靶场生命周期、部署、冒烟、代理等脚本
 ├── tests/            # pytest 单元测试
 ├── docs/             # 设计、模型接入、部署路线、候选靶场文档
-├── compose.yaml      # 统一 Compose（gateway / dashboard / 可选 model）
+├── compose.yaml      # 统一 Compose（gateway / dashboard）
 └── pyproject.toml    # 项目元数据、依赖与命令入口
 ```
 
@@ -671,11 +572,10 @@ artex-advloop/
 ## 设计文档
 
 - [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)：实验链路、组件边界、真值口径、数据集与评估设计
-- [docs/model-profiles.md](docs/model-profiles.md)：`config/models.json` 字段、适配器与模型接入流程
+- [docs/model-profiles.md](docs/model-profiles.md)：`config/models.json` 字段、统一协议与模型接入流程
 - [docs/deployment-roadmap.md](docs/deployment-roadmap.md)：跨环境部署改造方案与实施状态
 - [docs/lab-candidates.md](docs/lab-candidates.md)：候选靶场清单与接入建议
 - [labs/README.md](labs/README.md)：六个靶场的入口覆盖、真值机制与维护说明
-- [model_service/README.md](model_service/README.md)：模型服务协议与新增后端步骤
 
 ## 使用边界与安全
 
@@ -683,5 +583,5 @@ artex-advloop/
 - `.env`、`.local/`、`logs/`、`dataset/` 产物、`reports/` 归档、ARTEX 凭据与 LLM API Key 都不应提交；请使用 `.env.example` 作为模板。
 - 真实攻击模式依赖 ARTEX 与可用的 LLM；没有配置 LLM 时可使用模拟回放模式验证闭环。
 - 远程 Vulfocus 靶场只支持真实攻击模式，且由于缺少数据库真值日志，只提供基于响应特征的判定。
-- 自动模型训练与模型自动晋级尚未接入；外部模型可通过 `config/models.json` 注册、测试并手动应用，权重文件与本地模型解释器需按 `.env` 自行准备。
+- 自动模型训练与模型自动晋级尚未接入；外部模型可通过 `config/models.json` 注册、测试并手动应用，模型服务需独立部署并实现 `advloop-detect-v1` 协议。
 - Windows 部署默认要求 WSL2 中存在可用的 Docker Engine 发行版；Docker 位于其他发行版时请设置 `ADVLOOP_WSL_DISTRO`。

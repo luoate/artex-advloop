@@ -3,8 +3,7 @@
 ``up`` 负责按顺序准备检测器、启动检测网关（含远程靶场 8086）与控制台，并在需要时拉起
 ARTEX 与 WSL 保持会话；``down`` 反向停止这些服务与 Docker 域内的容器；
 ``status`` 汇总各服务的实时健康状态。所有进程与 Docker 操作都复用
-``advloop.process`` 与 ``advloop.docker``，不再依赖 PowerShell 脚本或
-``scripts/gateways.sh``。
+``advloop.process`` 与 ``advloop.docker``，不依赖 PowerShell 脚本。
 """
 
 from __future__ import annotations
@@ -82,17 +81,14 @@ def http_json(url: str, timeout: float = 1.5) -> tuple[bool, dict]:
 
 
 def read_detector_settings(root: Path) -> dict:
-    """读取 ``.local/detector.json`` 的检测器设置。
-
-    文件不存在或无效时沿用旧启动脚本的默认值：model 检测器、block 模式、
-    阈值 0.5（模型未就绪时启动流程会自动回退 rules）。
+    """读取 ``.local/detector.json`` 的检测器设置；文件不存在或无效时返回默认值（rules/block/0.5）。
     """
     from gateway.detector.settings import DEFAULTS, load_settings, settings_path
 
     loaded = load_settings(settings_path(Path(root)))
     if loaded is not None:
         return loaded
-    return {**DEFAULTS, "detector": "model"}
+    return dict(DEFAULTS)
 
 
 def console_port() -> int:
@@ -115,14 +111,13 @@ def resolve_model_id(root: Path, model_id: str = "") -> str:
 
 
 def _gateway_env(root: Path, settings: dict, item: tuple[int, str, str, str]) -> dict[str, str]:
-    """构造单个检测网关进程的环境变量（继承当前环境并叠加 GATEWAY_* 覆盖）。"""
+    """构造单个检测网关进程的环境变量（继承当前环境并叠加上游与记录路径）。
+
+    检测器设置由网关进程自行从 .local/detector.json 与 config/models.json 热加载。
+    """
     port, lab, upstreams, default_upstream = item
     env = os.environ.copy()
     env.update({
-        "GATEWAY_MODE": str(settings.get("mode", "block")),
-        "GATEWAY_DETECTOR": str(settings.get("detector", "rules")),
-        "GATEWAY_THRESHOLD": str(settings.get("threshold", 0.5)),
-        "GATEWAY_MODEL_PROFILE": str(settings.get("model_id", "")) if settings.get("detector") == "model" else "",
         "GATEWAY_UPSTREAMS": upstreams,
         "GATEWAY_DEFAULT_UPSTREAM": default_upstream,
         "GATEWAY_RECORD": os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
@@ -151,14 +146,11 @@ def _gateway_matches(health: dict, settings: dict) -> bool:
             return False
         if expected_id and health.get("model_id") != expected_id:
             return False
-        timeout = settings.get("model_timeout_s")
-        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
-            try:
-                if abs(float(health.get("model_timeout_s", -1)) - float(timeout)) >= 1e-8:
-                    return False
-            except (TypeError, ValueError):
-                return False
     return True
+
+
+# 公开别名：控制台热切换后用它确认网关已应用目标设置。
+gateway_health_matches = _gateway_matches
 
 
 def _gateway_health_host() -> str:
@@ -245,48 +237,18 @@ def restart_gateways(root: Path, settings: dict | None = None, log=_log_default,
     return _wait_gateways(settings, timeout=timeout)
 
 
-def _runtime_command(root: Path, args: list[str], log) -> int:
-    """调用 ``gateway.detector.runtime`` 子命令并记录输出，返回退出码。"""
-    python = project_python(root)
-    command = [python, "-X", "utf8", "-m", "gateway.detector.runtime", *args, "--root", str(root)]
-    try:
-        result = subprocess.run(
-            command, cwd=str(root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=240, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        log(f"调用模型运行时失败：{exc}")
-        return 1
-    for line in ((result.stdout or "") + (result.stderr or "")).splitlines():
-        if line.strip():
-            log(line.strip())
-    return result.returncode
-
-
 def prepare_detector_service(root: Path, log=_log_default) -> dict:
-    """按 ``.local/detector.json`` 准备模型服务，必要时回退为 rules。
+    """读取检测器设置；模型服务由外部独立启动/停止，本项目不管理其生命周期。
 
-    返回最终生效的设置字典（detector 可能已从 model 降级为 rules）。
+    返回当前设置字典；若处于模型模式，仅打印所选服务 ID 便于排查。
     """
     root = Path(root).resolve()
     settings = dict(read_detector_settings(root))
     if settings.get("detector") == "model":
-        model_id = str(settings.get("model_id", "") or "")
-        args = ["start"] + ([model_id] if model_id else [])
-        log(f"准备模型推理服务（{model_id or '默认模型'}）...")
-        code = _runtime_command(root, args, log)
-        if code != 0:
-            log("模型服务未就绪，回退到 Rules 检测器。")
-            stop_args = ["stop"] + ([model_id] if model_id else [])
-            _runtime_command(root, stop_args, log)
-            settings["detector"] = "rules"
-            settings["model_id"] = ""
-        elif not model_id:
-            settings["model_id"] = resolve_model_id(root, "")
+        model_id = str(settings.get("model_id", "") or "") or resolve_model_id(root, "")
+        log(f"检测器为模型模式，使用外部 HTTP 检测服务（{model_id or '默认服务'}）。")
     else:
-        log("准备规则检测器，清理残留模型进程...")
-        _runtime_command(root, ["stop-all"], log)
-        settings["model_id"] = ""
+        log("检测器为规则模式（Rules v0）。")
     return settings
 
 
@@ -355,12 +317,6 @@ def stop_gateways(root: Path, log=_log_default) -> None:
         (root / "logs" / "gateways" / "pids" / f"{port}.pid").unlink(missing_ok=True)
 
 
-def stop_model_services(root: Path, log=_log_default) -> int:
-    """停止所有 command 类型模型进程，返回命令退出码。"""
-    log("停止模型推理服务...")
-    return _runtime_command(Path(root).resolve(), ["stop-all"], log)
-
-
 def start_artex(root: Path, docker, log=_log_default) -> bool:
     """若存在 ``artex/.env`` 则执行 ``docker compose up -d`` 启动 ARTEX。"""
     root = Path(root).resolve()
@@ -416,7 +372,7 @@ def up(root: Path = ROOT, *, open_browser: bool = False, with_artex: bool = True
        with_dashboard: bool = True, log=_log_default) -> dict:
     """启动整套服务。
 
-    顺序：WSL 保持会话（Windows）→ ARTEX Compose → 模型服务/规则回退 →
+    顺序：WSL 保持会话（Windows）→ ARTEX Compose →
     检测网关（含远程靶场 8086）→ 控制台。失败时清理本次已启动的网关与控制台进程并抛出异常。
     """
     root = Path(root).resolve()
@@ -486,7 +442,8 @@ def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
 
     先处理 Docker 侧（靶场、ARTEX、根目录 compose.yaml 定义的 gateway/dashboard/model 容器），
     gateway 端口 8086 为远程靶场动态上游网关。
-    再停止宿主模式进程与模型服务，避免容器发布的端口被误判为非本项目进程占用。
+    再停止宿主模式进程（控制台、检测网关），避免容器发布的端口被误判为非本项目进程占用。
+    检测器模型服务由外部独立管理，不在此流程中启停。
     每一步失败只记录错误并继续清理其余服务；返回 0 表示全部成功，1 表示有失败。
     """
     root = Path(root).resolve()
@@ -536,12 +493,9 @@ def down(root: Path = ROOT, *, with_artex: bool = True, with_labs: bool = True,
     for action, func in (
         ("控制台", lambda: stop_dashboard(root, log)),
         ("检测网关", lambda: stop_gateways(root, log)),
-        ("模型服务", lambda: stop_model_services(root, log)),
     ):
         try:
-            result = func()
-            if action == "模型服务" and result:
-                raise RuntimeError(f"runtime 退出码 {result}")
+            func()
         except Exception as exc:  # noqa: BLE001 - 单步失败继续
             errors += 1
             log(f"停止{action}失败：{exc}")
@@ -618,10 +572,9 @@ def collect_status(root: Path = ROOT) -> list[dict]:
     ok, _body = http_json(f"{artex_url}/api/health", timeout=2.0)
     items.append({"name": "artex", "ok": ok, "detail": artex_url})
 
-    # 模型配置状态：command 型同时检查 PID 记录与 HTTP 健康接口。
+    # 检测服务状态：直接探测各外部 HTTP 服务的 /health。
     try:
         from gateway.detector.profiles import load_catalog, profiles_path
-        from gateway.detector.runtime import runtime_status
 
         profiles, _default, _source = load_catalog(profiles_path(root))
     except Exception as exc:  # noqa: BLE001
@@ -630,8 +583,7 @@ def collect_status(root: Path = ROOT) -> list[dict]:
         for profile in profiles:
             base_url = str(profile.get("base_url", "")).rstrip("/")
             ok, health = http_json(f"{base_url}/health", timeout=1.5)
-            state = runtime_status(profile, root) if (profile.get("runtime") or {}).get("kind") == "command" else {}
-            detail = f"{base_url} running={bool(state.get('running'))}"
+            detail = base_url
             if ok:
                 detail += f" version={health.get('model_version', '?')}"
             items.append({"name": f"model:{profile['id']}", "ok": ok, "detail": detail})

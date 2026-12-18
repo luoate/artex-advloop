@@ -32,10 +32,10 @@ LAB_ALIASES = {
 
 
 def test_root_compose_defines_core_services_and_network():
-    """根 compose.yaml 包含 gateway/dashboard/model，网关暴露 8080-8085 并加入 advloop。"""
+    """根 compose.yaml 包含 gateway/dashboard，网关暴露 8080-8086 并加入 advloop。"""
     data = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     assert data["name"] == "advloop"
-    assert set(data["services"]) >= {"gateway", "dashboard", "model"}
+    assert set(data["services"]) == {"gateway", "dashboard"}
     assert data["networks"]["advloop"]["name"] == "advloop"
     subnet = data["networks"]["advloop"]["ipam"]["config"][0]["subnet"]
     assert "172.16.254.0/24" in subnet
@@ -44,7 +44,6 @@ def test_root_compose_defines_core_services_and_network():
     assert any("8080-8086" in str(port) for port in gateway["ports"])
     assert "advloop" in gateway["networks"]
     assert "advloop" in data["services"]["dashboard"]["networks"]
-    assert data["services"]["model"]["profiles"] == ["model"]
 
 
 def test_all_labs_join_advloop_network_with_alias():
@@ -86,13 +85,13 @@ def test_gateway_definitions_select_compose_service_names(monkeypatch):
 
 
 def test_multi_build_child_env_sets_upstreams():
-    """gateway.multi 为每个端口注入专属 GATEWAY_UPSTREAMS/GATEWAY_DEFAULT_UPSTREAM。"""
+    """gateway.multi 为每个端口注入专属 GATEWAY_UPSTREAMS/GATEWAY_DEFAULT_UPSTREAM 并保留父环境。"""
     definition = COMPOSE_GATEWAYS[2]
-    env = multi.build_child_env({"GATEWAY_DETECTOR": "rules"}, definition)
+    env = multi.build_child_env({"GATEWAY_RECORD": "custom.jsonl", "OTHER": "1"}, definition)
     assert env["GATEWAY_UPSTREAMS"] == definition[2]
     assert env["GATEWAY_DEFAULT_UPSTREAM"] == definition[3]
-    assert env["GATEWAY_DETECTOR"] == "rules"
-    assert env["GATEWAY_RECORD"] == "dataset/raw/requests.jsonl"
+    assert env["GATEWAY_RECORD"] == "custom.jsonl"
+    assert env["OTHER"] == "1"
 
 
 def test_docker_runner_ensure_network_creates_only_when_missing():

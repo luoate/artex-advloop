@@ -43,7 +43,6 @@ SMOKE_DETECTOR = {
     "mode": "observe",
     "threshold": 0.5,
     "model_id": "",
-    "model_timeout_s": None,
 }
 
 # 无代理 opener：与项目其他本地请求一致，避免系统代理接管 127.0.0.1。
@@ -273,7 +272,7 @@ def smoke(root: Path = ROOT, *, keep: bool = False, skip_build: bool = False,
         return 1
 
 
-def release(root: Path = ROOT, *, pull: bool = False, with_model: bool = False,
+def release(root: Path = ROOT, *, pull: bool = False,
             skip_smoke: bool = False, keep: bool = False, log=print) -> int:
     """发布准备：生成 .env、构建镜像并执行冒烟测试，返回进程退出码。"""
     root = Path(root).resolve()
@@ -296,13 +295,6 @@ def release(root: Path = ROOT, *, pull: bool = False, with_model: bool = False,
         build_args.extend(["gateway", "dashboard"])
         log("构建核心镜像（gateway/dashboard）...")
         docker.compose(root, build_args, timeout=1800)
-        if with_model:
-            model_args = ["--profile", "model", "build"]
-            if pull:
-                model_args.append("--pull")
-            model_args.append("model")
-            log("构建可选模型镜像（profile: model）...")
-            docker.compose(root, model_args, timeout=3600)
     except Exception as exc:  # noqa: BLE001
         log(f"镜像构建失败：{exc}")
         return 1

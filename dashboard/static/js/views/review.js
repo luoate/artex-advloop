@@ -572,10 +572,9 @@ function renderDetail(row) {
     step.append(el("span", name), el("strong", value));
     return step;
   }));
-  // 详情元信息列表：按相同顺序生成 <dt>/<dd> 对；inherited 表示轮次来自归档文件归属而非行内字段。
+  // 详情元信息列表：按相同顺序生成 <dt>/<dd> 对。
   const detailRows = [
     ...pair("所属轮次", campaignId),
-    ...pair("归属依据", row.inherited ? "所属归档文件" : "行内轮次一致"),
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
     ...pair("独立标签", labelOf(row)),
     ...pair("标注来源", source ? [source, row.label_version].filter(Boolean).join(" · ") : "未提供有效来源与版本"),
