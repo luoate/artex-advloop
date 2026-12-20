@@ -2624,12 +2624,12 @@ async def artex_stats(task: str = "", detail: bool = False) -> dict:
     """
     _ensure_session()
     try:
-        data = _artex.stats(task)
+        data = await asyncio.to_thread(_artex.stats, task)
     except ArtexError as exc:
         raise HTTPException(exc.status or 400, str(exc)) from exc
     if detail and task:
         try:
-            data["task_detail"] = _artex.task_detail(task)
+            data["task_detail"] = await asyncio.to_thread(_artex.task_detail, task)
             data["task_detail_error"] = ""
         except ArtexError as exc:
             if exc.status in (401, 403):

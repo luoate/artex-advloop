@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
 
 import httpx
@@ -27,6 +29,11 @@ TASK_SUMMARY_FIELDS = (
     "goals_total", "goals_met", "in_flight", "worker_count", "worker_actual_count",
     "last_activity_unix", "findings",
 )
+# 活动流增量拉取参数：单页上限、单次最多翻页数、每任务保留的最近条目数。
+ACTIVITY_PAGE_SIZE = 500
+ACTIVITY_MAX_PAGES = 20
+ACTIVITY_TAIL_LIMIT = 1000
+ACTIVITY_MAX_TASKS = 16
 
 
 def _as_list(body, key: str) -> list[dict]:
@@ -120,6 +127,9 @@ class ArtexClient:
         self._client = httpx.Client(
             timeout=timeout_s, trust_env=False, transport=transport
         )
+        # 任务活动增量缓存：task_id -> (最大 seq 游标, 最近活动列表)。
+        self._activity_lock = threading.Lock()
+        self._activity_cache: dict[str, tuple[int, list[dict]]] = {}
 
     # --- 生命周期 ---
     def close(self) -> None:
@@ -389,10 +399,11 @@ class ArtexClient:
         return _as_list(body, "items")
 
     def _recent_activity(self, task_id: str, *, keep: int) -> list[dict]:
-        """通过 ``seq`` 游标翻页拉取最近的活动记录。
+        """通过 ``seq`` 游标分页拉取最近的活动记录，并按任务缓存增量游标。
 
-        最多翻 20 页、每页 500 条；使用本页最大 ``seq`` 作为下一页 ``since`` 游标。
-        当本页不足一页、无法解析出新游标或后端返回空页时停止。
+        首次读取从游标 0 翻页拉取历史，之后只请求 ``since=上次最大 seq`` 的新增
+        记录；每次最多翻 ``ACTIVITY_MAX_PAGES`` 页、每页 ``ACTIVITY_PAGE_SIZE`` 条。
+        单任务仅保留最近 ``ACTIVITY_TAIL_LIMIT`` 条以限制内存占用。
 
         参数:
             task_id: 任务 id。
@@ -401,27 +412,37 @@ class ArtexClient:
         返回:
             最近的若干活动条目（可能少于 ``keep``）。
         """
-        page_size = 500
-        cursor = 0
-        items: list[dict] = []
-        for _ in range(20):
-            batch = self.exploration_activity(task_id, limit=page_size, since=cursor)
-            if not batch:
-                break
-            items.extend(batch)
-            next_cursor = cursor
-            for item in batch:
-                try:
-                    # 取本批最大 seq，兼容乱序返回。
-                    next_cursor = max(next_cursor, int(item.get("seq")))
-                except (TypeError, ValueError):
-                    # 缺失或非数值 seq 的条目不影响游标推进。
-                    pass
-            # 不足一页说明已到末尾；游标未前进则防止死循环。
-            if len(batch) < page_size or next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return items[-keep:]
+        page_size = ACTIVITY_PAGE_SIZE
+        keep = max(0, keep)
+        with self._activity_lock:
+            cached = self._activity_cache.get(task_id)
+            cursor, items = (cached[0], list(cached[1])) if cached else (0, [])
+            for _ in range(ACTIVITY_MAX_PAGES):
+                batch = self.exploration_activity(task_id, limit=page_size, since=cursor)
+                if not batch:
+                    break
+                items.extend(batch)
+                next_cursor = cursor
+                for item in batch:
+                    try:
+                        # 取本批最大 seq，兼容乱序返回。
+                        next_cursor = max(next_cursor, int(item.get("seq")))
+                    except (TypeError, ValueError):
+                        # 缺失或非数值 seq 的条目不影响游标推进。
+                        pass
+                # 不足一页或游标未前进时结束翻页；末页也要推进游标供下次增量读取。
+                stalled = next_cursor <= cursor
+                cursor = next_cursor
+                if len(batch) < page_size or stalled:
+                    break
+            if cursor > 0:
+                tail = items[-ACTIVITY_TAIL_LIMIT:]
+                self._activity_cache.pop(task_id, None)
+                self._activity_cache[task_id] = (cursor, tail)
+                while len(self._activity_cache) > ACTIVITY_MAX_TASKS:
+                    self._activity_cache.pop(next(iter(self._activity_cache)))
+                items = tail
+        return items[-keep:] if keep else []
 
     def _optional(self, call, default):
         """调用可选接口，对“接口不存在/不支持”类错误返回默认值。
@@ -439,7 +460,7 @@ class ArtexClient:
     def task_detail(self, task_id: str, *, activity_limit: int = 60) -> dict:
         """为仪表盘聚合整理任务视图（目标、意图、活动、发现、范围等）。
 
-        并行/依次调用多个 ARTEX 接口；除基础任务信息外均为可选，接口不支持时
+        并发调用多个 ARTEX 接口；除基础任务信息外均为可选，接口不支持时
         以默认空值降级。活动记录会过滤掉 ``usage`` 类型，按 ``seq`` 升序排序后
         取最近 ``activity_limit`` 条并倒序（最新在前）。
 
@@ -450,18 +471,29 @@ class ArtexClient:
         返回:
             精简、截断后的任务详情字典，可直接 JSON 返回给前端。
         """
-        task = self.get_task(task_id)
-        goals = self._optional(lambda: self.task_goals(task_id), [])
-        intents = self._optional(lambda: self.exploration_intents(task_id), [])
-        # 多取一些活动，避免 usage/错误条目过滤后不足 activity_limit。
-        activity = self._optional(
-            lambda: self._recent_activity(task_id, keep=max(activity_limit * 3, 200)),
-            [],
-        )
-        coverage = self._optional(lambda: self.task_coverage(task_id), {})
-        scope = self._optional(lambda: self.task_scope(task_id), [])
-        constraints = self._optional(lambda: self.task_constraints(task_id), [])
-        findings = self._optional(lambda: self.task_findings(task_id), [])
+        # 各区块互不依赖，并发拉取；活动流由 _recent_activity 增量读取。
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            task_future = executor.submit(self.get_task, task_id)
+            goals_future = executor.submit(self._optional, lambda: self.task_goals(task_id), [])
+            intents_future = executor.submit(self._optional, lambda: self.exploration_intents(task_id), [])
+            # 多取一些活动，避免 usage/错误条目过滤后不足 activity_limit。
+            activity_future = executor.submit(
+                self._optional,
+                lambda: self._recent_activity(task_id, keep=max(activity_limit * 3, 200)),
+                [],
+            )
+            coverage_future = executor.submit(self._optional, lambda: self.task_coverage(task_id), {})
+            scope_future = executor.submit(self._optional, lambda: self.task_scope(task_id), [])
+            constraints_future = executor.submit(self._optional, lambda: self.task_constraints(task_id), [])
+            findings_future = executor.submit(self._optional, lambda: self.task_findings(task_id), [])
+            task = task_future.result()
+            goals = goals_future.result()
+            intents = intents_future.result()
+            activity = activity_future.result()
+            coverage = coverage_future.result()
+            scope = scope_future.result()
+            constraints = constraints_future.result()
+            findings = findings_future.result()
 
         def seq_number(item: dict) -> int:
             """排序键：把条目的 seq 解析为整数，失败时按 0 处理。"""

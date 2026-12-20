@@ -7,10 +7,12 @@
 #   5. wait_terminal 的轮询结束条件（done 状态、用户停止事件触发 pause）；
 #   6. 添加人工目标（add_goal）的请求路径与载荷格式；
 #   7. task_detail 对任务活动与各个区块的裁剪/摘要逻辑；
-#   8. _recent_activity 基于 seq 游标的翻页与截断逻辑。
+#   8. _recent_activity 基于 seq 游标的翻页、增量缓存与截断逻辑；
+#   9. task_detail 并发拉取各区块。
 from __future__ import annotations
 
 import json
+import threading
 
 import httpx
 
@@ -316,3 +318,82 @@ def test_recent_activity_paginates_with_cursor(monkeypatch):
     assert calls == [(500, 0), (500, 500)]
     assert len(recent) == 10
     assert recent[-1]["seq"] == "501"
+
+    # 第二次调用只从上次最大 seq=501 增量拉取，不再重扫历史
+    def incremental(task_id, *, limit=80, since=0):
+        calls.append((limit, since))
+        if since == 501:
+            return [{"seq": "502", "kind": "result"}, {"seq": "503", "kind": "text"}]
+        return []
+
+    monkeypatch.setattr(client, "exploration_activity", incremental)
+    recent = client._recent_activity("1", keep=10)
+    assert calls == [(500, 0), (500, 500), (500, 501)]
+    assert [item["seq"] for item in recent[-2:]] == ["502", "503"]
+    assert len(recent) == 10
+
+    # 没有新活动时游标保持不变，返回最近结果
+    recent = client._recent_activity("1", keep=10)
+    assert calls[-1] == (500, 503)
+    assert [item["seq"] for item in recent[-2:]] == ["502", "503"]
+
+
+def test_task_detail_reuses_incremental_activity_cursor(monkeypatch):
+    """测试重复调用 task_detail 时活动流只增量拉取新增记录。
+
+    构造：Mock 返回空对象，其余接口均视为空/可选；活动接口按 since 依次返回
+    seq=1、seq=2，之后为空。
+    预期：第一次从 since=0 拉取，后续分别只带 since=1、since=2；活动流向前
+    累积并保持按 seq 倒序返回。
+    """
+    client = _client(lambda request: httpx.Response(200, json={}))
+    client._token = "tok"
+    calls = []
+
+    def fake_activity(task_id, *, limit=80, since=0):
+        calls.append(since)
+        if since == 0:
+            return [{"seq": "1", "kind": "text", "summary": "a"}]
+        if since == 1:
+            return [{"seq": "2", "kind": "text", "summary": "b"}]
+        return []
+
+    monkeypatch.setattr(client, "exploration_activity", fake_activity)
+    first = client.task_detail("13")
+    second = client.task_detail("13")
+    third = client.task_detail("13")
+    assert calls == [0, 1, 2]
+    assert [item["seq"] for item in first["activity"]] == ["1"]
+    assert [item["seq"] for item in second["activity"]] == ["2", "1"]
+    assert [item["seq"] for item in third["activity"]] == ["2", "1"]
+
+
+def test_task_detail_fetches_sections_concurrently(monkeypatch):
+    """测试 task_detail 并发拉取任务基础信息与各可选区块。
+
+    构造：各接口替身都在 8 方 Barrier 上等待；串行实现会超时失败。
+    预期：全部接口几乎同时进入等待并成功返回聚合结果。
+    """
+    client = _client(lambda request: httpx.Response(200, json={}))
+    barrier = threading.Barrier(8, timeout=2)
+    values = {
+        "get_task": {"id": "13", "status": "running"},
+        "task_goals": [{"id": "1", "state": "open", "text": "goal"}],
+        "exploration_intents": [],
+        "_recent_activity": [{"seq": "1", "kind": "result", "summary": "ok"}],
+        "task_coverage": {"pct": 0.5},
+        "task_scope": [],
+        "task_constraints": [],
+        "task_findings": [],
+    }
+    for name, value in values.items():
+        def call(*args, _value=value, **kwargs):
+            barrier.wait()
+            return _value
+        monkeypatch.setattr(client, name, call)
+
+    detail = client.task_detail("13")
+    assert detail["task"]["status"] == "running"
+    assert detail["goals"][0]["text"] == "goal"
+    assert detail["activity"][0]["seq"] == "1"
+    assert detail["coverage"]["pct"] == 0.5
