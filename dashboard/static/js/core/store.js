@@ -102,14 +102,15 @@ async function readIndex() {
  * 副作用：更新 data、environmentError；首次失败且无数据时尝试 readIndex()；最后 emit()。
  * @returns {Promise<object|null>} 请求完成后的 data 快照（即使失败也返回已有 data 或 null）。
  */
-async function readState() {
+async function readState(force = false) {
   // 并发去重：已有全量请求在途时直接复用其 Promise。
   if (fullPending) return fullPending;
   // 记录请求发起时的实时版本号，用于返回时检测期间是否有实时更新。
   const revisionAtStart = liveRevision;
   fullPending = (async () => {
     try {
-      const result = await api("/api/state?include_samples=false", { signal: AbortSignal.timeout(20000) });
+      const query = force ? "include_samples=false&force=1" : "include_samples=false";
+      const result = await api("/api/state?" + query, { signal: AbortSignal.timeout(20000) });
       // 基本结构校验：campaigns 必须是数组，否则视为响应不完整并进入错误流程。
       if (!Array.isArray(result.campaigns)) throw new Error("状态格式不完整");
       if (liveRevision !== revisionAtStart && data) {
@@ -191,7 +192,7 @@ async function readLiveState() {
  * @returns {Promise<object|null>} 最新状态快照。
  */
 export async function refresh() {
-  await Promise.all([readState(), readLiveState()]);
+  await Promise.all([readState(true), readLiveState()]);
   return data;
 }
 

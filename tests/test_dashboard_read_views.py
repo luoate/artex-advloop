@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -271,32 +272,72 @@ def test_truth_provider_reads_each_labs_own_general_log(tmp_path, monkeypatch):
     assert overridden.log_path == str(tmp_path / "custom/general.log")
 
 
-def test_state_caches_gateway_health_briefly(monkeypatch):
-    """测试 /api/state 复用短 TTL 网关健康缓存，过期后重新探测。"""
+def test_state_returns_stale_gateway_health_while_refreshing(monkeypatch):
+    """测试 /api/state 在网关健康缓存过期时立即返回旧值并后台刷新。"""
     server._clear_gateway_state_cache()
+    entered = threading.Event()
+    release = threading.Event()
     calls = []
 
     def fake_gateway(url=server.GATEWAY_URL):
         calls.append(url)
-        return {"ok": True, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {}}
+        if len(calls) == 1:
+            return {"ok": True, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {}}
+        entered.set()
+        release.wait(2.0)
+        return {"ok": False, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {}}
 
     monkeypatch.setattr(server, "_gateway_state", fake_gateway)
     monkeypatch.setattr(server, "_ensure_session", lambda: None)
     monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=False, auth_status=lambda: {"initialized": True}))
     monkeypatch.setattr(server, "_campaign_index", lambda: ({}, []))
-    monkeypatch.setattr(server.lab_registry, "list_catalog", lambda: [{"lab_id": "alpha"}])
+    monkeypatch.setattr(server.lab_registry, "list_catalog", lambda **_: [{"lab_id": "alpha"}])
     monkeypatch.setattr(server.manager, "running", lambda: False)
     monkeypatch.setattr(server, "ARTEX_TARGET", "127.0.0.1")
     try:
         first = server.state(include_samples=False)
         second = server.state(include_samples=False)
-        assert first["gateway"] == second["gateway"] == {
-            "ok": True, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {},
-        }
+        assert first["gateway"]["ok"] is True and second["gateway"]["ok"] is True
         assert calls == [server.GATEWAY_URL]
         monkeypatch.setattr(server, "_GATEWAY_HEALTH_TTL", 0.0)
-        server.state(include_samples=False)
+        started = time.perf_counter()
+        stale = server.state(include_samples=False)
+        assert time.perf_counter() - started < 0.5
+        assert stale["gateway"]["ok"] is True
+        assert entered.wait(1.0)
         assert len(calls) == 2
+        release.set()
+        monkeypatch.setattr(server, "_GATEWAY_HEALTH_TTL", 60.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if server.state(include_samples=False)["gateway"]["ok"] is False:
+                break
+            time.sleep(0.01)
+        assert server.state(include_samples=False)["gateway"]["ok"] is False
+        assert len(calls) == 2
+    finally:
+        server._clear_gateway_state_cache()
+
+
+def test_cached_gateway_state_force_bypasses_cache(monkeypatch):
+    """测试强制刷新会同步探测并更新缓存。"""
+    server._clear_gateway_state_cache()
+    values = iter([{"ok": True}, {"ok": False}])
+    calls = []
+
+    def fake_gateway(url=server.GATEWAY_URL):
+        calls.append(url)
+        return next(values)
+
+    monkeypatch.setattr(server, "_gateway_state", fake_gateway)
+    monkeypatch.setattr(server, "_GATEWAY_HEALTH_TTL", 60.0)
+    try:
+        assert server._cached_gateway_state() == {"ok": True}
+        assert server._cached_gateway_state() == {"ok": True}
+        assert calls == [server.GATEWAY_URL]
+        assert server._cached_gateway_state(force=True) == {"ok": False}
+        assert server._cached_gateway_state() == {"ok": False}
+        assert calls == [server.GATEWAY_URL, server.GATEWAY_URL]
     finally:
         server._clear_gateway_state_cache()
 
@@ -306,7 +347,7 @@ def test_state_health_probes_catalog_and_gateway_concurrently(monkeypatch):
     barrier = threading.Barrier(2)
     server._clear_gateway_state_cache()
 
-    def fake_catalog():
+    def fake_catalog(force=False):
         barrier.wait(timeout=2.0)
         return [{"lab_id": "alpha"}]
 

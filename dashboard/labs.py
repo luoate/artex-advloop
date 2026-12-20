@@ -42,15 +42,21 @@ CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
 LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n" if os.name == "nt" else "")
 # 本机未监听端口在 Windows 上连接拒绝会等待约 2 秒，限制本地连接超时以快速返回。
 LOCAL_CONNECT_TIMEOUT = 0.1
-# 目录健康探测结果的短 TTL 缓存（秒），避免高频轮询重复探测所有靶场。
+# 目录健康探测结果的 TTL（秒）；过期后在返回旧结果的同时后台异步刷新。
+# 启停、重置、重载目录会主动失效缓存；手动刷新可传 force 强制同步探测。
 HEALTH_CACHE_TTL = 2.0
 _health_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_health_refreshing: set[tuple[str, str]] = set()
+_health_cache_generation = 0
 _health_cache_lock = threading.Lock()
 
 
 def _invalidate_health_cache(lab_id: str | None = None) -> None:
-    """清空全部或指定靶场的目录健康缓存。"""
+    """清空全部或指定靶场的目录健康缓存，并丢弃在途的后台刷新结果。"""
+    global _health_cache_generation
     with _health_cache_lock:
+        _health_cache_generation += 1
+        _health_refreshing.clear()
         if lab_id is None:
             _health_cache.clear()
         else:
@@ -191,50 +197,112 @@ CATALOG: dict[str, LabSpec] = {}
 reload()
 
 
-def _catalog_health(specs: dict[str, LabSpec]) -> dict[str, dict]:
-    """并发探测目录靶场健康状态，并复用 HEALTH_CACHE_TTL 内的缓存结果。"""
-    now = time.monotonic()
+def _probe_catalog_health(specs: dict[str, LabSpec]) -> dict[str, dict]:
+    """并发探测一批靶场的健康状态。"""
+    if not specs:
+        return {}
     health_by_id: dict[str, dict] = {}
-    missing: dict[str, LabSpec] = {}
-    with _health_cache_lock:
-        for lab_id, spec in specs.items():
-            cached = _health_cache.get((lab_id, spec.health_url))
-            if cached and now - cached[0] < HEALTH_CACHE_TTL:
-                health_by_id[lab_id] = dict(cached[1])
-            else:
-                missing[lab_id] = spec
-    if not missing:
-        return health_by_id
-    with ThreadPoolExecutor(max_workers=max(1, len(missing))) as executor:
+    with ThreadPoolExecutor(max_workers=max(1, len(specs))) as executor:
         futures = {
             lab_id: executor.submit(health, spec, 1.0)
-            for lab_id, spec in missing.items()
+            for lab_id, spec in specs.items()
         }
         for lab_id, future in futures.items():
             try:
                 health_by_id[lab_id] = future.result()
             except Exception:
                 health_by_id[lab_id] = {"ok": False, "status": 0}
-    finished = time.monotonic()
-    with _health_cache_lock:
-        for lab_id, spec in missing.items():
-            _health_cache[(lab_id, spec.health_url)] = (finished, dict(health_by_id[lab_id]))
     return health_by_id
 
 
-def list_catalog() -> list[dict]:
+def _schedule_health_refresh(specs: dict[str, LabSpec], generation: int) -> None:
+    """后台异步刷新过期靶场健康缓存；目录失效后丢弃旧结果。"""
+    keys = [(lab_id, spec.health_url) for lab_id, spec in specs.items()]
+
+    def refresh() -> None:
+        try:
+            results = _probe_catalog_health(specs)
+            with _health_cache_lock:
+                if generation == _health_cache_generation:
+                    finished = time.monotonic()
+                    for lab_id, spec in specs.items():
+                        _health_cache[(lab_id, spec.health_url)] = (finished, dict(results[lab_id]))
+        finally:
+            with _health_cache_lock:
+                if generation == _health_cache_generation:
+                    for key in keys:
+                        _health_refreshing.discard(key)
+
+    try:
+        threading.Thread(target=refresh, name="lab-health-refresh", daemon=True).start()
+    except RuntimeError:
+        with _health_cache_lock:
+            if generation == _health_cache_generation:
+                for key in keys:
+                    _health_refreshing.discard(key)
+
+
+def _catalog_health(specs: dict[str, LabSpec], *, force: bool = False) -> dict[str, dict]:
+    """获取目录靶场健康状态：缓存命中立即返回，过期则后台刷新，缺失则同步探测。"""
+    global _health_cache_generation
+    if force:
+        with _health_cache_lock:
+            # 强制探测开启新代际，丢弃在途的旧后台刷新结果，避免覆盖最新探测。
+            _health_cache_generation += 1
+            _health_refreshing.clear()
+            generation = _health_cache_generation
+        results = _probe_catalog_health(specs)
+        with _health_cache_lock:
+            if generation == _health_cache_generation:
+                finished = time.monotonic()
+                for lab_id, spec in specs.items():
+                    _health_cache[(lab_id, spec.health_url)] = (finished, dict(results[lab_id]))
+        return results
+
+    now = time.monotonic()
+    health_by_id: dict[str, dict] = {}
+    missing: dict[str, LabSpec] = {}
+    stale: dict[str, LabSpec] = {}
+    with _health_cache_lock:
+        generation = _health_cache_generation
+        for lab_id, spec in specs.items():
+            key = (lab_id, spec.health_url)
+            cached = _health_cache.get(key)
+            if cached is None:
+                missing[lab_id] = spec
+                continue
+            # 有缓存就立即返回，避免轮询等待慢探测；过期后后台异步更新。
+            health_by_id[lab_id] = dict(cached[1])
+            if now - cached[0] >= HEALTH_CACHE_TTL and key not in _health_refreshing:
+                _health_refreshing.add(key)
+                stale[lab_id] = spec
+    if missing:
+        results = _probe_catalog_health(missing)
+        health_by_id.update(results)
+        with _health_cache_lock:
+            if generation == _health_cache_generation:
+                finished = time.monotonic()
+                for lab_id, spec in missing.items():
+                    _health_cache[(lab_id, spec.health_url)] = (finished, dict(results[lab_id]))
+    if stale:
+        _schedule_health_refresh(stale, generation)
+    return health_by_id
+
+
+def list_catalog(*, force: bool = False) -> list[dict]:
     """返回目录中全部靶场条目，附带当前健康状态与可执行操作标记。
 
-    对状态为 integrated 且配置了 health_url 的靶场并发做健康探测（每个超时
-    1 秒，本机连接超时 0.1 秒），短 TTL 内复用缓存结果；探测异常统一视为
-    ``{"ok": False, "status": 0}``。返回每个条目包含 state_of 字段，以及
-    catalog_status、can_run（有启停命令）、can_reset、语言/框架/数据库/场景等元数据。
+    对状态为 integrated 且配置了 health_url 的靶场并发做健康探测。缓存未命中时
+    同步探测；已有缓存直接返回，超过 HEALTH_CACHE_TTL 后由后台线程异步刷新。
+    ``force=True`` 时跳过缓存同步探测。探测异常统一视为 ``{"ok": False, "status": 0}``。
+    返回每个条目包含 state_of 字段，以及 catalog_status、can_run（有启停命令）、
+    can_reset、语言/框架/数据库/场景等元数据。
     """
     probe_specs = {
         lab_id: spec for lab_id, spec in CATALOG.items()
         if spec.status == "integrated" and spec.health_url
     }
-    health_by_id = _catalog_health(probe_specs)
+    health_by_id = _catalog_health(probe_specs, force=force)
 
     output = []
     for lab_id, spec in CATALOG.items():

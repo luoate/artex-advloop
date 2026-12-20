@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import time
 
 import pytest
@@ -156,25 +157,104 @@ def test_list_catalog_health_cache_reuses_and_invalidates(isolated, monkeypatch)
     assert probes == ["alpha"] * 5
 
 
-def test_list_catalog_health_cache_expires(isolated, monkeypatch):
-    """缓存 TTL 为 0 时每次目录读取都会重新探测。"""
+def _write_alpha_catalog(isolated):
     isolated.write_text(json.dumps({
         "version": 1,
         "labs": {
             "alpha": {
                 "name": "Alpha", "status": "integrated",
                 "health_url": "http://lab.invalid/health",
-                "start_cmd": "start-alpha", "stop_cmd": "stop-alpha",
+                "start_cmd": "start-alpha", "stop_cmd": "stop-alpha", "reset_cmd": "reset-alpha",
             },
         },
     }), encoding="utf-8")
     labs.reload()
+
+
+def test_list_catalog_returns_stale_while_refreshing(isolated, monkeypatch):
+    """缓存过期时立即返回旧状态，并在后台异步刷新且合并重复刷新。"""
+    _write_alpha_catalog(isolated)
+    entered = threading.Event()
+    release = threading.Event()
     calls = []
-    monkeypatch.setattr(
-        labs, "health",
-        lambda spec, timeout_s=3.0: calls.append(spec.lab_id) or {"ok": False, "status": 0},
-    )
+
+    def fake_health(spec, timeout_s=3.0):
+        calls.append(spec.lab_id)
+        if len(calls) == 1:
+            return {"ok": True, "status": 200}
+        entered.set()
+        release.wait(2.0)
+        return {"ok": False, "status": 0}
+
+    monkeypatch.setattr(labs, "health", fake_health)
     monkeypatch.setattr(labs, "HEALTH_CACHE_TTL", 0.0)
-    labs.list_catalog()
-    labs.list_catalog()
+    assert labs.list_catalog()[0]["running"] is True
+    started = time.perf_counter()
+    assert labs.list_catalog()[0]["running"] is True
+    assert time.perf_counter() - started < 0.5
+    assert entered.wait(1.0)
+    # 刷新进行中再次读取不应重复启动探测，仍返回旧值。
+    assert labs.list_catalog()[0]["running"] is True
+    assert len(calls) == 2
+    release.set()
+    monkeypatch.setattr(labs, "HEALTH_CACHE_TTL", 60.0)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if labs.list_catalog()[0]["running"] is False:
+            break
+        time.sleep(0.01)
+    assert labs.list_catalog()[0]["running"] is False
+    assert len(calls) == 2
+
+
+def test_list_catalog_force_bypasses_cache(isolated, monkeypatch):
+    """force=True 时跳过缓存同步探测，并用最新结果更新缓存。"""
+    _write_alpha_catalog(isolated)
+    calls = []
+    running = {"value": False}
+
+    def fake_health(spec, timeout_s=3.0):
+        calls.append(spec.lab_id)
+        return {"ok": running["value"], "status": 200 if running["value"] else 0}
+
+    monkeypatch.setattr(labs, "health", fake_health)
+    monkeypatch.setattr(labs, "HEALTH_CACHE_TTL", 60.0)
+    assert labs.list_catalog()[0]["running"] is False
+    assert labs.list_catalog()[0]["running"] is False
+    assert calls == ["alpha"]
+    running["value"] = True
+    assert labs.list_catalog(force=True)[0]["running"] is True
     assert calls == ["alpha", "alpha"]
+    assert labs.list_catalog()[0]["running"] is True
+    assert calls == ["alpha", "alpha"]
+
+
+def test_invalidation_discards_inflight_health_refresh(isolated, monkeypatch):
+    """缓存失效后，在途的后台刷新结果不得写回旧缓存。"""
+    _write_alpha_catalog(isolated)
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    def fake_health(spec, timeout_s=3.0):
+        calls.append(spec.lab_id)
+        if len(calls) == 1:
+            return {"ok": True, "status": 200}
+        entered.set()
+        release.wait(2.0)
+        finished.set()
+        return {"ok": False, "status": 0}
+
+    monkeypatch.setattr(labs, "health", fake_health)
+    monkeypatch.setattr(labs, "HEALTH_CACHE_TTL", 0.0)
+    assert labs.list_catalog()[0]["running"] is True
+    assert labs.list_catalog()[0]["running"] is True
+    assert entered.wait(1.0)
+    labs._invalidate_health_cache("alpha")
+    release.set()
+    assert finished.wait(1.0)
+    time.sleep(0.05)
+    with labs._health_cache_lock:
+        assert labs._health_cache == {}
+    assert labs.list_catalog()[0]["running"] is False

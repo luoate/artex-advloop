@@ -782,27 +782,80 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
         return {"ok": False}
 
 
-# 网关健康结果缓存（秒），供 /api/state 轮询复用；配置热更新后主动失效。
+# 网关健康结果缓存（秒）；过期后立即返回旧结果并在后台异步刷新。
+# 配置热更新后主动失效；手动刷新可传 force 强制同步探测。
 _GATEWAY_HEALTH_TTL = 2.0
 _gateway_health_cache: dict[str, tuple[float, dict]] = {}
+_gateway_health_refreshing: set[str] = set()
+_gateway_health_generation = 0
 _gateway_health_lock = threading.Lock()
 
 
 def _clear_gateway_state_cache() -> None:
+    global _gateway_health_generation
     with _gateway_health_lock:
+        _gateway_health_generation += 1
+        _gateway_health_refreshing.clear()
         _gateway_health_cache.clear()
 
 
-def _cached_gateway_state(url: str = GATEWAY_URL) -> dict:
-    """返回短 TTL 缓存的网关健康状态，避免状态轮询重复探测。"""
+def _schedule_gateway_health_refresh(url: str, generation: int) -> None:
+    """后台异步刷新网关健康缓存；缓存失效后丢弃旧结果。"""
+    def refresh() -> None:
+        try:
+            result = _gateway_state(url)
+            with _gateway_health_lock:
+                if generation == _gateway_health_generation:
+                    _gateway_health_cache[url] = (time.monotonic(), dict(result))
+        except Exception:  # noqa: BLE001 - 后台刷新失败保留旧缓存
+            pass
+        finally:
+            with _gateway_health_lock:
+                if generation == _gateway_health_generation:
+                    _gateway_health_refreshing.discard(url)
+
+    try:
+        threading.Thread(target=refresh, name="gateway-health-refresh", daemon=True).start()
+    except RuntimeError:
+        with _gateway_health_lock:
+            if generation == _gateway_health_generation:
+                _gateway_health_refreshing.discard(url)
+
+
+def _cached_gateway_state(url: str = GATEWAY_URL, *, force: bool = False) -> dict:
+    """返回网关健康状态：缓存命中立即返回，过期后台刷新，缺失同步探测。"""
+    global _gateway_health_generation
+    if force:
+        with _gateway_health_lock:
+            # 强制探测开启新代际，丢弃在途的旧后台刷新结果，避免覆盖最新探测。
+            _gateway_health_generation += 1
+            _gateway_health_refreshing.clear()
+            generation = _gateway_health_generation
+        result = _gateway_state(url)
+        with _gateway_health_lock:
+            if generation == _gateway_health_generation:
+                _gateway_health_cache[url] = (time.monotonic(), dict(result))
+        return result
     now = time.monotonic()
     with _gateway_health_lock:
+        generation = _gateway_health_generation
         cached = _gateway_health_cache.get(url)
-        if cached and now - cached[0] < _GATEWAY_HEALTH_TTL:
-            return dict(cached[1])
+        if cached is not None:
+            stale = now - cached[0] >= _GATEWAY_HEALTH_TTL and url not in _gateway_health_refreshing
+            if stale:
+                _gateway_health_refreshing.add(url)
+            result = dict(cached[1])
+        else:
+            stale = False
+            result = None
+    if result is not None:
+        if stale:
+            _schedule_gateway_health_refresh(url, generation)
+        return result
     result = _gateway_state(url)
     with _gateway_health_lock:
-        _gateway_health_cache[url] = (time.monotonic(), dict(result))
+        if generation == _gateway_health_generation:
+            _gateway_health_cache[url] = (time.monotonic(), dict(result))
     return result
 
 
@@ -919,11 +972,11 @@ def _all_gateway_states() -> dict[str, dict]:
         return dict(zip(GATEWAY_URLS, results))
 
 
-def _state_health() -> tuple[list[dict], dict]:
+def _state_health(*, force: bool = False) -> tuple[list[dict], dict]:
     """并行获取靶场目录与网关健康状态，避免离线探测串行叠加延迟。"""
     with ThreadPoolExecutor(max_workers=2) as pool:
-        catalog_future = pool.submit(lab_registry.list_catalog)
-        gateway_future = pool.submit(_cached_gateway_state)
+        catalog_future = pool.submit(lab_registry.list_catalog, force=force)
+        gateway_future = pool.submit(_cached_gateway_state, force=force)
         return catalog_future.result(), gateway_future.result()
 
 
@@ -1961,12 +2014,13 @@ def review_index() -> dict:
 
 
 @app.get("/api/state")
-def state(include_samples: bool = True) -> dict:
+def state(include_samples: bool = True, force: bool = False) -> dict:
     """控制台主状态聚合接口：返回 ARTEX、靶场、网关、实验与样本的当前快照。
 
     会先尝试自动登录 ARTEX；ARTEX 不可达时 auth 中带 error 并标记 reachable=False；
     LLM 状态在已连接时实时拉取并刷新缓存，否则直接返回本地缓存。
     include_samples=True 时附带当前实验最新最多 60 条样本摘要。
+    靶场与网关健康状态优先返回缓存，过期后异步刷新；force=True 时强制同步探测。
     同时返回目标地址映射（各靶场网关与 ARTEX 可达地址、profile 路径），供前端
     展示与表单默认值使用。
     """
@@ -1979,8 +2033,8 @@ def state(include_samples: bool = True) -> dict:
 
     campaign, campaigns = _campaign_index()
     samples = _samples_for(campaign.get("campaign_id", "")) if include_samples and campaign else []
-    # 并行探测靶场目录与网关状态，探测结果在短 TTL 内复用。
-    lab_catalog, gateway_state = _state_health()
+    # 并行获取靶场目录与网关状态；缓存过期时立即返回旧值并后台刷新。
+    lab_catalog, gateway_state = _state_health(force=force)
 
     return {
         "artex": {
@@ -2629,9 +2683,9 @@ def remote_labs_snapshot() -> dict:
 
 
 @app.get("/api/labs/catalog")
-def lab_catalog() -> list[dict]:
-    """返回靶场目录及其实时状态。"""
-    return lab_registry.list_catalog()
+def lab_catalog(force: bool = False) -> list[dict]:
+    """返回靶场目录及其实时状态；force=True 时强制同步探测。"""
+    return lab_registry.list_catalog(force=force)
 
 
 @app.post("/api/labs/{lab_id}/start")
