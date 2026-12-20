@@ -12,6 +12,7 @@
 #      并能从 ERROR 后的 STATEMENT 行捕获注入语句。
 from __future__ import annotations
 
+import groundtruth.collector as collector
 from groundtruth.collector import GeneralLogProvider, endpoint_key
 from gateway.config import GatewayConfig
 
@@ -139,6 +140,91 @@ def test_log_parse_is_cached_until_the_file_changes(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
+def test_general_log_provider_incrementally_parses_and_keeps_continuation_timestamp(tmp_path, monkeypatch):
+    """Appended log chunks should parse only new lines while preserving timestamp and grouping state."""
+    log = tmp_path / "general.log"
+    first = (
+        "261211 22:06:09\t    43 Query\tSET @gt_req='r-one'\n"
+        "\t\t    43 Query\tSELECT 1\n"
+    )
+    log.write_text(first, encoding="utf-8")
+    chunks = []
+    real = collector.parse_general_log
+
+    def recording(lines):
+        lines = list(lines)
+        chunks.append(lines)
+        return real(lines)
+
+    monkeypatch.setattr(collector, "parse_general_log", recording)
+    provider = GeneralLogProvider(str(log))
+    provider.refresh()
+    assert len(chunks) == 1 and len(chunks[0]) == 2
+    assert [s.sql for s in provider._load()["r-one"]] == ["SELECT 1"]
+
+    # 第二块以 MariaDB 续行开头，应继承第一块的时间戳，并继续归入同一请求。
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\t\t    43 Query\tSELECT 2\n"
+            "261211 22:06:10\t    44 Query\tSET @gt_req='r-two'\n"
+            "\t\t    44 Query\tSELECT 3\n"
+        )
+    provider.refresh()
+    assert len(chunks) == 2 and len(chunks[1]) == 3
+    grouped = provider._load()
+    assert [s.sql for s in grouped["r-one"]] == ["SELECT 1", "SELECT 2"]
+    assert grouped["r-one"][-1].timestamp == "261211 22:06:09"
+    assert [s.sql for s in grouped["r-two"]] == ["SELECT 3"]
+    assert grouped["r-two"][0].timestamp == "261211 22:06:10"
+
+
+def test_general_log_provider_waits_for_complete_lines(tmp_path):
+    """A partially written trailing line should be ignored until its newline arrives."""
+    log = tmp_path / "general.log"
+    log.write_text("261211 22:06:09\t    43 Query\tSET @gt_req='r-one'\n", encoding="utf-8")
+    provider = GeneralLogProvider(str(log))
+    provider.settle()
+
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("\t\t    43 Query\tSELECT 1")
+    provider.refresh()
+    assert provider.peek_sql("r-one") == []
+
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+    provider.refresh()
+    assert provider.peek_sql("r-one") == ["SELECT 1"]
+
+
+def test_general_log_provider_resets_on_rewrite_and_truncation(tmp_path):
+    """Same-size in-place rewrites and truncations should rebuild the parsed cache."""
+    log = tmp_path / "general.log"
+    original = (
+        "261211 22:06:09\t    43 Query\tSET @gt_req='r-aaaa'\n"
+        "261211 22:06:09\t    43 Query\tSELECT 1\n"
+    )
+    log.write_text(original, encoding="utf-8")
+    provider = GeneralLogProvider(str(log))
+    provider.refresh()
+    assert set(provider._load()) == {"r-aaaa"}
+
+    # 同长度原地改写：尾部校验发现变化后从头重建，旧请求不应残留。
+    log.write_text(original.replace("r-aaaa", "r-bbbb"), encoding="utf-8")
+    provider.refresh()
+    grouped = provider._load()
+    assert set(grouped) == {"r-bbbb"}
+    assert [s.sql for s in grouped["r-bbbb"]] == ["SELECT 1"]
+
+    # 截断为空后再追加新内容。
+    log.write_text("", encoding="utf-8")
+    provider.refresh()
+    assert provider._load() == {}
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("261211 22:06:11\t    44 Query\tSET @gt_req='r-cccc'\n")
+    provider.refresh()
+    assert set(provider._load()) == {"r-cccc"}
+
+
 # 三行 JSONL 查询日志：基线、注入、普通值查询各一条
 JSONL_LOG = (
     '{"request_id": "r-base", "sql": "SELECT id FROM Products WHERE name = \'apple\'", "timestamp": "t1"}\n'
@@ -190,6 +276,33 @@ def test_jsonl_provider_settles_and_ignores_malformed_lines(tmp_path):
     assert provider.peek_sql("missing") == []
 
 
+def test_jsonl_provider_incrementally_appends_and_handles_rewrite(tmp_path):
+    """JSONL provider should append new rows incrementally and reset after truncation/rewrite."""
+    from groundtruth.collector import JsonlQueryLogProvider
+
+    log = tmp_path / "queries.jsonl"
+    log.write_text(
+        '{"request_id": "r-1", "sql": "SELECT 1", "timestamp": "t1"}\n'
+        '{"request_id": "r-1", "sql": "SELECT 2", "timestamp": "t2"}\n',
+        encoding="utf-8",
+    )
+    provider = JsonlQueryLogProvider(str(log))
+    assert provider.peek_sql("r-1", timeout_s=0) == ["SELECT 1", "SELECT 2"]
+
+    # 半行 JSON 在换行补齐前不参与解析。
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write('{"request_id": "r-2", "sql": "SELECT 3"')
+    assert provider.peek_sql("r-2", timeout_s=0) == []
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(', "timestamp": "t3"}\n')
+    assert provider.peek_sql("r-2", timeout_s=0) == ["SELECT 3"]
+
+    # 日志被截断并重写后，旧请求不应保留。
+    log.write_text('{"request_id": "r-3", "sql": "SELECT 4"}\n', encoding="utf-8")
+    assert provider.peek_sql("r-3", timeout_s=0) == ["SELECT 4"]
+    assert provider.peek_sql("r-1", timeout_s=0) == []
+
+
 # 模拟 PostgreSQL 日志：通过 application_name 字段关联 request_id；
 # 最后一条 psql 会话的语句不应被当作请求记录，错误请求通过 STATEMENT 行捕获 SQL。
 POSTGRES_LOG = """\
@@ -228,3 +341,16 @@ def test_postgres_provider_maps_application_name_and_error_statements(tmp_path):
 
     error = provider.verdict("r-err", key=key)
     assert error.success and "query_struct_diff" in error.evidence
+
+    # 追加新请求行后只解析新增部分，旧请求的语句不重复、不丢失。
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "2026-12-14 21:40:02.000 CST [173600] r-late LOG:  "
+            "execute <unnamed>: select * from users where username = 'jane' limit 1\n"
+        )
+    assert provider.peek_sql("r-base") == [
+        "select * from users where username = 'rick' limit 1"
+    ]
+    assert provider.peek_sql("r-late") == [
+        "select * from users where username = 'jane' limit 1"
+    ]

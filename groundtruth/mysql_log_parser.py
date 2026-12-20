@@ -109,6 +109,32 @@ def extract_request_marker(sql: str) -> str | None:
     return match.group("request_id") if match else None
 
 
+def apply_grouping(
+    grouped: dict[str, list[Statement]],
+    current: dict[str, str],
+    statements: list[Statement],
+) -> None:
+    """把一批按时间顺序排列的语句增量归入已有分组与线程归属状态。
+
+    参数:
+        grouped: 累积的 ``{request_id: [Statement, ...]}`` 映射，原地更新。
+        current: 各线程当前生效的 request_id 映射，原地更新。
+        statements: 本次新解析出的语句列表。
+    """
+    for statement in statements:
+        marker = extract_request_marker(statement.sql)
+        if marker is not None:
+            # 遇到新的标记：切换该线程当前归属，并确保该请求在结果中有条目。
+            current[statement.thread_id] = marker
+            grouped.setdefault(marker, [])
+            continue
+        request_id = current.get(statement.thread_id)
+        if request_id is None:
+            # 该线程还没设置过标记，属于连接准备阶段的语句，丢弃。
+            continue
+        grouped.setdefault(request_id, []).append(statement)
+
+
 def group_by_request(statements: list[Statement]) -> dict[str, list[Statement]]:
     """按连接上的请求标记把语句归属到各 request_id。
 
@@ -125,20 +151,7 @@ def group_by_request(statements: list[Statement]) -> dict[str, list[Statement]]:
     grouped: dict[str, list[Statement]] = {}
     # 每个线程当前生效的 request_id。
     current: dict[str, str] = {}
-
-    for statement in statements:
-        marker = extract_request_marker(statement.sql)
-        if marker is not None:
-            # 遇到新的标记：切换该线程当前归属，并确保该请求在结果中有条目。
-            current[statement.thread_id] = marker
-            grouped.setdefault(marker, [])
-            continue
-        request_id = current.get(statement.thread_id)
-        if request_id is None:
-            # 该线程还没设置过标记，属于连接准备阶段的语句，丢弃。
-            continue
-        grouped.setdefault(request_id, []).append(statement)
-
+    apply_grouping(grouped, current, statements)
     return grouped
 
 

@@ -30,8 +30,8 @@ from typing import Literal, Protocol
 from gateway.normalize import decode_body_text
 from groundtruth.mysql_log_parser import (
     Statement,
+    apply_grouping,
     data_statements,
-    group_by_request,
     parse_general_log,
 )
 from groundtruth.query_diff import first_difference, normalize_sql
@@ -366,6 +366,65 @@ def _parse_ts(value: str):
     return None
 
 
+# 校验文件尾部时回看的字节数，用于发现同长度原地改写。
+_LOG_TAIL_BYTES = 256
+
+
+class _LogCursor:
+    """追踪只追加文本日志的已解析字节位置。
+
+    每次读取只返回新增的完整行；文件被截断、替换或尾部内容发生变化时重置
+    到文件开头重新解析。末尾尚未写完（缺少换行）的行留到下次读取。
+    """
+
+    __slots__ = ("dev", "ino", "scanned", "tail")
+
+    def __init__(self):
+        self.dev = -1
+        self.ino = -1
+        self.scanned = 0
+        self.tail = b""
+
+    def reset(self) -> None:
+        self.dev = -1
+        self.ino = -1
+        self.scanned = 0
+        self.tail = b""
+
+    def collect(self, path: str, stat: os.stat_result) -> tuple[list[str], bool] | None:
+        """读取新增完整行，返回 ``(lines, reset)``；文件不可读时返回 None。"""
+        reset = (
+            self.dev != stat.st_dev
+            or self.ino != stat.st_ino
+            or stat.st_size < self.scanned
+        )
+        try:
+            with open(path, "rb") as handle:
+                if not reset and self.scanned and self.tail:
+                    handle.seek(self.scanned - len(self.tail))
+                    if handle.read(len(self.tail)) != self.tail:
+                        reset = True
+                if reset:
+                    self.reset()
+                lines: list[str] = []
+                if stat.st_size > self.scanned:
+                    handle.seek(self.scanned)
+                    while True:
+                        line = handle.readline()
+                        if not line or not line.endswith(b"\n"):
+                            break
+                        self.scanned += len(line)
+                        lines.append(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+                    if self.scanned:
+                        start = max(0, self.scanned - _LOG_TAIL_BYTES)
+                        handle.seek(start)
+                        self.tail = handle.read(self.scanned - start)
+                self.dev, self.ino = stat.st_dev, stat.st_ino
+                return lines, reset
+        except OSError:
+            return None
+
+
 class GeneralLogProvider:
     """读取 MySQL general log 并按请求返回真值判定。
 
@@ -400,12 +459,21 @@ class GeneralLogProvider:
             with open(baseline_path, "r", encoding="utf-8") as handle:
                 self._baselines = json.load(handle)
         # general log 会增长到数 MB；每次轮询都重新解析会使整体评估退化为二次复杂度。
-        # 因此以文件 mtime 和大小作为缓存键缓存解析结果。
-        self._cache_key: tuple[int, int] | None = None
+        # 记录已解析的字节位置，文件追加时只增量解析新增行。
         self._cache: dict[str, list[Statement]] = {}
+        self._current: dict[str, str] = {}
+        self._last_ts = ""
+        self._cursor = _LogCursor()
         # 流量停止后置为 True，使缺失请求可以立刻得出“不存在”的结论，
         # 而不必等到整个轮询超时结束。
         self.settled = False
+
+    def _reset_log_cache(self) -> None:
+        """清空增量缓存与解析状态。"""
+        self._cache = {}
+        self._current = {}
+        self._last_ts = ""
+        self._cursor.reset()
 
     def refresh(self) -> None:
         """强制重新加载日志（若文件未变化则命中缓存）。"""
@@ -552,7 +620,7 @@ class GeneralLogProvider:
             time.sleep(0.2)
 
     def _load(self) -> dict[str, list[Statement]]:
-        """返回按 request_id 归组的日志语句，带基于文件元信息的缓存。
+        """返回按 request_id 归组的日志语句，增量解析新增的完整行。
 
         返回:
             ``{request_id: [Statement, ...]}`` 字典；日志不存在或不可读时为空字典。
@@ -560,16 +628,29 @@ class GeneralLogProvider:
         try:
             stat = os.stat(self.log_path)
         except OSError:
+            self._reset_log_cache()
             return {}
-        # 以修改时间（纳秒）和文件大小共同作为缓存键，文件追加或轮转都会失效。
-        key = (stat.st_mtime_ns, stat.st_size)
-        if key == self._cache_key:
-            return self._cache
-        with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
-            # errors="replace" 容忍日志中的非法字节，避免整次解析失败。
-            parsed = group_by_request(parse_general_log(handle))
-        self._cache_key, self._cache = key, parsed
-        return parsed
+        collected = self._cursor.collect(self.log_path, stat)
+        if collected is None:
+            return {}
+        lines, reset = collected
+        if reset:
+            self._cache = {}
+            self._current = {}
+            self._last_ts = ""
+        if lines:
+            # errors="replace" 已在读取行时处理，保留非法字节不中断解析。
+            statements = parse_general_log(lines)
+            if self._last_ts:
+                # 分块解析时块首的 MariaDB 续行会丢失上一块的时间戳，需要补回。
+                for statement in statements:
+                    if statement.timestamp:
+                        break
+                    statement.timestamp = self._last_ts
+            if statements:
+                self._last_ts = statements[-1].timestamp or self._last_ts
+                apply_grouping(self._cache, self._current, statements)
+        return self._cache
 
 
 class ResponseOnlyProvider:
@@ -677,7 +758,7 @@ class JsonlQueryLogProvider(GeneralLogProvider):
     """
 
     def _load(self) -> dict[str, list[Statement]]:
-        """解析 JSONL 日志并按 request_id 归组，带文件元信息缓存。
+        """解析 JSONL 日志并按 request_id 归组，仅增量解析新增行。
 
         返回:
             ``{request_id: [Statement, ...]}``；文件不存在或读取失败时为空字典。
@@ -685,42 +766,40 @@ class JsonlQueryLogProvider(GeneralLogProvider):
         try:
             stat = os.stat(self.log_path)
         except OSError:
+            self._reset_log_cache()
             return {}
-        key = (stat.st_mtime_ns, stat.st_size)
-        if key == self._cache_key:
-            return self._cache
-        parsed: dict[str, list[Statement]] = {}
-        try:
-            with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        # 单行 JSON 损坏时跳过，不影响其余日志。
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    request_id = row.get("request_id")
-                    sql = row.get("sql")
-                    if not isinstance(request_id, str) or not request_id.strip():
-                        continue
-                    if not isinstance(sql, str) or not sql.strip():
-                        continue
-                    parsed.setdefault(request_id, []).append(
-                        Statement(
-                            timestamp=str(row.get("timestamp") or ""),
-                            thread_id=request_id,
-                            command="Query",
-                            sql=sql,
-                        )
-                    )
-        except OSError:
+        collected = self._cursor.collect(self.log_path, stat)
+        if collected is None:
             return {}
-        self._cache_key, self._cache = key, parsed
-        return parsed
+        lines, reset = collected
+        if reset:
+            self._cache = {}
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                # 单行 JSON 损坏时跳过，不影响其余日志。
+                continue
+            if not isinstance(row, dict):
+                continue
+            request_id = row.get("request_id")
+            sql = row.get("sql")
+            if not isinstance(request_id, str) or not request_id.strip():
+                continue
+            if not isinstance(sql, str) or not sql.strip():
+                continue
+            self._cache.setdefault(request_id, []).append(
+                Statement(
+                    timestamp=str(row.get("timestamp") or ""),
+                    thread_id=request_id,
+                    command="Query",
+                    sql=sql,
+                )
+            )
+        return self._cache
 
 
 # PostgreSQL stderr 日志，配置 log_line_prefix 为 '%m [%p] %a ' 且
@@ -748,7 +827,7 @@ class PostgresLogProvider(GeneralLogProvider):
         """解析 PostgreSQL 日志，按 application_name（请求 id）归组。
 
         仅保留 application_name 以 ``r-`` 开头的行（即网关注入的请求 id），
-        以过滤数据库自身的后台语句。
+        以过滤数据库自身的后台语句；仅增量解析新增行。
 
         返回:
             ``{request_id: [Statement, ...]}``；文件不可读时为空字典。
@@ -756,45 +835,43 @@ class PostgresLogProvider(GeneralLogProvider):
         try:
             stat = os.stat(self.log_path)
         except OSError:
+            self._reset_log_cache()
             return {}
-        key = (stat.st_mtime_ns, stat.st_size)
-        if key == self._cache_key:
-            return self._cache
-        parsed: dict[str, list[Statement]] = {}
-        try:
-            with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
-                for raw in handle:
-                    line = raw.rstrip("\r\n")
-                    match = POSTGRES_LINE_RE.match(line)
-                    if not match:
-                        # 非日志主体行（如续行的语句详情）忽略。
-                        continue
-                    app = match.group("app") or ""
-                    if not app.startswith("r-"):
-                        # 只认网关请求 id 形式的 application_name。
-                        continue
-                    level = match.group("level")
-                    rest = match.group("rest")
-                    sql = ""
-                    if level == "LOG":
-                        # 成功语句："LOG:  execute <unnamed>: SQL"
-                        sql_match = POSTGRES_SQL_RE.match(rest)
-                        if sql_match:
-                            sql = sql_match.group("sql")
-                    elif level == "STATEMENT":
-                        # 失败语句的上下文中会单独输出 "STATEMENT:  SQL"
-                        sql = rest
-                    if not sql.strip():
-                        continue
-                    parsed.setdefault(app, []).append(
-                        Statement(
-                            timestamp=match.group("ts"),
-                            thread_id=app,
-                            command="Query",
-                            sql=sql,
-                        )
-                    )
-        except OSError:
+        collected = self._cursor.collect(self.log_path, stat)
+        if collected is None:
             return {}
-        self._cache_key, self._cache = key, parsed
-        return parsed
+        lines, reset = collected
+        if reset:
+            self._cache = {}
+        for raw in lines:
+            line = raw.rstrip("\r\n")
+            match = POSTGRES_LINE_RE.match(line)
+            if not match:
+                # 非日志主体行（如续行的语句详情）忽略。
+                continue
+            app = match.group("app") or ""
+            if not app.startswith("r-"):
+                # 只认网关请求 id 形式的 application_name。
+                continue
+            level = match.group("level")
+            rest = match.group("rest")
+            sql = ""
+            if level == "LOG":
+                # 成功语句："LOG:  execute <unnamed>: SQL"
+                sql_match = POSTGRES_SQL_RE.match(rest)
+                if sql_match:
+                    sql = sql_match.group("sql")
+            elif level == "STATEMENT":
+                # 失败语句的上下文中会单独输出 "STATEMENT:  SQL"
+                sql = rest
+            if not sql.strip():
+                continue
+            self._cache.setdefault(app, []).append(
+                Statement(
+                    timestamp=match.group("ts"),
+                    thread_id=app,
+                    command="Query",
+                    sql=sql,
+                )
+            )
+        return self._cache
