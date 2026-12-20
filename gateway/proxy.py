@@ -187,6 +187,16 @@ def _record(entry: dict) -> None:
                 fallback.write(line)
 
 
+def _marker_for_gateway(marker: dict, gateway_lab: str) -> dict:
+    """仅保留属于本网关靶场的活动实验标记，防止跨网关/跨轮次归属污染。"""
+    if not gateway_lab or not marker.get("campaign_id"):
+        return marker
+    marker_lab = marker.get("lab_id") or ""
+    if gateway_lab == "remote":
+        return marker if marker_lab.startswith("vulfocus:") else {"campaign_id": "", "lab_id": ""}
+    return marker if marker_lab == gateway_lab else {"campaign_id": "", "lab_id": ""}
+
+
 def _record_request(req: Request, body: bytes) -> dict:
     """构造待记录的请求信息字典（检测结果和响应由调用方后续补充）。
 
@@ -198,10 +208,11 @@ def _record_request(req: Request, body: bytes) -> dict:
         包含请求元数据、查询参数、全小写请求头、Base64 编码请求体、
         客户端 IP 与当前运行模式的字典。
     """
+    marker = _marker_for_gateway(_active_marker(), state["config"].lab_id)
     return {
         "request_id": req.state.request_id,
-        "campaign_id": req.headers.get("x-campaign-id", "") or _active_marker()["campaign_id"],
-        "lab_id": req.headers.get("x-lab-id", "") or _active_marker()["lab_id"],
+        "campaign_id": req.headers.get("x-campaign-id", "") or marker["campaign_id"],
+        "lab_id": req.headers.get("x-lab-id", "") or marker["lab_id"],
         "timestamp": req.state.started_at,
         "method": req.method,
         "url": str(req.url),
@@ -305,6 +316,7 @@ async def health() -> dict:
         "model_timeout_s": timeout,
         "model_error": state.get("model_error", ""),
         "hot_reload": state.get("runtime") is not None,
+        "lab_id": config.lab_id,
         "upstreams": config.upstreams,
     }
 
@@ -408,7 +420,8 @@ async def proxy(path: str, request: Request) -> Response:
         )
     except httpx.HTTPError as exc:
         # 上游不可达/超时时返回 502 并落盘错误记录，避免 500 堆栈与无记录可查。
-        message = f"上游请求失败: {exc}"
+        detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        message = f"上游请求失败: {detail}"
         record["error"] = message
         _record(record)
         return JSONResponse({"error": message}, status_code=502)

@@ -23,6 +23,7 @@ artex/config.json
 labs/**/data/
 !labs/juice-shop/app/data/
 !labs/juice-shop/app/build/data/
+labs/dvna/session*.json
 labs/dvwa/session-*.json
 labs/bwapp/session.json
 labs/bwapp/session-*.json

@@ -121,6 +121,7 @@ def _gateway_env(root: Path, settings: dict, item: tuple[int, str, str, str]) ->
         "GATEWAY_UPSTREAMS": upstreams,
         "GATEWAY_DEFAULT_UPSTREAM": default_upstream,
         "GATEWAY_RECORD": os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
+        "GATEWAY_LAB_ID": lab,
     })
     if lab == REMOTE_GATEWAY_LABEL:
         env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE

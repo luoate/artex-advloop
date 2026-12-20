@@ -53,6 +53,7 @@ from dashboard.export import export_jsonl, export_samples, live_sample_detail, s
 from dashboard.read_views import evaluation_reports, recent_samples, sample_summary
 from gateway.normalize import normalize_request
 from groundtruth.collector import (
+    CompositeLogProvider,
     GeneralLogProvider,
     JsonlQueryLogProvider,
     PostgresLogProvider,
@@ -462,6 +463,13 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
         # PostgreSQL 通过 application_name = request id 记录每条语句。
         return PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
     truth_log = os.getenv("GT_LOG_PATH") or profile.get("truth_log") or GT_LOG
+    if lab_id == "bwapp":
+        # bWAPP 同时运行 MariaDB 页面与 SQLite 页面，后者由 GtPDO 写独立 JSONL 日志。
+        return CompositeLogProvider(
+            str(ROOT / truth_log),
+            jsonl_log_paths=[str(ROOT / "labs/bwapp/gt/sqlite.jsonl")],
+            baseline_path=baseline_file,
+        )
     return GeneralLogProvider(str(ROOT / truth_log), baseline_path=baseline_file)
 
 
@@ -500,9 +508,12 @@ def _goal_path(goal: str) -> str:
     what ARTEX attacks. The goal is free text, so this is a best-effort hint.）
     """
     text = goal or ""
-    # 按字典序遍历保证同一目标文本总是得到确定的基线路由（例如多课程目标优先 /Less-1/）。
-    for route in sorted(KNOWN_ROUTES):
-        if route.lower() in text.lower():
+    lowered = text.lower()
+    # 按长度降序匹配最长路由，避免 /rest/user/login 被 /login 截断；
+    # 同长度按字典序保证结果确定且可复现。
+    for route in sorted(KNOWN_ROUTES, key=lambda item: (-len(item), item)):
+        pattern = re.escape(route.lower()) + r"(?![A-Za-z0-9_.-])"
+        if re.search(pattern, lowered):
             return route
     match = LESSON_ROUTE_RE.search(text)
     if not match:
@@ -2646,30 +2657,46 @@ async def artex_stats(task: str = "", detail: bool = False) -> dict:
 async def artex_test_llm(request: Request) -> dict:
     """测试一组 LLM 参数（或已保存的 profile_id）在 ARTEX 侧能否连通调用。
 
-    若传入 profile_id 且请求未提供 proxy，则从该已保存配置中读取 proxy 补全；
+    传入 profile_id 时先从已保存配置读取 provider/model/base_url/proxy 等字段，
+    仅用请求中显式提供的非空值覆盖；profile 不存在返回 404；
     profile_id 非数字时返回 400 配置编号无效；ARTEX 错误透传状态码。
     """
     _ensure_session()
     body = await request.json()
-    provider = body.get("provider") or "anthropic"
     try:
         profile_id = body.get("profile_id")
         profile_id = int(profile_id) if profile_id not in (None, "") else None
-        proxy = body.get("proxy") or ""
-        if profile_id is not None and not proxy:
+        profile: dict = {}
+        if profile_id is not None:
             profile = next((item for item in _artex.list_llm_profiles()
                             if str(item.get("id")) == str(profile_id)), None)
-            proxy = (profile or {}).get("proxy") or ""
+            if profile is None:
+                raise HTTPException(404, "LLM 配置不存在，请重新读取配置列表")
+
+        def pick(key: str, profile_key: str | None = None) -> str:
+            value = body.get(key)
+            if value not in (None, ""):
+                return str(value)
+            return str(profile.get(profile_key or key) or "")
+
+        provider = pick("provider", "provider") or str(profile.get("format") or "") or "anthropic"
+        model = pick("model")
+        base_url = pick("base_url")
+        proxy = pick("proxy")
+        reasoning_effort = pick("reasoning_effort")
+        thinking_type = pick("thinking_type")
         return _artex.test_llm(
             provider=provider,
-            model=body.get("model") or "",
-            base_url=normalize_base_url(provider, body.get("base_url") or ""),
-            api_key=body.get("api_key") or "",
+            model=model,
+            base_url=normalize_base_url(provider, base_url),
+            api_key=str(body.get("api_key") or ""),
             proxy=proxy,
-            reasoning_effort=body.get("reasoning_effort") or "",
-            thinking_type=body.get("thinking_type") or "",
+            reasoning_effort=reasoning_effort,
+            thinking_type=thinking_type,
             profile_id=profile_id,
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(400, "配置编号无效") from exc
     except ArtexError as exc:
@@ -2690,13 +2717,17 @@ def lab_catalog(force: bool = False) -> list[dict]:
 
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
-    """手动启动指定靶场。"""
+    """手动启动指定靶场（实验运行期间禁止操作，避免干扰进行中的实验）。"""
+    if manager.running():
+        raise HTTPException(409, "实验运行中不能启动靶场；请先停止或等本轮结束")
     return lab_registry.start(lab_id)
 
 
 @app.post("/api/labs/{lab_id}/stop")
 def lab_stop(lab_id: str) -> dict:
-    """手动停止指定靶场。"""
+    """手动停止指定靶场（实验运行期间禁止操作，避免中断进行中的实验）。"""
+    if manager.running():
+        raise HTTPException(409, "实验运行中不能停止靶场；请先停止或等本轮结束")
     return lab_registry.stop(lab_id)
 
 
@@ -2812,7 +2843,7 @@ async def start_campaign(request: Request) -> dict:
         # 远程 Vulfocus 环境：只支持真实攻击，基线与真值走响应特征，不依赖本地 general log。
         if mode != "live":
             raise HTTPException(400, "远程靶场仅支持真实攻击模式")
-        snapshot = remote_labs.snapshot()
+        snapshot = await asyncio.to_thread(remote_labs.snapshot)
         if not snapshot.get("configured"):
             raise HTTPException(400, "未配置远程靶场服务地址（VULFOCUS_URL）")
         if not snapshot.get("ok"):
@@ -2995,6 +3026,7 @@ async def start_campaign(request: Request) -> dict:
                     record_path=str(ROOT / GATEWAY_RECORD),
                     baseline_specs=baselines,
                     session_headers=session_headers,
+                    stop_event=manager.stop_event,
                 )
             finally:
                 _stop_lab_after_campaign(campaign_state, lab_id)

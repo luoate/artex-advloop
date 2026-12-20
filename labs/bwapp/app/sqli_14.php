@@ -133,7 +133,7 @@ function sqli($data)
 
         $title = $_REQUEST["title"];
 
-        $db = new PDO("sqlite:".$db_sqlite);
+        $db = new GtPDO("sqlite:".$db_sqlite);
 
         $sql = "SELECT * FROM movies WHERE title = '" . sqli($title) . "' COLLATE NOCASE";
 

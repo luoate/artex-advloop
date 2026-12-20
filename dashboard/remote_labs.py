@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import copy
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
@@ -20,6 +22,11 @@ import httpx
 
 # 远程靶场 lab_id 前缀：vulfocus:<环境ID>
 PREFIX = "vulfocus:"
+
+# 快照缓存 TTL（秒）与并发锁：避免远程服务慢/不可达时每次请求都重复等待网络超时。
+SNAPSHOT_TTL_SECONDS = 15.0
+_snapshot_lock = threading.Lock()
+_snapshot_cache: dict[tuple, tuple[float, dict]] = {}
 
 
 class RemoteLabError(RuntimeError):
@@ -107,15 +114,7 @@ def instance_for(item_id: str, status: dict | None = None) -> dict:
     return instance if isinstance(instance, dict) else {}
 
 
-def snapshot() -> dict:
-    """合并目录与运行状态，返回前端“新建实验”弹窗所需的远程靶场列表。
-
-    返回字段：
-    - configured/url/ok/error：服务是否配置、是否可访问及错误信息；
-    - updated_at/max_running/instances/running：远程服务状态与运行中环境 ID 列表；
-    - items：目录条目附加 running/url/waf_port/backend_port/started_at/runnable。
-    """
-    url = base_url()
+def _fetch_snapshot(url: str) -> dict:
     result = {
         "configured": bool(url),
         "url": url,
@@ -170,6 +169,35 @@ def snapshot() -> dict:
         items=items,
     )
     return result
+
+
+def snapshot(*, force: bool = False) -> dict:
+    """合并目录与运行状态，返回前端“新建实验”弹窗所需的远程靶场列表。
+
+    结果按 (服务地址, 抓取函数) 缓存 SNAPSHOT_TTL_SECONDS 秒；缓存过期后重新
+    抓取，若远程服务暂时不可达且存在旧快照则回退旧快照并标记 stale=True。
+    force=True 跳过新鲜缓存强制抓取。
+    """
+    url = base_url()
+    if not url:
+        result = _fetch_snapshot(url)
+        return result
+    key = (url, fetch_catalog, fetch_status)
+    now = time.monotonic()
+    with _snapshot_lock:
+        cached = _snapshot_cache.get(key)
+        if not force and cached and now - cached[0] < SNAPSHOT_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+        result = _fetch_snapshot(url)
+        if result.get("ok"):
+            _snapshot_cache[key] = (time.monotonic(), copy.deepcopy(result))
+            return result
+        if cached:
+            stale = copy.deepcopy(cached[1])
+            stale["stale"] = True
+            stale["error"] = result.get("error") or ""
+            return stale
+        return result
 
 
 def start_instance(item_id: str, timeout: float = 1200.0) -> dict:

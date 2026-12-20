@@ -23,3 +23,48 @@ mysqli_report(MYSQLI_REPORT_OFF);
 // 归属于发起它的网关请求（X-GT-Request-ID）。
 $gtShim = getenv('SQLI_GT_PREPEND') ?: __DIR__ . '/../sqli-labs/gt-prepend.php';
 require_once $gtShim;
+
+// ============================================================================
+// SQLite 页面（sqli_11/12/14.php）真值日志：
+//   PDO SQLite 不经过 MariaDB，无法写入 general log；这里提供一个轻量 PDO 子类，
+//   在 query/exec 前把带 X-GT-Request-ID 的 SQL 追加到 JSONL 文件，dashboard
+//   的 CompositeLogProvider 会把它与 general.log 按请求合并判定。
+// ============================================================================
+if (!function_exists('gt_log_sqlite_query')) {
+    function gt_log_sqlite_query($sql) {
+        $rid = $_SERVER['HTTP_X_GT_REQUEST_ID'] ?? '';
+        if ($rid === '' || !is_string($sql) || trim($sql) === '') {
+            return;
+        }
+        $path = getenv('BWAPP_SQLITE_GT_LOG') ?: '/var/log/bwapp-gt/sqlite.jsonl';
+        $row = array(
+            'request_id' => $rid,
+            'sql' => $sql,
+            'timestamp' => gmdate('Y-m-d H:i:s'),
+        );
+        $line = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($line !== false) {
+            @file_put_contents($path, $line . "\n", FILE_APPEND | LOCK_EX);
+        }
+    }
+}
+
+if (!class_exists('GtPDO', false)) {
+    class GtPDO extends PDO
+    {
+        public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs)
+        {
+            gt_log_sqlite_query($query);
+            if ($fetchMode === null && !$fetchModeArgs) {
+                return parent::query($query);
+            }
+            return parent::query($query, $fetchMode, ...$fetchModeArgs);
+        }
+
+        public function exec(string $statement)
+        {
+            gt_log_sqlite_query($statement);
+            return parent::exec($statement);
+        }
+    }
+}

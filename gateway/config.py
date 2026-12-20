@@ -79,6 +79,8 @@ class GatewayConfig:
         model_profile: 模型检测器选用的模型配置 ID，空串表示使用清单默认模型。
         dynamic_upstream_file: 动态上游 JSON 文件路径；文件存在时其 url 优先于
             静态 upstreams/default_upstream（远程靶场网关使用）。
+        lab_id: 该网关实例对应的靶场标识（GATEWAY_LAB_ID）；用于实时实验期间只给
+            属于本靶场的请求写入活动 campaign 归属，避免跨靶场污染。空串表示未指定。
     """
 
     mode: str = "block"
@@ -89,6 +91,7 @@ class GatewayConfig:
     record_path: str = "dataset/raw/requests.jsonl"
     model_profile: str = ""
     dynamic_upstream_file: str = ""
+    lab_id: str = ""
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "GatewayConfig":
@@ -100,6 +103,7 @@ class GatewayConfig:
             - default_upstream: 仅来自 ``GATEWAY_DEFAULT_UPSTREAM``。
             - record_path: ``GATEWAY_RECORD``，未设置时默认 ``dataset/raw/requests.jsonl``。
             - dynamic_upstream_file: 仅来自 ``GATEWAY_DYNAMIC_UPSTREAM_FILE``（远程靶场网关）。
+            - lab_id: 来自 ``GATEWAY_LAB_ID``（该网关对应的靶场标识）。
 
         参数：
             root: 项目根目录，用于定位 .local/detector.json；None 表示按模块位置推断。
@@ -122,6 +126,7 @@ class GatewayConfig:
             record_path=os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
             model_profile=saved["model_id"],
             dynamic_upstream_file=os.getenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", ""),
+            lab_id=os.getenv("GATEWAY_LAB_ID", "").strip(),
         )
 
     def upstream_for(self, host: str) -> str:

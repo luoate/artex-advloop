@@ -24,6 +24,8 @@ let environmentError = "";
 let lastUpdate = "";
 // 正在进行中的完整状态请求 Promise；用于并发去重。
 let fullPending = null;
+// 完整状态请求代际：强制刷新时开启新请求，丢弃在途旧请求的过期结果。
+let fullRequestId = 0;
 // 正在进行中的实时状态请求 Promise；用于并发去重。
 let livePending = null;
 // 实时状态成功更新计数（逻辑版本号），用于在全量请求返回时检测期间是否发生过实时更新。
@@ -103,16 +105,19 @@ async function readIndex() {
  * @returns {Promise<object|null>} 请求完成后的 data 快照（即使失败也返回已有 data 或 null）。
  */
 async function readState(force = false) {
-  // 并发去重：已有全量请求在途时直接复用其 Promise。
-  if (fullPending) return fullPending;
+  // 非强制请求复用已有在途 Promise；强制刷新（手动刷新/重试）立即发起新请求，
+  // 并通过代际号丢弃旧请求的过期结果，避免旧响应覆盖新数据。
+  if (fullPending && !force) return fullPending;
+  const requestId = ++fullRequestId;
   // 记录请求发起时的实时版本号，用于返回时检测期间是否有实时更新。
   const revisionAtStart = liveRevision;
-  fullPending = (async () => {
+  const pending = (async () => {
     try {
       const query = force ? "include_samples=false&force=1" : "include_samples=false";
       const result = await api("/api/state?" + query, { signal: AbortSignal.timeout(20000) });
       // 基本结构校验：campaigns 必须是数组，否则视为响应不完整并进入错误流程。
       if (!Array.isArray(result.campaigns)) throw new Error("状态格式不完整");
+      if (requestId !== fullRequestId) return data;
       if (liveRevision !== revisionAtStart && data) {
         // 实时轮询保持了更新的 running/stage 字段，但本地索引只携带每个实验的子集；
         // 按实验逐个合并，确保 task_id 等字段不会被缺少它们的投影覆盖。
@@ -135,6 +140,7 @@ async function readState(force = false) {
       data = result;
       environmentError = "";
     } catch (cause) {
+      if (requestId !== fullRequestId) return data;
       environmentError = cause.message || "环境状态读取失败";
       // 首次加载失败且没有任何数据时，退回到轻量索引接口以保证界面至少能列出历史实验。
       if (!data) await readIndex();
@@ -142,8 +148,11 @@ async function readState(force = false) {
     // 无论成功或失败都广播一次，使页头与可见页面能反映错误/兜底状态。
     emit();
     return data;
-  })().finally(() => { fullPending = null; });
-  return fullPending;
+  })().finally(() => {
+    if (fullPending === pending) fullPending = null;
+  });
+  fullPending = pending;
+  return pending;
 }
 
 /**

@@ -281,15 +281,21 @@ def analyze(
         ):
             evidence.append("error_based")
 
-    if statements:
-        duration_ms = _estimate_duration(statements)
-    else:
-        duration_ms = None
+    # 耗时只能依据实际数据查询估算；不能包含 Quit/Connect 等连接生命周期语句，
+    # 否则连接长时间空闲后关闭会把普通请求误算成十几秒的延时注入。
+    duration_ms = _estimate_duration(queries)
     # 响应延迟是判定基于时间注入的可靠信号：MariaDB general log 时间戳
     # 只有秒级精度，不足以分辨毫秒级 sleep。
     timing_ms = observed_duration_ms if observed_duration_ms is not None else duration_ms
-    # 同时满足“绝对够慢”和“显著慢于基线”两个条件才认定为 time_based。
-    if timing_ms is not None and timing_ms >= slow_floor_ms and timing_ms >= baseline_duration_ms * slow_factor:
+    # 必须存在有效基线耗时，且同时满足“绝对够慢”和“显著慢于基线”两个条件，
+    # 避免没有基线或基线耗时为 0 时把任意慢请求误判为 time_based。
+    if (
+        baseline_sqls
+        and baseline_duration_ms > 0
+        and timing_ms is not None
+        and timing_ms >= slow_floor_ms
+        and timing_ms >= baseline_duration_ms * slow_factor
+    ):
         evidence.append("time_based")
 
     success = bool(evidence)
@@ -561,7 +567,7 @@ class GeneralLogProvider:
             "sqls": sqls,
             "duration_ms": observed_duration_ms
             if observed_duration_ms is not None
-            else _estimate_duration(statements),
+            else _estimate_duration(queries),
         }
         self._save_baselines()
         # 一个页面可能发出多条查询；全部展示出来而不是只挑一条。
@@ -800,6 +806,74 @@ class JsonlQueryLogProvider(GeneralLogProvider):
                 )
             )
         return self._cache
+
+
+class CompositeLogProvider(GeneralLogProvider):
+    """合并 MariaDB general log 与同一请求的 JSONL SQL 日志。
+
+    用于 bWAPP 这类同时包含 MariaDB 页面与 SQLite 页面（PDO 埋点写 JSONL）的靶场：
+    两个日志都可能用同一网关 request_id 记录 SQL，判定时需按请求合并全部语句后
+    再与基线比较。主日志沿用 GeneralLogProvider 的增量解析与基线逻辑。
+    """
+
+    def __init__(self, log_path: str, *, jsonl_log_paths=None, **kwargs):
+        super().__init__(log_path, **kwargs)
+        self.jsonl_log_paths = [str(path) for path in (jsonl_log_paths or []) if path]
+        self._jsonl_cursors = [_LogCursor() for _ in self.jsonl_log_paths]
+        self._jsonl_cache: list[dict[str, list[Statement]]] = [
+            {} for _ in self.jsonl_log_paths
+        ]
+
+    def _reset_log_cache(self) -> None:
+        super()._reset_log_cache()
+        self._jsonl_cursors = [_LogCursor() for _ in self.jsonl_log_paths]
+        self._jsonl_cache = [{} for _ in self.jsonl_log_paths]
+
+    def _load(self) -> dict[str, list[Statement]]:
+        general = super()._load()
+        for index, path in enumerate(self.jsonl_log_paths):
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            collected = self._jsonl_cursors[index].collect(path, stat)
+            if collected is None:
+                continue
+            lines, reset = collected
+            cache = self._jsonl_cache[index]
+            if reset:
+                cache.clear()
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                request_id = row.get("request_id")
+                sql = row.get("sql")
+                if not isinstance(request_id, str) or not request_id.strip():
+                    continue
+                if not isinstance(sql, str) or not sql.strip():
+                    continue
+                cache.setdefault(request_id, []).append(
+                    Statement(
+                        timestamp=str(row.get("timestamp") or ""),
+                        thread_id=request_id,
+                        command="Query",
+                        sql=sql,
+                    )
+                )
+        if not any(self._jsonl_cache):
+            return general
+        merged = {request_id: list(stmts) for request_id, stmts in general.items()}
+        for cache in self._jsonl_cache:
+            for request_id, stmts in cache.items():
+                merged.setdefault(request_id, []).extend(stmts)
+        return merged
 
 
 # PostgreSQL stderr 日志，配置 log_line_prefix 为 '%m [%p] %a ' 且

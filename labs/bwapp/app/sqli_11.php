@@ -148,7 +148,7 @@ if(isset($_GET["title"]))
 
     $title = $_GET["title"];
 
-    $db = new PDO("sqlite:".$db_sqlite);
+    $db = new GtPDO("sqlite:".$db_sqlite);
 
     $sql = "SELECT * FROM movies WHERE title LIKE '%" . sqli($title) . "%'";
 

@@ -43,6 +43,7 @@ def build_child_env(base_env: dict[str, str], definition: tuple[int, str, str, s
         "GATEWAY_UPSTREAMS": upstreams,
         "GATEWAY_DEFAULT_UPSTREAM": default_upstream,
         "GATEWAY_RECORD": env.get("GATEWAY_RECORD", "dataset/raw/requests.jsonl"),
+        "GATEWAY_LAB_ID": lab,
     })
     if lab == REMOTE_GATEWAY_LABEL:
         env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE

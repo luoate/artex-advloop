@@ -16,9 +16,15 @@ import sqlparse
 WHITESPACE_RE = re.compile(r"\s+")
 # 匹配单引号或双引号字符串字面量；支持 SQL 中双写引号转义的写法，开启 DOTALL。
 STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", re.S)
-# 匹配独立数字字面量（可带负号和小数部分），前后不能紧邻单词字符或点号，
+# 匹配独立数字字面量（可带负号、小数部分与科学计数法），前后不能紧邻单词字符或点号，
 # 避免误伤标识符中的数字（如 col1）或点号分隔符。
-NUMBER_LITERAL_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])")
+NUMBER_LITERAL_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])")
+# 简单单列 ORDER BY 排序键：列名/数字/科学计数法（如 id、1、1e0）在语义上都只是
+# 指定排序列，归一化到同一个占位符，避免把 sort=1 或 sort=1e0 误判为结构注入；
+# 括号表达式、函数、子查询等复杂排序键不受影响。
+ORDER_BY_KEY_RE = re.compile(
+    r"(?i)(\border\s+by\s+)([A-Za-z_][\w.]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![(\w.])"
+)
 
 
 def normalize_sql(sql: str) -> str:
@@ -27,8 +33,8 @@ def normalize_sql(sql: str) -> str:
     处理步骤：
     1. 用 ``sqlparse`` 去除注释并把关键字转成小写；
     2. 压缩空白并去掉首尾空白和末尾分号；
-    3. 将字符串字面量替换为 ``?str`` 占位符；
-    4. 将数字字面量替换为 ``?num`` 占位符；
+    3. 简化 ORDER BY 的单列排序列（id/1/1e0 视为同一结构）；
+    4. 将字符串与数字字面量统一替换为 ``?lit`` 占位符（兼容 id='1' 与 id=1）；
     5. 再次压缩替换后可能产生的多余空白。
 
     参数:
@@ -39,9 +45,11 @@ def normalize_sql(sql: str) -> str:
     """
     formatted = sqlparse.format(sql, strip_comments=True, keyword_case="lower")
     formatted = WHITESPACE_RE.sub(" ", formatted).strip().rstrip(";")
+    formatted = ORDER_BY_KEY_RE.sub(r"\1?ord", formatted)
     # 先替换字符串再替换数字，避免字符串内部数字被单独替换。
-    formatted = STRING_LITERAL_RE.sub(" ?str ", formatted)
-    formatted = NUMBER_LITERAL_RE.sub(" ?num ", formatted)
+    # 字符串与数字统一使用 ?lit：同一参数以 '1' 或 1 传入不应被视为结构注入。
+    formatted = STRING_LITERAL_RE.sub(" ?lit ", formatted)
+    formatted = NUMBER_LITERAL_RE.sub(" ?lit ", formatted)
     return WHITESPACE_RE.sub(" ", formatted).strip()
 
 

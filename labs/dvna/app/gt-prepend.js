@@ -1,20 +1,30 @@
 // ============================================================================
-// DVNA 真值插桩 preload（简化版，位于应用源码目录 app/）
+// DVNA 真值插桩 preload（通过 `node -r ./gt-prepend.js` 在应用启动前加载）
 // ----------------------------------------------------------------------------
-// 用途：通过 `node -r ./gt-prepend.js` 加载，把网关请求头 X-GT-Request-ID
-// 用 AsyncLocalStorage 贯穿异步调用，并在每次 mysql2 查询前执行
-// SET @gt_req='<id>'，让 MariaDB general log 能将 SQL 归属到网关请求。
-// 说明：本文件是 labs/dvna/gt-prepend.js 的精简版本，不包含 express router 层的
-// 上下文重入钩子；Docker 构建时使用上一级完整版，此处保留用于源码目录内的版本同步与归档。
+// 用途与原理：
+//   1. 把每条 SQL 语句标记上触发它的网关请求，使 MariaDB general log 能按请求
+//      分组（与 SQLi-Labs shim 使用相同约定：SET @gt_req='<id>'）。
+//   2. 不修改 DVNA 源码：请求 ID 取自网关转发的 X-GT-Request-ID 请求头，
+//      用 AsyncLocalStorage 在异步调用链中传递。
+//   3. Sequelize 4 使用 Bluebird 并经由连接池异步获取连接，单纯在 mysql2 查询
+//      时读取 AsyncLocalStorage 可能拿到旧请求上下文。因此在 Sequelize.query
+//      入口把 request_id 写入本次查询 options，并在 MySQL Query.run 执行同步
+//      调用 connection.query/execute 时取出，保证每条 SQL 都用调用方请求标记。
+//   4. Bluebird 的 then 回调也显式恢复注册时的上下文，避免应用 .then 中继续
+//      发起的查询丢上下文或落到上一个请求的 @gt_req 上。
 // ============================================================================
 "use strict";
 
-// 异步上下文存储：保存当前 HTTP 请求的网关请求 ID。
 const { AsyncLocalStorage } = require("async_hooks");
 const store = new AsyncLocalStorage();
+// 当前正在同步执行的 Sequelize Query.run 携带的请求 id。
+let currentQueryRid = "";
 
-// --- 让请求 ID 贯穿请求的每个异步分支 ---
-// 包装 http.Server.emit，在 request 事件时读取 x-gt-request-id 并进入 store.run 上下文。
+function safeRid(value) {
+  return String(value || "").replace(/[^A-Za-z0-9._-]/g, "");
+}
+
+// --- 让请求 ID 贯穿请求的每一个异步分支 ---
 const http = require("http");
 const origEmit = http.Server.prototype.emit;
 http.Server.prototype.emit = function (type, req, res) {
@@ -27,44 +37,149 @@ http.Server.prototype.emit = function (type, req, res) {
   return origEmit.apply(this, arguments);
 };
 
-// --- 在每条 SQL 语句所在的连接上打标记 ---
-// mysql2 按连接排队执行命令，因此先发出的 SET 会排在真实查询之前。
+// AsyncLocalStorage 并不能穿越 express/passport 中间件链的每一次跳转
+// （会话反序列化与 Bluebird 调度会打断上下文），因此需要在每个 router 层重新进入上下文。
+try {
+  const Layer = require("express/lib/router/layer");
+  const origHandle = Layer.prototype.handle_request;
+  Layer.prototype.handle_request = function (req, res, next) {
+    const rid = req && req.headers ? req.headers["x-gt-request-id"] : "";
+    if (rid) {
+      return store.run(rid, () => origHandle.call(this, req, res, next));
+    }
+    return origHandle.call(this, req, res, next);
+  };
+} catch (err) {
+  console.error("[gt] express layer hook failed: " + err.message);
+}
+
+// --- Bluebird then 回调恢复注册时的请求上下文 ---
+function instrumentBluebird(Bluebird) {
+  const proto = Bluebird && Bluebird.prototype;
+  if (!proto || typeof proto.then !== "function" || proto.then.__gtPatched) {
+    return true;
+  }
+  const origThen = proto.then;
+  const wrap = (fn, rid) => {
+    if (typeof fn !== "function" || !rid) return fn;
+    return function wrapped() {
+      return store.run(rid, () => fn.apply(this, arguments));
+    };
+  };
+  const patched = function (onFulfilled, onRejected) {
+    const rid = store.getStore();
+    if (!rid) return origThen.call(this, onFulfilled, onRejected);
+    return origThen.call(this, wrap(onFulfilled, rid), wrap(onRejected, rid));
+  };
+  patched.__gtPatched = true;
+  proto.then = patched;
+  return true;
+}
+
+// --- 在 Sequelize 查询入口记录 request_id，并贯穿到实际连接调用 ---
+function instrumentSequelize(Sequelize) {
+  const proto = Sequelize && Sequelize.prototype;
+  if (!proto || typeof proto.query !== "function" || proto.query.__gtPatched) {
+    return !!proto;
+  }
+  const origQuery = proto.query;
+  const patched = function (sql, options) {
+    const rid = store.getStore();
+    if (rid && options && typeof options === "object") {
+      options = Object.assign({}, options, { __gtRid: rid });
+    } else if (rid && (options === undefined || options === null)) {
+      options = { __gtRid: rid };
+    }
+    return origQuery.call(this, sql, options);
+  };
+  patched.__gtPatched = true;
+  proto.query = patched;
+  return true;
+}
+
+function instrumentQueryClass(Query) {
+  const proto = Query && Query.prototype;
+  if (!proto || typeof proto.run !== "function" || proto.run.__gtPatched) {
+    return !!proto;
+  }
+  const origRun = proto.run;
+  const patched = function (sql, parameters) {
+    const prev = currentQueryRid;
+    currentQueryRid = (this.options && this.options.__gtRid) || store.getStore() || "";
+    try {
+      return origRun.call(this, sql, parameters);
+    } finally {
+      currentQueryRid = prev;
+    }
+  };
+  patched.__gtPatched = true;
+  proto.run = patched;
+  return true;
+}
+
+// --- 在每条 SQL 语句所在的连接上打上请求标记 ---
+// mysql2 对每条连接按命令队列顺序执行；标记 SET 与真实查询同步入队，保证顺序。
 function instrument(mysql2) {
   const Connection = mysql2.Connection || (mysql2.lib && mysql2.lib.Connection);
   if (!Connection || !Connection.prototype) {
     return false;
   }
   const origQuery = Connection.prototype.query;
+  const origExecute = Connection.prototype.execute;
   if (!origQuery || origQuery.__gtPatched) {
     return true;
   }
 
-  // 包装 query：有请求上下文且不是 SET 自身时，清洗 rid 后在真实查询前
-  // 以 fire-and-forget 方式注入 SET @gt_req='<id>'。
-  const patched = function (sql, ...rest) {
-    const rid = store.getStore();
+  function emitMarker(connection, sql) {
     const text = typeof sql === "string" ? sql : sql && sql.sql;
-    if (rid && text && !/^\s*set\s+@gt_req/i.test(text)) {
-      const safe = String(rid).replace(/[^A-Za-z0-9._-]/g, "");
-      // 在同一连接上发出不等待结果的标记；顺序由连接的命令队列保证。
-      origQuery.call(this, "SET @gt_req='" + safe + "'", function () {});
-    }
+    if (!text || /^\s*set\s+@gt_req/i.test(text)) return;
+    const safe = safeRid(currentQueryRid || store.getStore() || "");
+    // 没有归属请求时也清空会话变量，避免连接复用后把 SQL 误归到上一个请求。
+    origQuery.call(connection, "SET @gt_req='" + safe + "'", function () {});
+  }
+
+  const patchedQuery = function (sql, ...rest) {
+    emitMarker(this, sql);
     return origQuery.call(this, sql, ...rest);
   };
-  patched.__gtPatched = true;
-  Connection.prototype.query = patched;
+  patchedQuery.__gtPatched = true;
+  Connection.prototype.query = patchedQuery;
+
+  if (typeof origExecute === "function" && !origExecute.__gtPatched) {
+    const patchedExecute = function (sql, ...rest) {
+      emitMarker(this, sql);
+      return origExecute.call(this, sql, ...rest);
+    };
+    patchedExecute.__gtPatched = true;
+    Connection.prototype.execute = patchedExecute;
+  }
   return true;
 }
 
-// 立即尝试包装 mysql2；若模块尚未加载，则钩住 Module._load 在加载时补做。
 let instrumented = false;
 try {
   instrumented = instrument(require("mysql2"));
 } catch (err) {
   console.error("[gt] mysql2 not loaded yet: " + err.message);
 }
+
+try {
+  instrumentBluebird(require("bluebird"));
+} catch (err) {
+  // Bluebird 不存在时仍由 other hooks 尽力工作。
+}
+try {
+  instrumentSequelize(require("sequelize"));
+} catch (err) {
+  console.error("[gt] sequelize hook failed: " + err.message);
+}
+try {
+  instrumentQueryClass(require("sequelize/lib/dialects/mysql/query"));
+} catch (err) {
+  console.error("[gt] sequelize mysql query hook failed: " + err.message);
+}
+
 if (!instrumented) {
-  // Sequelize 懒加载驱动；作为兜底钩住模块加载时机。
   const Module = require("module");
   const origLoad = Module._load;
   Module._load = function (request) {
@@ -80,4 +195,5 @@ if (!instrumented) {
   };
 }
 
+// 导出 store，便于调试或其他模块在同一异步上下文中读取请求 ID。
 module.exports = { store };

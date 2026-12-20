@@ -64,12 +64,18 @@ services:
       DB_USER: bwapp
       DB_PASSWORD: bwapp
       SQLI_GT_PREPEND: /usr/local/share/sqli-gt-prepend.php
+      BWAPP_SQLITE_GT_LOG: /var/log/bwapp-gt/sqlite.jsonl
     volumes:
       # 挂载 bWAPP 专用 preload、SQLi-Labs 通用 PHP shim 与 PHP ini 片段，
       # 均以只读方式注入，确保每次请求都通过 auto_prepend_file 加载真值逻辑。
       - ./gt-prepend.php:/usr/local/share/bwapp-gt-prepend.php:ro
       - ../sqli-labs/gt-prepend.php:/usr/local/share/sqli-gt-prepend.php:ro
       - ./docker/gt.ini:/usr/local/etc/php/conf.d/99-groundtruth.ini:ro
+      # SQLite 页面使用 GtPDO 记录 SQL；直接挂载修改后的页面，避免旧镜像缺失埋点。
+      - ./app/sqli_11.php:/var/www/html/sqli_11.php:ro
+      - ./app/sqli_12.php:/var/www/html/sqli_12.php:ro
+      - ./app/sqli_14.php:/var/www/html/sqli_14.php:ro
+      - ./gt:/var/log/bwapp-gt
     depends_on:
       # 等待 db 健康后再启动应用，避免首次连接失败。
       db:

@@ -147,7 +147,7 @@ function sqli($data)
             else
             {
 
-                $db = new PDO("sqlite:".$db_sqlite);
+                $db = new GtPDO("sqlite:".$db_sqlite);
 
                 $sql = "SELECT max(id) as id FROM blog;";
 
@@ -170,7 +170,7 @@ function sqli($data)
 	elseif(isset($_POST["entry_delete"]))
 	{
 
-		$db = new PDO("sqlite:".$db_sqlite);
+		$db = new GtPDO("sqlite:".$db_sqlite);
 
                 $sql = "DELETE FROM blog;";
 
@@ -204,7 +204,7 @@ function sqli($data)
 if(!isset($db))
 {
 
-    $db = new PDO("sqlite:".$db_sqlite);
+    $db = new GtPDO("sqlite:".$db_sqlite);
  
 }
 

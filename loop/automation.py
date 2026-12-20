@@ -323,25 +323,67 @@ def _guess_family(value: str) -> str:
     返回：
       union / time / error / stacked / boolean / unknown 之一。
     判定顺序（短路）：
-      1. 同时含 union 与 select -> union；
-      2. 含 sleep( 或 benchmark( -> time；
-      3. 含 extractvalue/updatexml/floor(/count(*) -> error；
-      4. 含分号且含 insert /update /delete /drop 之一 -> stacked；
-      5. 含 " or "/" and "/"1=1"/"'1'='1" -> boolean；
+      1. 含 union -> union（覆盖 UNION SELECT / UNION VALUES 等变体）；
+      2. 含 sleep/benchmark/pg_sleep/waitfor delay -> time；
+      3. 含报错注入函数或数据库函数探测 -> error；
+      4. 含分号且后接 select/insert/update/delete/drop 等语句 -> stacked；
+      5. 含布尔逻辑/比较/算术运算符 -> boolean；
       6. 否则 unknown。
     """
-    lowered = value.lower()
-    if "union" in lowered and "select" in lowered:
+    lowered = (value or "").lower()
+    if "union" in lowered:
         return "union"
-    if "sleep(" in lowered or "benchmark(" in lowered:
+    if re.search(r"\b(?:sleep|benchmark|pg_sleep|waitfor)\s*\(|\bwaitfor\s+delay\b", lowered):
         return "time"
-    if any(token in lowered for token in ("extractvalue", "updatexml", "floor(", "count(*)")):
+    if any(
+        token in lowered
+        for token in (
+            "extractvalue", "updatexml", "floor(", "count(*)", "exp(",
+            "geometrycollection", "multipoint(", "linestring(", "polygon(",
+            "st_", "json_", "gtid_", "master_gtid", "get_lock", "setval",
+            "nextval", "pow(", "inet_aton", "str_to_date", "date_add",
+            "adddate", "timestamp(", "unix_timestamp", "point(", "geomfrom",
+            "cast(", "convert(", "database()", "version()",
+        )
+    ) or re.search(r"\b[a-z_][a-z0-9_]*\s*\(", lowered):
         return "error"
-    if ";" in lowered and any(token in lowered for token in ("insert ", "update ", "delete ", "drop ")):
+    if re.search(
+        r";\s*(?:select|insert|update|delete|drop|alter|truncate|create|replace|call|set|show|with)\b",
+        lowered,
+    ):
         return "stacked"
-    if any(token in lowered for token in (" or ", " and ", "1=1", "'1'='1")):
+    if (
+        any(token in lowered for token in (" or ", " and ", " xor ", "||", "&&", "1=1", "'1'='1", "2>1"))
+        or re.search(r"\b(?:or|and|xor)\b", lowered)
+        or re.search(r"\d\s*(?:=|<>|!=|>|<|\+|-|\*|/|\||&|\^)\s*\d", lowered)
+        or re.fullmatch(r"[\d\s+\-*/%^&|<>!=()]+", value or "")
+    ):
         return "boolean"
     return "unknown"
+
+
+def _suspicion_score(value: str) -> int:
+    """给候选值打一个“像 SQL 注入载荷”的启发式分数，用于无规则命中时挑选 payload。"""
+    text = value or ""
+    lowered = text.lower()
+    score = 0
+    for token, weight in (
+        ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
+        ("pg_sleep(", 5), ("extractvalue", 5), ("updatexml", 5),
+        ("information_schema", 4), ("or 1=1", 6), ("'1'='1", 6),
+        ("--", 2), ("#", 2), ("/*", 2), (";", 2), ("@@", 3),
+        ("database()", 3), ("version()", 3), ("load_file", 4),
+        ("into outfile", 4), ("order by", 2),
+    ):
+        if token in lowered:
+            score += weight
+    if re.search(r"(?i)\b(?:or|and|xor)\b", lowered):
+        score += 3
+    if re.search(r"\d\s*(?:=|<>|!=|>|<|\+|-|\*|/|\||&|\^)\s*\d", lowered):
+        score += 3
+    if any(ch in text for ch in ("'", '"', "(", ")", "=", "|", "+")):
+        score += 1
+    return score
 
 
 def _payload_from_record(record: dict, truth=None) -> dict:
@@ -413,13 +455,18 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     for candidate in candidates:
         # 单候选重打分：先看是否命中 sqli，其次看规则分数。
         result = detector.detect(replace(normalized, candidates=[candidate]))
-        rank = (1 if result.label == "sqli" else 0, round(result.score, 4))
+        # 规则命中与分数相同时，优先更像注入载荷的参数（例如 password 而非 username）。
+        rank = (
+            1 if result.label == "sqli" else 0,
+            round(result.score, 4),
+            _suspicion_score(candidate.decoded),
+        )
         if best is None or rank > best[0]:
             best = (rank, candidate, result)
     if best is None:
         return empty
 
-    (_flagged, _score), candidate, result = best
+    (_flagged, _score, _suspicion), candidate, result = best
     family = classify_family(result.hits) if result.hits else _guess_family(candidate.decoded)
     return {
         "raw": candidate.raw,
@@ -621,10 +668,10 @@ class CampaignRunner:
 
         参数：
           state     : 待运行的 CampaignState；stage/日志/指标等会被原地更新并持久化。
-          timeout_min: ARTEX 任务超时时间（分钟）；wait deadline 额外宽限 60 秒。
+          timeout_min: ARTEX 任务超时时间（分钟）；wait deadline 额外宽限 120 秒。
           stop_event: 可选 threading.Event；置位后 wait_terminal 提前返回并阻止续跑。
         返回：
-          最终的 state（stage 为 done 或 failed，finished_at 已填写）。
+          最终的 state（stage 为 done、failed 或 stopped，finished_at 已填写）。
         流程与状态流转：
           1. stage=baseline：按 baseline_specs 依次调用 capture_baseline 采集正常请求
              的 SQL 形状，结果追加到 state.baselines 并记录日志；
@@ -639,7 +686,9 @@ class CampaignRunner:
              - 更新 records_captured = 当前记录数 - 起始 offset；
              - 每次 tick 保存状态；
           5. 循环 wait_terminal 直到终态：
-             - 若状态为 done、续跑次数未超限、已耗时间 < timeout 的一半且未停止，
+             - 若任务被用户停止或等待超时（stopped_by_user/stopped_by_loop），
+               直接标记 stage=stopped 并跳过评估；
+             - 若状态为 done、续跑次数未超限、已耗时间 < timeout 的 80% 且未停止，
                判定为“过早完成”，追加 continuation goal 让 ARTEX 继续（revive 任务）；
                add_goal 失败则恢复之前状态并退出循环；
              - 否则结束循环；
@@ -654,6 +703,10 @@ class CampaignRunner:
             save_campaign(state)
             state.note("采集基线")
             for spec in self.baseline_specs:
+                if stop_event is not None and stop_event.is_set():
+                    state.stage = "stopped"
+                    state.note("实验在基线采集阶段已停止")
+                    return state
                 result = capture_baseline(
                     self.gateway_url,
                     self.lab_id,
@@ -674,6 +727,10 @@ class CampaignRunner:
                 )
                 state.baselines.append(result)
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
+            if stop_event is not None and stop_event.is_set():
+                state.stage = "stopped"
+                state.note("实验已停止")
+                return state
             save_campaign(state)
 
             # 记录本次运行开始前的行数偏移与字节大小，评估时只取新增记录，
@@ -741,8 +798,8 @@ class CampaignRunner:
                 )
                 save_campaign(state)
 
-            # deadline 在任务超时基础上多给 60 秒宽限，覆盖网络与 ARTEX 收尾延迟。
-            deadline = time.monotonic() + timeout_min * 60 + 60
+            # deadline 在任务超时基础上多给 120 秒宽限，覆盖网络与 ARTEX 收尾延迟。
+            deadline = time.monotonic() + timeout_min * 60 + 120
             extensions = 0
             while True:
                 final = self.artex.wait_terminal(
@@ -753,12 +810,19 @@ class CampaignRunner:
                     stop_event=stop_event,
                 )
                 state.task_status = final.get("status", "")
+                if state.task_status in ("stopped_by_user", "stopped_by_loop"):
+                    state.stage = "stopped"
+                    if state.task_status == "stopped_by_user":
+                        state.note("实验已被用户停止")
+                    else:
+                        state.note("等待 ARTEX 任务超时，已暂停任务")
+                    return state
                 elapsed = time.monotonic() - self._task_created_at
-                # 过早完成判定：done + 仍可续跑 + 耗时不到超时的一半 + 未被用户停止。
+                # 过早完成判定：done + 仍可续跑 + 耗时不到超时的 80% + 未被用户停止。
                 premature = (
                     state.task_status == "done"
                     and extensions < self.max_extensions
-                    and elapsed < timeout_min * 60 * 0.5
+                    and elapsed < timeout_min * 60 * 0.8
                     and (stop_event is None or not stop_event.is_set())
                 )
                 if not premature:
@@ -988,6 +1052,7 @@ def run_simulated_campaign(
     baseline_specs: list[dict],
     record_path: str = "dataset/raw/requests.jsonl",
     session_headers: dict[str, str] | None = None,
+    stop_event=None,
 ) -> CampaignState:
     """回放固定 payload 集合以验证闭环链路（模拟模式，不调用 ARTEX）。
 
@@ -1028,6 +1093,10 @@ def run_simulated_campaign(
         state.stage = "baseline"
         save_campaign(state)
         for spec in baseline_specs:
+            if stop_event is not None and stop_event.is_set():
+                state.stage = "stopped"
+                state.note("模拟实验在基线采集阶段已停止")
+                return state
             result = capture_baseline(
                 gateway_url,
                 lab_id,
@@ -1047,6 +1116,10 @@ def run_simulated_campaign(
                 pre=spec.get("pre"),
             )
             state.baselines.append(result)
+        if stop_event is not None and stop_event.is_set():
+            state.stage = "stopped"
+            state.note("模拟实验已停止")
+            return state
         save_campaign(state)
 
         state.record_offset = count_records(record_path)
