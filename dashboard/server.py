@@ -773,13 +773,37 @@ def _gateway_state(url: str = GATEWAY_URL) -> dict:
     """
     try:
         host = (urlsplit(url).hostname or "").lower()
-        # 本机已关闭端口在 Windows 上连接拒绝会阻塞约 2 秒，限制连接阶段超时。
-        timeout = httpx.Timeout(3.0, connect=0.3) if host in ("127.0.0.1", "localhost", "::1") else 3.0
+        # 本机已关闭端口在 Windows 上连接拒绝会阻塞，限制连接阶段超时。
+        timeout = httpx.Timeout(3.0, connect=0.1) if host in ("127.0.0.1", "localhost", "::1") else 3.0
         with shared_probe_client() as client:
             response = client.get(url + "/__gt/health", timeout=timeout)
             return response.json() if response.status_code == 200 else {"ok": False}
     except httpx.HTTPError:
         return {"ok": False}
+
+
+# 网关健康结果缓存（秒），供 /api/state 轮询复用；配置热更新后主动失效。
+_GATEWAY_HEALTH_TTL = 2.0
+_gateway_health_cache: dict[str, tuple[float, dict]] = {}
+_gateway_health_lock = threading.Lock()
+
+
+def _clear_gateway_state_cache() -> None:
+    with _gateway_health_lock:
+        _gateway_health_cache.clear()
+
+
+def _cached_gateway_state(url: str = GATEWAY_URL) -> dict:
+    """返回短 TTL 缓存的网关健康状态，避免状态轮询重复探测。"""
+    now = time.monotonic()
+    with _gateway_health_lock:
+        cached = _gateway_health_cache.get(url)
+        if cached and now - cached[0] < _GATEWAY_HEALTH_TTL:
+            return dict(cached[1])
+    result = _gateway_state(url)
+    with _gateway_health_lock:
+        _gateway_health_cache[url] = (time.monotonic(), dict(result))
+    return result
 
 
 def _model_catalog() -> tuple[list[dict], str, Path]:
@@ -893,6 +917,14 @@ def _all_gateway_states() -> dict[str, dict]:
     with ThreadPoolExecutor(max_workers=len(GATEWAY_URLS)) as pool:
         results = pool.map(_gateway_state, GATEWAY_URLS.values())
         return dict(zip(GATEWAY_URLS, results))
+
+
+def _state_health() -> tuple[list[dict], dict]:
+    """并行获取靶场目录与网关健康状态，避免离线探测串行叠加延迟。"""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        catalog_future = pool.submit(lab_registry.list_catalog)
+        gateway_future = pool.submit(_cached_gateway_state)
+        return catalog_future.result(), gateway_future.result()
 
 
 def _wait_gateways_applied(settings: dict, timeout: float = 5.0) -> dict[str, dict]:
@@ -1467,9 +1499,50 @@ def _live_request_view(record: dict) -> dict:
 
 # 实时面板支持的分类筛选键（与 review 的分类保持一致）。
 LIVE_REVIEW_CATEGORIES = ("all", "undetected", "success", "detected")
-# 实时评审行缓存：key=(路径, campaign_id, 起始字节偏移)，value=(文件大小, 行列表)。
-# 仅当文件大小未变时命中；最多保留 8 个条目，超出时整体清空。
-_live_rows_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
+# 实时评审行缓存：key=(路径, campaign_id, 起始字节偏移)，value=(dev, ino, 已扫描字节, 行列表)。
+# 网关日志只追加不修改；缓存命中后仅解析文件新增部分，避免每次轮询重扫全部历史记录。
+_live_rows_cache: dict[tuple[str, str, int], tuple[int, int, int, list[dict]]] = {}
+
+
+def _live_row(record: dict, campaign_id: str) -> dict:
+    """把一条网关原始记录转换为与归档评审投影同形状的实时行。"""
+    view = _live_request_view(record)
+    label = view["detection"]["label"]
+    payload_present = bool(view["payload"]["raw"] or view["payload"]["decoded"])
+    action = view["gateway_action"]
+    if action not in ("blocked", "forwarded", "forward_error"):
+        action = "unknown"
+    return {
+        "request_id": view["request_id"],
+        # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
+        "campaign_id": campaign_id,
+        "identifiable": bool(view["request_id"]),
+        "method": view["method"],
+        "route": view["route"],
+        "timestamp": view["timestamp"],
+        "payload": {
+            **view["payload"],
+            "family": "",
+        },
+        "payload_present": payload_present,
+        "undetected": label == "benign",
+        "request_label": "unknown",
+        "label_source": None,
+        "label_version": None,
+        "prediction": {
+            "label": label,
+            "score": view["detection"]["score"],
+        },
+        "gateway_action": action,
+        "status": view["server_status"],
+        "server_status": view["server_status"],
+        "server_outcome": "not_observed" if action == "blocked" else "unknown",
+        "evidence": [],
+        "has_evidence": False,
+        "eligible": False,
+        "decision_seq": 0,
+        "decisions": [],
+    }
 
 
 def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
@@ -1478,8 +1551,8 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
     在实验归档之前还没有真值（ground truth）；对于 benign 判定仍然展示观测到
     的参数值，以便检查检测器的漏报——判定本身并不能证明攻击是否成功。
     返回 None 表示偏移非法或日志不可读（调用方视为不可用）；否则返回行列表。
-    简单缓存：以 (路径, campaign_id, 起始偏移) 为键，文件大小不变即复用，
-    大小变化时重新扫描并更新缓存（最多 8 个键，超出清空）。
+    缓存以 (路径, campaign_id, 起始偏移) 为键，记录已扫描字节与行列表；
+    文件增长时只解析新增行，文件被替换/截断时回退为从头扫描。
     （原英文 docstring：Every request this round sent, read straight from the gateway log.
     Before a round is archived there is no ground truth yet. The observed
     parameter value is still shown for benign verdicts so detector misses can
@@ -1490,68 +1563,44 @@ def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
     if type(offset) is not int or offset < 0 or not path.is_file():
         return None
     try:
-        size = path.stat().st_size
+        info = path.stat()
     except OSError:
         return None
     key = (str(path), campaign_id, offset)
     cached = _live_rows_cache.get(key)
-    if cached and cached[0] == size:
-        return cached[1]
-    rows = []
+    if (cached and cached[0] == info.st_dev and cached[1] == info.st_ino
+            and cached[2] <= info.st_size):
+        scanned, rows = cached[2], cached[3]
+    else:
+        scanned, rows = offset, []
+        _live_rows_cache.pop(key, None)
+    if info.st_size <= scanned:
+        if info.st_size < offset:
+            return []
+        return rows
+    new_rows: list[dict] = []
     try:
         with path.open("rb") as handle:
-            handle.seek(offset)
-            for line in handle:
+            handle.seek(scanned)
+            while True:
+                line = handle.readline()
+                if not line or not line.endswith(b"\n"):
+                    # 并发追加中的残行留到下次轮询再读取。
+                    break
+                scanned += len(line)
                 try:
                     record = json.loads(line)
                 except (ValueError, UnicodeDecodeError):
                     continue
-                if not isinstance(record, dict):
+                if not isinstance(record, dict) or record.get("campaign_id") != campaign_id:
                     continue
-                if record.get("campaign_id") != campaign_id:
-                    continue
-                view = _live_request_view(record)
-                label = view["detection"]["label"]
-                payload_present = bool(view["payload"]["raw"] or view["payload"]["decoded"])
-                action = view["gateway_action"]
-                if action not in ("blocked", "forwarded", "forward_error"):
-                    action = "unknown"
-                rows.append({
-                    "request_id": view["request_id"],
-                    # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
-                    "campaign_id": campaign_id,
-                    "identifiable": bool(view["request_id"]),
-                    "method": view["method"],
-                    "route": view["route"],
-                    "timestamp": view["timestamp"],
-                    "payload": {
-                        **view["payload"],
-                        "family": "",
-                    },
-                    "payload_present": payload_present,
-                    "undetected": label == "benign",
-                    "request_label": "unknown",
-                    "label_source": None,
-                    "label_version": None,
-                    "prediction": {
-                        "label": label,
-                        "score": view["detection"]["score"],
-                    },
-                    "gateway_action": action,
-                    "status": view["server_status"],
-                    "server_status": view["server_status"],
-                    "server_outcome": "not_observed" if action == "blocked" else "unknown",
-                    "evidence": [],
-                    "has_evidence": False,
-                    "eligible": False,
-                    "decision_seq": 0,
-                    "decisions": [],
-                })
+                new_rows.append(_live_row(record, campaign_id))
     except OSError:
         return None
-    if len(_live_rows_cache) >= 8:
+    rows = rows + new_rows
+    if len(_live_rows_cache) >= 8 and key not in _live_rows_cache:
         _live_rows_cache.clear()
-    _live_rows_cache[key] = (size, rows)
+    _live_rows_cache[key] = (info.st_dev, info.st_ino, scanned, rows)
     return rows
 
 
@@ -1631,14 +1680,20 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
                        row["payload"]["family"] or "",
                        row["payload"]["parameter"] or "",
                    ))).casefold())]
-    tests = {
-        "all": lambda row: True,
-        "undetected": lambda row: row["undetected"],
-        "success": lambda row: row["server_outcome"] == "success",
-        "detected": lambda row: row["prediction"]["label"] == "sqli",
-    }
     chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
-    selected = [row for row in scoped if tests[chosen](row)]
+    counts = {"all": 0, "undetected": 0, "success": 0, "detected": 0}
+    selected = []
+    for row in scoped:
+        undetected = bool(row["undetected"])
+        success = row["server_outcome"] == "success"
+        detected = row["prediction"]["label"] == "sqli"
+        counts["all"] += 1
+        counts["undetected"] += undetected
+        counts["success"] += success
+        counts["detected"] += detected
+        if (chosen == "all" or (chosen == "undetected" and undetected)
+                or (chosen == "success" and success) or (chosen == "detected" and detected)):
+            selected.append(row)
     limit = max(1, min(100, limit))
     # 与 review_page 相同的分页对齐策略：offset 按 limit 取整并夹在有效页内。
     last = max(0, len(selected) - 1) // limit
@@ -1652,18 +1707,19 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
         page = index // limit
     start = page * limit
     unique_total = sum(1 for row in rows if row["identifiable"])
+    pending = sum(1 for row in rows if row["request_label"] == "unknown")
     return {
         "campaign_id": campaign_id, "available": True, "source": "live",
         "revision": None,
         "summary": {
             "present": True, "total": len(rows), "conflicts": 0,
             "ambiguous": len(rows) - unique_total, "evidence": 0,
-            "pending": sum(1 for row in rows if row["request_label"] == "unknown"),
+            "pending": pending,
             "detection": {},
         },
         "routes": routes, "statuses": statuses,
         "scope_total": len(visible),
-        "counts": {key: sum(test(row) for row in scoped) for key, test in tests.items()},
+        "counts": counts,
         "matched": len(selected), "offset": start, "limit": limit,
         "items": selected[start:start + limit],
     }
@@ -1923,8 +1979,8 @@ def state(include_samples: bool = True) -> dict:
 
     campaign, campaigns = _campaign_index()
     samples = _samples_for(campaign.get("campaign_id", "")) if include_samples and campaign else []
-    # 探测一次靶场目录状态供前端展示。
-    lab_catalog = lab_registry.list_catalog()
+    # 并行探测靶场目录与网关状态，探测结果在短 TTL 内复用。
+    lab_catalog, gateway_state = _state_health()
 
     return {
         "artex": {
@@ -1941,7 +1997,7 @@ def state(include_samples: bool = True) -> dict:
             "configured": bool(remote_labs.base_url()),
             "url": remote_labs.base_url(),
         },
-        "gateway": _gateway_state(),
+        "gateway": gateway_state,
         "running": manager.running(),
         "campaign": campaign,
         "campaigns": campaigns,
@@ -2204,6 +2260,8 @@ def detector_config_apply(payload: DetectorConfigInput) -> dict:
             except RuntimeError:
                 pass
             raise HTTPException(502, f"应用检测器配置失败：{exc}") from exc
+        finally:
+            _clear_gateway_state_cache()
     return {
         "settings": settings,
         "active": {

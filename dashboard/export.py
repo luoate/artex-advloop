@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from pathlib import Path
 from typing import Iterator
 
@@ -25,6 +26,92 @@ from gateway.normalize import decode_body_text
 
 # 导出 JSONL 每行的 schema 版本标识，供下游消费者校验格式。
 EXPORT_SCHEMA = "advloop.attack-samples.v1"
+
+# 网关原始录制与样本归档均为追加式写入；按 request_id 缓存字节偏移，
+# 后续查询只需 seek 读取单行，避免每次详情请求线性扫描整份 JSONL。
+# value: (st_dev, st_ino, scanned_bytes, tail_bytes, by_request_id, by_campaign_request)
+_INDEX_LOCK = threading.Lock()
+_JSONL_INDEXES: dict[str, tuple[int, int, int, bytes, dict[str, int], dict[tuple[str, str], int]]] = {}
+
+
+def _sync_index(path: Path) -> tuple[dict[str, int], dict[tuple[str, str], int]]:
+    """同步 JSONL 文件的 request_id 字节偏移索引，仅扫描文件新增部分。"""
+    key = str(path.resolve())
+    try:
+        info = path.stat()
+    except OSError:
+        _JSONL_INDEXES.pop(key, None)
+        return {}, {}
+    with _INDEX_LOCK:
+        cached = _JSONL_INDEXES.get(key)
+        by_id: dict[str, int] = {}
+        by_campaign: dict[tuple[str, str], int] = {}
+        scanned = 0
+        tail = b""
+        reused = False
+        if (cached and cached[0] == info.st_dev and cached[1] == info.st_ino
+                and cached[2] <= info.st_size):
+            _, _, scanned, cached_tail, by_id, by_campaign = cached
+            tail = cached_tail
+            if tail and info.st_size >= scanned:
+                try:
+                    with path.open("rb") as handle:
+                        handle.seek(scanned - len(tail))
+                        reused = handle.read(len(tail)) == tail
+                except OSError:
+                    reused = False
+            else:
+                reused = True
+            if not reused:
+                by_id, by_campaign, scanned, tail = {}, {}, 0, b""
+        if info.st_size > scanned:
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(scanned)
+                    while True:
+                        start = scanned
+                        line = handle.readline()
+                        if not line or not line.endswith(b"\n"):
+                            # 并发追加中的残行保留到下次重读。
+                            break
+                        scanned += len(line)
+                        if not line.strip():
+                            continue
+                        try:
+                            encoding = "utf-8-sig" if start == 0 else "utf-8"
+                            row = json.loads(line.decode(encoding, errors="replace"))
+                        except (UnicodeDecodeError, ValueError):
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        request_id = row.get("request_id")
+                        if isinstance(request_id, str) and request_id:
+                            by_id.setdefault(request_id, start)
+                            campaign_id = row.get("campaign_id")
+                            if isinstance(campaign_id, str) and campaign_id:
+                                by_campaign.setdefault((campaign_id, request_id), start)
+                    if scanned:
+                        handle.seek(max(0, scanned - 256))
+                        tail = handle.read(scanned - max(0, scanned - 256))
+            except OSError:
+                pass
+        _JSONL_INDEXES[key] = (info.st_dev, info.st_ino, scanned, tail, by_id, by_campaign)
+        return by_id, by_campaign
+
+
+def _read_at(path: Path, offset: int | None) -> dict | None:
+    """按字节偏移读取 JSONL 中的单条记录；偏移缺失或记录损坏时返回 None。"""
+    if offset is None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            line = handle.readline()
+        encoding = "utf-8-sig" if offset == 0 else "utf-8"
+        row = json.loads(line.decode(encoding, errors="replace"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return row if isinstance(row, dict) else None
 
 
 def _iter_jsonl(path: Path) -> Iterator[dict]:
@@ -167,10 +254,11 @@ def _records_for(records_path: Path, wanted: set[str]) -> dict[str, dict]:
     """
     records: dict[str, dict] = {}
     if wanted:
-        for record in _iter_jsonl(records_path):
-            request_id = record.get("request_id")
-            if request_id in wanted and request_id not in records:
-                records[request_id] = record
+        by_id, _ = _sync_index(records_path)
+        for request_id in wanted:
+            row = _read_at(records_path, by_id.get(request_id))
+            if row is not None:
+                records[request_id] = row
     return records
 
 
@@ -234,8 +322,8 @@ def sample_detail(
     返回与 ``export_samples`` 相同结构的单条记录。
     （原英文 docstring：One exported sample with its request/response messages, for the UI detail pane.）
     """
-    sample = next((row for row in _iter_jsonl(samples_path)
-                   if _campaign_sample(row, campaign_id) and row.get("request_id") == request_id), None)
+    _, by_campaign = _sync_index(samples_path)
+    sample = _read_at(samples_path, by_campaign.get((campaign_id, request_id)))
     if sample is None:
         return None
     record = _records_for(records_path, {request_id}).get(request_id)
@@ -258,14 +346,8 @@ def live_sample_detail(
     """
     if not isinstance(request_id, str) or not request_id:
         return None
-    record = None
-    for row in _iter_jsonl(records_path):
-        if row.get("request_id") != request_id:
-            continue
-        if row.get("campaign_id") != campaign_id:
-            continue
-        record = row
-        break
+    _, by_campaign = _sync_index(records_path)
+    record = _read_at(records_path, by_campaign.get((campaign_id, request_id)))
     if record is None:
         return None
     result = _export_row({}, record, campaign_id, str(record.get("lab_id") or lab_id))

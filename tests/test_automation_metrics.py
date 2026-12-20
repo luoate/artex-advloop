@@ -502,3 +502,30 @@ def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatc
 
     assert seen == [{"campaign_id": "c-marker", "lab_id": "sqli-labs"}]
     assert not marker.exists()
+
+
+def test_record_helpers_incremental_count_and_byte_offset_read(tmp_path):
+    """测试记录计数缓存与按字节偏移读取：只处理新增行，残行完成后不重复计数。"""
+    from loop import automation
+
+    path = tmp_path / "requests.jsonl"
+    first_line = json.dumps({"request_id": "r-1"}) + "\n"
+    second_line = json.dumps({"request_id": "r-2"}) + "\n"
+    path.write_text(first_line + second_line, encoding="utf-8")
+
+    assert automation.count_records(str(path)) == 2
+    assert automation.count_records(str(path)) == 2
+    assert [row["request_id"] for row in automation.read_records_since(
+        str(path), 1, byte_offset=len(first_line.encode("utf-8"))
+    )] == ["r-2"]
+
+    third = json.dumps({"request_id": "r-3"})
+    with path.open("ab") as handle:
+        handle.write(third[:-1].encode("utf-8"))
+    assert automation.count_records(str(path)) == 3
+    with path.open("ab") as handle:
+        handle.write((third[-1] + "\n").encode("utf-8"))
+    assert automation.count_records(str(path)) == 3
+
+    path.write_text(json.dumps({"request_id": "r-replaced"}) + "\n", encoding="utf-8")
+    assert automation.count_records(str(path)) == 1

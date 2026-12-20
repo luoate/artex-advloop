@@ -14,6 +14,41 @@ from gateway.config import GatewayConfig
 from gateway.detector import RulesDetector
 
 
+def test_runtime_defers_old_detector_close_until_inflight_borrow_returns(tmp_path, monkeypatch):
+    """测试热切换时旧检测器不会在借出期间被关闭。"""
+    from gateway.detector import hot
+    from gateway.detector.settings import save_settings
+
+    created = []
+
+    class FakeDetector:
+        def __init__(self):
+            self.closed = False
+            created.append(self)
+
+        def warmup(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(hot, "build_detector", lambda config, root=None: (FakeDetector(), None, ""))
+    settings_file = tmp_path / ".local" / "detector.json"
+    save_settings(settings_file, {"detector": "rules", "mode": "observe", "threshold": 0.5, "model_id": ""})
+    runtime = hot.DetectorRuntime(GatewayConfig(detector="rules", mode="observe", threshold=0.5), root=tmp_path)
+    try:
+        old = runtime.detector
+        with runtime.borrow() as borrowed:
+            assert borrowed is old
+            save_settings(settings_file, {"detector": "rules", "mode": "block", "threshold": 0.8, "model_id": ""})
+            assert runtime.sync() is True
+            assert old.closed is False
+        assert old.closed is True
+        assert runtime.detector is not old
+    finally:
+        runtime.close()
+
+
 def test_bwapp_profile_selects_level_session_and_defaults_to_low():
     profile = server._profile("bwapp", "medium")
     assert profile["security_level"] == "medium"

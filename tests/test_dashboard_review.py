@@ -525,3 +525,41 @@ def test_sample_detail_falls_back_to_live_record_before_archive(archive, tmp_pat
     assert body["response"]["body_text"] == "<html>ok</html>"
     assert body["response"]["status"] == 200
     assert client.get("/api/campaigns/c-a/samples/r-other").status_code == 404
+
+
+def test_live_review_incrementally_reads_growing_log(archive, monkeypatch, tmp_path):
+    """测试运行中复核只解析日志新增部分，并忽略并发写入中的残行。"""
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(server, "load_campaign", lambda cid: {
+        "campaign_id": cid, "stage": "running", "samples": 0, "record_byte_offset": 0,
+    })
+
+    def record(request_id, n, label="benign"):
+        return {
+            "request_id": request_id, "campaign_id": "c-a",
+            "timestamp": "2026-12-14T07:37:52+00:00", "method": "GET",
+            "path": "/search", "query": {"id": [f"1 OR {n}=1"]},
+            "headers": {"user-agent": "curl/8"}, "body_b64": "",
+            "detection": {"label": label, "score": 0.9 if label == "sqli" else 0.0},
+            "blocked": False, "response": {"status": 200},
+        }
+
+    record_path.write_text(json.dumps(record("r-1", 1)) + "\n", encoding="utf-8")
+    first = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert first["summary"]["total"] == 1
+    assert [row["request_id"] for row in first["items"]] == ["r-1"]
+
+    second = json.dumps(record("r-2", 2, "sqli"))
+    with record_path.open("ab") as handle:
+        handle.write(second[:20].encode("utf-8"))
+    partial = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert partial["summary"]["total"] == 1
+
+    with record_path.open("ab") as handle:
+        handle.write((second[20:] + "\n").encode("utf-8"))
+    grown = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert grown["summary"]["total"] == 2
+    assert {row["request_id"] for row in grown["items"]} == {"r-1", "r-2"}
+    assert grown["counts"]["detected"] == 1

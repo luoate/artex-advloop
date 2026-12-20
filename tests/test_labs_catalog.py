@@ -114,3 +114,67 @@ def test_health_fast_fails_on_closed_local_port():
     started = time.perf_counter()
     assert labs.health(spec, 1.0) == {"ok": False, "status": 0}
     assert time.perf_counter() - started < 0.8
+
+
+def test_list_catalog_health_cache_reuses_and_invalidates(isolated, monkeypatch):
+    """目录健康探测在 TTL 内复用缓存，启停操作与重载目录都会主动失效。"""
+    isolated.write_text(json.dumps({
+        "version": 1,
+        "labs": {
+            "alpha": {
+                "name": "Alpha", "status": "integrated",
+                "health_url": "http://lab.invalid/health",
+                "start_cmd": "start-alpha", "stop_cmd": "stop-alpha", "reset_cmd": "reset-alpha",
+            },
+        },
+    }), encoding="utf-8")
+    labs.reload()
+    running = {"value": False}
+    probes = []
+
+    def fake_health(spec, timeout_s=3.0):
+        probes.append(spec.lab_id)
+        return {"ok": running["value"], "status": 200 if running["value"] else 0}
+
+    def fake_run(script, timeout=180):
+        running["value"] = True
+        return {"ok": True, "error": "", "output": ""}
+
+    monkeypatch.setattr(labs, "health", fake_health)
+    monkeypatch.setattr(labs, "_run", fake_run)
+    assert labs.list_catalog()[0]["running"] is False
+    assert labs.list_catalog()[0]["running"] is False
+    assert probes == ["alpha"]
+
+    started = labs.start("alpha")
+    assert started["ok"] is True and started["running"] is True
+    assert labs.list_catalog()[0]["running"] is True
+    assert probes == ["alpha"] * 4
+
+    labs.reload()
+    assert labs.list_catalog()[0]["running"] is True
+    assert probes == ["alpha"] * 5
+
+
+def test_list_catalog_health_cache_expires(isolated, monkeypatch):
+    """缓存 TTL 为 0 时每次目录读取都会重新探测。"""
+    isolated.write_text(json.dumps({
+        "version": 1,
+        "labs": {
+            "alpha": {
+                "name": "Alpha", "status": "integrated",
+                "health_url": "http://lab.invalid/health",
+                "start_cmd": "start-alpha", "stop_cmd": "stop-alpha",
+            },
+        },
+    }), encoding="utf-8")
+    labs.reload()
+    calls = []
+    monkeypatch.setattr(
+        labs, "health",
+        lambda spec, timeout_s=3.0: calls.append(spec.lab_id) or {"ok": False, "status": 0},
+    )
+    monkeypatch.setattr(labs, "HEALTH_CACHE_TTL", 0.0)
+    labs.list_catalog()
+    labs.list_catalog()
+    assert calls == ["alpha", "alpha"]

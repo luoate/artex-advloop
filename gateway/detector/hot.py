@@ -4,6 +4,7 @@
 # 无需重启网关进程即可无感切换；当前请求使用旧检测器完成，后续请求立即使用新检测器。
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 from pathlib import Path
@@ -62,11 +63,23 @@ def _file_stamp(path: Path) -> tuple[int, int, int] | None:
     return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
 
+class _DetectorSlot:
+    """检测器引用计数槽：在途请求用完旧检测器后才释放其连接资源。"""
+
+    __slots__ = ("detector", "active", "retired")
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.active = 0
+        self.retired = False
+
+
 class DetectorRuntime:
     """网关检测器运行时：持有当前检测器，并在配置文件变化时热切换。
 
-    线程安全：同步与切换在锁内完成；读取方拿到的是完整不可变的检测器引用，
-    旧检测器会在切换完成后释放其 HTTP 连接池。
+    线程安全：同步与切换在锁内完成；读取方通过 ``borrow`` 持有检测器引用，
+    正在执行的推理不会因热切换被提前关闭连接，旧检测器在最后一个在途请求
+    结束后释放其 HTTP 连接池。
     """
 
     def __init__(self, config: GatewayConfig, root: Path | None = None):
@@ -76,11 +89,34 @@ class DetectorRuntime:
         self._catalog_file = profiles_path(self.root)
         self._lock = threading.Lock()
         self.detector, self.profile, self.error = build_detector(config, self.root)
+        self._slot = _DetectorSlot(self.detector)
         try:
             self.detector.warmup()
         except Exception:  # noqa: BLE001 - 预热失败由检测器内部按 on_error 降级
             pass
         self._signature = self._current_signature()
+
+    @contextlib.contextmanager
+    def borrow(self):
+        """借出当前检测器引用；归还时若该槽已退役则关闭其连接资源。"""
+        with self._lock:
+            slot = self._slot
+            slot.active += 1
+            detector = slot.detector
+        try:
+            yield detector
+        finally:
+            retired = None
+            with self._lock:
+                slot.active -= 1
+                if slot.retired and slot.active == 0 and slot.detector is not None:
+                    retired = slot.detector
+                    slot.detector = None
+            if retired is not None:
+                try:
+                    retired.close()
+                except Exception:  # noqa: BLE001 - 释放旧连接失败不影响服务
+                    pass
 
     def _current_signature(self) -> tuple:
         """同时覆盖设置文件与模型清单，任一变化都触发重建。"""
@@ -102,6 +138,7 @@ class DetectorRuntime:
 
     def sync(self) -> bool:
         """若配置文件有变化则重建并替换检测器，返回是否发生了切换。"""
+        retired = None
         with self._lock:
             signature = self._current_signature()
             if signature == self._signature:
@@ -113,17 +150,23 @@ class DetectorRuntime:
             except Exception:  # noqa: BLE001 - 预热失败不阻止切换，调用时会按 on_error 降级
                 pass
             old_detector = self.detector
+            old_slot = self._slot
+            old_slot.retired = True
             self.config = new_config
             self.detector = detector
+            self._slot = _DetectorSlot(detector)
             self.profile = profile
             self.error = error
             self._signature = signature
-            if old_detector is not None and old_detector is not detector:
-                try:
-                    old_detector.close()
-                except Exception:  # noqa: BLE001 - 释放旧连接失败不影响新检测器
-                    pass
-            return True
+            if old_detector is not None and old_detector is not detector and old_slot.active == 0:
+                retired = old_detector
+                old_slot.detector = None
+        if retired is not None:
+            try:
+                retired.close()
+            except Exception:  # noqa: BLE001 - 释放旧连接失败不影响新检测器
+                pass
+        return True
 
     def close(self) -> None:
         """释放当前检测器的连接资源。"""

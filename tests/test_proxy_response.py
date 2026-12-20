@@ -1,8 +1,10 @@
 """测试网关转发响应头处理：httpx 已解压上游响应体，转发时必须去掉 content-encoding。"""
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+import time
 
 import httpx
 from fastapi.testclient import TestClient
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from gateway import proxy
 from gateway.config import GatewayConfig
 from gateway.detector import RulesDetector
+from gateway.detector.base import DetectionResult
 
 
 class _FakeUpstream:
@@ -133,3 +136,43 @@ def test_proxy_attributes_headerless_request_to_active_campaign(monkeypatch, tmp
     records = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
     assert [row["campaign_id"] for row in records] == ["c-replay", "c-live"]
     assert [row["lab_id"] for row in records] == ["bwapp", "dvwa"]
+
+
+def test_proxy_runs_detection_off_event_loop(monkeypatch, tmp_path):
+    """测试慢速同步检测器在线程中执行，并发请求不会把事件循环串行阻塞。"""
+    class _SlowDetector:
+        name = "slow"
+
+        def detect(self, req):
+            time.sleep(0.25)
+            return DetectionResult(label="benign", score=0.0, detector_name="slow", detector_version="v0")
+
+    class _FastUpstream:
+        async def request(self, method, url, headers=None, content=None):
+            return httpx.Response(200, content=b"ok")
+
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"bwapp": "http://127.0.0.1:18084"},
+            default_upstream="http://127.0.0.1:18084",
+            record_path=str(record_path),
+        ),
+        "detector": _SlowDetector(),
+        "client": _FastUpstream(),
+        "record_path": record_path,
+    })
+
+    async def run():
+        transport = httpx.ASGITransport(app=proxy.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://bwapp.lab.local") as client:
+            started = time.perf_counter()
+            responses = await asyncio.gather(client.get("/a"), client.get("/b"))
+            return time.perf_counter() - started, responses
+
+    elapsed, responses = asyncio.run(run())
+    assert [response.status_code for response in responses] == [200, 200]
+    # 串行执行需要约 0.5s；并行执行应接近单次检测耗时。
+    assert elapsed < 0.45
+    assert [json.loads(line)["request_id"] for line in record_path.read_text(encoding="utf-8").splitlines()]

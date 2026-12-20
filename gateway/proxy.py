@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import threading
@@ -126,9 +127,12 @@ async def _startup() -> None:
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
     # cookies 的 setter 会把对象重新包装为普通 Cookies，因此直接替换内部实例。
     client._cookies = _NoCookieJar()
+    # 复用追加写句柄，避免每个请求都重新打开/关闭记录文件。
+    record_handle = record_file.open("a", encoding="utf-8")
     state.update(
         config=runtime.config, detector=runtime.detector, model_profile=runtime.profile,
         model_error=runtime.error, runtime=runtime, record_path=record_file, client=client,
+        record_handle=record_handle,
     )
     state["watch_task"] = asyncio.create_task(_watch_detector_changes())
 
@@ -144,6 +148,10 @@ async def _shutdown() -> None:
     runtime: DetectorRuntime | None = state.get("runtime")
     if runtime is not None:
         runtime.close()
+    handle = state.get("record_handle")
+    if handle is not None:
+        with contextlib.suppress(OSError):
+            handle.close()
     client: httpx.AsyncClient | None = state.get("client")
     if client is not None:
         await client.aclose()
@@ -161,13 +169,22 @@ def _record(entry: dict) -> None:
         entry: 可 JSON 序列化的记录字典。
 
     副作用：
-        在 ``_record_lock`` 保护下打开并追加写入文件；
+        在 ``_record_lock`` 保护下追加写入文件；启动阶段创建的复用句柄每次写入后
+        立即 flush，保证控制台轮询能及时读到新记录。未经过启动流程（如测试注入
+        state）时退化为按请求打开/关闭文件。
         使用 ensure_ascii=False 保留中文字符，每条记录以换行结尾。
-        同步文件 I/O 会阻塞事件循环，但记录量小且需保证写入顺序。
     """
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
     with _record_lock:
-        with state["record_path"].open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        path = state["record_path"]
+        handle = state.get("record_handle")
+        if (handle is not None and not handle.closed
+                and getattr(handle, "name", None) == str(path)):
+            handle.write(line)
+            handle.flush()
+        else:
+            with path.open("a", encoding="utf-8") as fallback:
+                fallback.write(line)
 
 
 def _record_request(req: Request, body: bytes) -> dict:
@@ -192,8 +209,8 @@ def _record_request(req: Request, body: bytes) -> dict:
         # keep_blank_values=True 保留形如 ?a=&b=1 中的空值参数。
         "query": parse_qs(req.url.query, keep_blank_values=True),
         "headers": {key.lower(): value for key, value in req.headers.items()},
-        # 使用内联 import 避免模块顶部额外依赖；二进制请求体用 Base64 便于 JSON 存储。
-        "body_b64": __import__("base64").b64encode(body).decode(),
+        # 二进制请求体用 Base64 便于 JSON 存储。
+        "body_b64": base64.b64encode(body).decode(),
         "client_ip": req.client.host if req.client else "",
         "mode": state["config"].mode,
     }
@@ -335,7 +352,14 @@ async def proxy(path: str, request: Request) -> Response:
         timestamp=record["timestamp"],
     )
 
-    detection = detector.detect(normalized)
+    # 检测器可能是远程模型服务调用或较重的规则匹配；放到工作线程执行，
+    # 避免阻塞事件循环导致并发请求与健康检查串行化。
+    runtime: DetectorRuntime | None = state.get("runtime")
+    if runtime is not None:
+        with runtime.borrow() as active_detector:
+            detection = await asyncio.to_thread(active_detector.detect, normalized)
+    else:
+        detection = await asyncio.to_thread(detector.detect, normalized)
     record["detection"] = detection.as_dict()
 
     # 仅在 block 模式且判定为 sqli 时拦截；observe 模式下命中也会继续转发并记录。
@@ -394,7 +418,7 @@ async def proxy(path: str, request: Request) -> Response:
     record["response"] = {
         "status": upstream_response.status_code,
         "headers": {key.lower(): value for key, value in upstream_response.headers.items()},
-        "body_b64": __import__("base64").b64encode(upstream_response.content).decode(),
+        "body_b64": base64.b64encode(upstream_response.content).decode(),
         "body_len": len(upstream_response.content),
         "duration_ms": round(upstream_ms, 3),
     }

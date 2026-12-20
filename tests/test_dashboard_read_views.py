@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+from types import SimpleNamespace
 
 import httpx
 from fastapi.testclient import TestClient
@@ -267,3 +269,56 @@ def test_truth_provider_reads_each_labs_own_general_log(tmp_path, monkeypatch):
     monkeypatch.setenv("GT_LOG_PATH", "custom/general.log")
     overridden = server._truth_provider("bwapp", server._profile("bwapp"), "baselines.json")
     assert overridden.log_path == str(tmp_path / "custom/general.log")
+
+
+def test_state_caches_gateway_health_briefly(monkeypatch):
+    """测试 /api/state 复用短 TTL 网关健康缓存，过期后重新探测。"""
+    server._clear_gateway_state_cache()
+    calls = []
+
+    def fake_gateway(url=server.GATEWAY_URL):
+        calls.append(url)
+        return {"ok": True, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {}}
+
+    monkeypatch.setattr(server, "_gateway_state", fake_gateway)
+    monkeypatch.setattr(server, "_ensure_session", lambda: None)
+    monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=False, auth_status=lambda: {"initialized": True}))
+    monkeypatch.setattr(server, "_campaign_index", lambda: ({}, []))
+    monkeypatch.setattr(server.lab_registry, "list_catalog", lambda: [{"lab_id": "alpha"}])
+    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server, "ARTEX_TARGET", "127.0.0.1")
+    try:
+        first = server.state(include_samples=False)
+        second = server.state(include_samples=False)
+        assert first["gateway"] == second["gateway"] == {
+            "ok": True, "mode": "rules", "detector": "rules", "threshold": 0.5, "upstreams": {},
+        }
+        assert calls == [server.GATEWAY_URL]
+        monkeypatch.setattr(server, "_GATEWAY_HEALTH_TTL", 0.0)
+        server.state(include_samples=False)
+        assert len(calls) == 2
+    finally:
+        server._clear_gateway_state_cache()
+
+
+def test_state_health_probes_catalog_and_gateway_concurrently(monkeypatch):
+    """测试 _state_health 并行探测靶场目录与网关，而非串行等待。"""
+    barrier = threading.Barrier(2)
+    server._clear_gateway_state_cache()
+
+    def fake_catalog():
+        barrier.wait(timeout=2.0)
+        return [{"lab_id": "alpha"}]
+
+    def fake_gateway(url=server.GATEWAY_URL):
+        barrier.wait(timeout=2.0)
+        return {"ok": True}
+
+    monkeypatch.setattr(server.lab_registry, "list_catalog", fake_catalog)
+    monkeypatch.setattr(server, "_gateway_state", fake_gateway)
+    try:
+        catalog, gateway = server._state_health()
+    finally:
+        server._clear_gateway_state_cache()
+    assert catalog == [{"lab_id": "alpha"}]
+    assert gateway == {"ok": True}

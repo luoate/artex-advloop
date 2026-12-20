@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,22 @@ CATALOG_PATH = Path(os.getenv("LABS_CATALOG", str(LABS_ROOT / "catalog.json")))
 # 按需运行安装脚本时是否需要 sudo 前缀：Windows/WSL 默认用免密 sudo；
 # Linux 原生环境默认不使用 sudo（若用户需要可用 LAB_SUDO 环境变量覆盖）。
 LAB_SUDO = os.getenv("LAB_SUDO", "sudo -n" if os.name == "nt" else "")
+# 本机未监听端口在 Windows 上连接拒绝会等待约 2 秒，限制本地连接超时以快速返回。
+LOCAL_CONNECT_TIMEOUT = 0.1
+# 目录健康探测结果的短 TTL 缓存（秒），避免高频轮询重复探测所有靶场。
+HEALTH_CACHE_TTL = 2.0
+_health_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_health_cache_lock = threading.Lock()
+
+
+def _invalidate_health_cache(lab_id: str | None = None) -> None:
+    """清空全部或指定靶场的目录健康缓存。"""
+    with _health_cache_lock:
+        if lab_id is None:
+            _health_cache.clear()
+        else:
+            for key in [key for key in _health_cache if key[0] == lab_id]:
+                _health_cache.pop(key, None)
 
 
 @dataclass(frozen=True)
@@ -165,6 +183,7 @@ def reload() -> None:
             continue
         catalog[str(lab_id)] = _spec_from_entry(str(lab_id), raw)
     CATALOG = catalog
+    _invalidate_health_cache()
 
 
 # 模块级缓存：CATALOG 为全部条目。
@@ -172,30 +191,50 @@ CATALOG: dict[str, LabSpec] = {}
 reload()
 
 
-def list_catalog() -> list[dict]:
-    """返回目录中全部靶场条目，附带当前健康状态与可执行操作标记。
-
-    对状态为 integrated 且配置了 health_url 的靶场并发做健康探测（每个超时
-    1 秒），用线程池缩短总等待时间；探测异常统一视为 ``{"ok": False, "status": 0}``。
-    返回每个条目包含 state_of 字段，以及 catalog_status、can_run（有启停命令）、
-    can_reset、语言/框架/数据库/场景等元数据。
-    """
-    probe_specs = {
-        lab_id: spec for lab_id, spec in CATALOG.items()
-        if spec.status == "integrated" and spec.health_url
-    }
-    health_by_id = {}
-    # 线程数按待探测条目数动态设置（至少 1），所有探测并行进行。
-    with ThreadPoolExecutor(max_workers=max(1, len(probe_specs))) as executor:
+def _catalog_health(specs: dict[str, LabSpec]) -> dict[str, dict]:
+    """并发探测目录靶场健康状态，并复用 HEALTH_CACHE_TTL 内的缓存结果。"""
+    now = time.monotonic()
+    health_by_id: dict[str, dict] = {}
+    missing: dict[str, LabSpec] = {}
+    with _health_cache_lock:
+        for lab_id, spec in specs.items():
+            cached = _health_cache.get((lab_id, spec.health_url))
+            if cached and now - cached[0] < HEALTH_CACHE_TTL:
+                health_by_id[lab_id] = dict(cached[1])
+            else:
+                missing[lab_id] = spec
+    if not missing:
+        return health_by_id
+    with ThreadPoolExecutor(max_workers=max(1, len(missing))) as executor:
         futures = {
             lab_id: executor.submit(health, spec, 1.0)
-            for lab_id, spec in probe_specs.items()
+            for lab_id, spec in missing.items()
         }
         for lab_id, future in futures.items():
             try:
                 health_by_id[lab_id] = future.result()
             except Exception:
                 health_by_id[lab_id] = {"ok": False, "status": 0}
+    finished = time.monotonic()
+    with _health_cache_lock:
+        for lab_id, spec in missing.items():
+            _health_cache[(lab_id, spec.health_url)] = (finished, dict(health_by_id[lab_id]))
+    return health_by_id
+
+
+def list_catalog() -> list[dict]:
+    """返回目录中全部靶场条目，附带当前健康状态与可执行操作标记。
+
+    对状态为 integrated 且配置了 health_url 的靶场并发做健康探测（每个超时
+    1 秒，本机连接超时 0.1 秒），短 TTL 内复用缓存结果；探测异常统一视为
+    ``{"ok": False, "status": 0}``。返回每个条目包含 state_of 字段，以及
+    catalog_status、can_run（有启停命令）、can_reset、语言/框架/数据库/场景等元数据。
+    """
+    probe_specs = {
+        lab_id: spec for lab_id, spec in CATALOG.items()
+        if spec.status == "integrated" and spec.health_url
+    }
+    health_by_id = _catalog_health(probe_specs)
 
     output = []
     for lab_id, spec in CATALOG.items():
@@ -273,10 +312,10 @@ def health(spec: LabSpec, timeout_s: float = 3.0) -> dict:
     """
     if not spec.health_url:
         return {"ok": False, "status": 0}
-    # 本机已关闭端口在 Windows 上连接拒绝会阻塞约 2 秒，仅对本机地址限制连接超时。
+    # 本机已关闭端口在 Windows 上连接拒绝会阻塞，仅对本机地址限制连接超时。
     host = (urlsplit(spec.health_url).hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1"):
-        timeout = httpx.Timeout(timeout_s, connect=min(float(timeout_s), 0.3))
+        timeout = httpx.Timeout(timeout_s, connect=min(float(timeout_s), LOCAL_CONNECT_TIMEOUT))
     else:
         timeout = httpx.Timeout(timeout_s)
     try:
@@ -321,10 +360,12 @@ def start(lab_id: str) -> dict:
     if not spec.start_cmd:
         return {"ok": False, "error": "该靶场尚未接入部署脚本"}
     if health(spec)["ok"]:
+        _invalidate_health_cache(lab_id)
         return {"ok": True, "already_running": True, "message": "已在运行"}
     result = _run(spec.start_cmd, timeout=300)
     result["lab_id"] = lab_id
     result["running"] = health(spec)["ok"]
+    _invalidate_health_cache(lab_id)
     return result
 
 
@@ -341,6 +382,7 @@ def stop(lab_id: str) -> dict:
     result = _run(spec.stop_cmd, timeout=120)
     result["lab_id"] = lab_id
     result["running"] = health(spec)["ok"]
+    _invalidate_health_cache(lab_id)
     return result
 
 
@@ -360,12 +402,14 @@ def start_for_experiment(lab_id: str) -> dict:
     if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
         return {"ok": False, "error": "该靶场尚未接入完整的启动与停止流程", "lab_id": lab_id, "running": False}
     if spec.health_url and health(spec)["ok"]:
+        _invalidate_health_cache(lab_id)
         return {"ok": True, "already_running": True, "lab_id": lab_id, "running": True}
     result = _run(spec.start_cmd, timeout=300)
     result.update({"lab_id": lab_id, "running": health(spec)["ok"] if spec.health_url else result.get("ok", False)})
     if result.get("ok") and not result["running"]:
         result["ok"] = False
         result["error"] = "启动命令已结束，但靶场健康检查未通过"
+    _invalidate_health_cache(lab_id)
     return result
 
 
@@ -384,6 +428,7 @@ def stop_for_experiment(lab_id: str) -> dict:
     result = _run(spec.stop_cmd, timeout=120)
     result["lab_id"] = lab_id
     result["running"] = health(spec)["ok"] if spec.health_url else False
+    _invalidate_health_cache(lab_id)
     return result
 
 
@@ -406,15 +451,18 @@ def reset(lab_id: str) -> dict:
     if spec.status != "integrated" or not spec.reset_cmd or not spec.start_cmd or not spec.stop_cmd:
         return {"ok": False, "error": "该靶场尚未接入重置流程", "lab_id": lab_id, "running": False}
 
-    if spec.health_url and health(spec)["ok"]:
-        stopped = _run(spec.stop_cmd, timeout=120)
-        if health(spec)["ok"]:
-            return {"ok": False, "error": stopped.get("error") or "停止靶场失败，未执行重置", "lab_id": lab_id, "running": True}
+    try:
+        if spec.health_url and health(spec)["ok"]:
+            stopped = _run(spec.stop_cmd, timeout=120)
+            if health(spec)["ok"]:
+                return {"ok": False, "error": stopped.get("error") or "停止靶场失败，未执行重置", "lab_id": lab_id, "running": True}
 
-    result = _run(spec.reset_cmd, timeout=600)
-    result["lab_id"] = lab_id
-    result["running"] = health(spec)["ok"] if spec.health_url else False
-    if result.get("ok") and not result["running"]:
-        result["ok"] = False
-        result["error"] = "重置命令已结束，但靶场健康检查未通过"
-    return result
+        result = _run(spec.reset_cmd, timeout=600)
+        result["lab_id"] = lab_id
+        result["running"] = health(spec)["ok"] if spec.health_url else False
+        if result.get("ok") and not result["running"]:
+            result["ok"] = False
+            result["error"] = "重置命令已结束，但靶场健康检查未通过"
+        return result
+    finally:
+        _invalidate_health_cache(lab_id)

@@ -192,22 +192,30 @@ def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
     """
     if not os.path.isdir(CAMPAIGN_DIR):
         return []
-    files = [
-        os.path.join(CAMPAIGN_DIR, name)
-        for name in os.listdir(CAMPAIGN_DIR)
-        if name.endswith(".json")
-    ]
-    # 排序依据是运行开始时间而非文件修改时间：回填旧档案不应把它顶到控制台最前。
-    files.sort(key=_campaign_started_at, reverse=True)
-    result = []
-    start = max(0, offset)
-    for path in files[start:start + max(0, limit)]:
+    # 一次读入所有记录再按开始时间排序，避免排序与取值阶段重复读盘。
+    rows: list[tuple[str, dict]] = []
+    for name in os.listdir(CAMPAIGN_DIR):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(CAMPAIGN_DIR, name)
         try:
             with open(path, "r", encoding="utf-8") as handle:
-                result.append(json.load(handle))
+                data = json.load(handle)
         except (OSError, json.JSONDecodeError):
             continue
-    return result
+        if not isinstance(data, dict):
+            continue
+        started = data.get("started_at")
+        if not isinstance(started, str) or not started:
+            try:
+                started = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).isoformat()
+            except OSError:
+                continue
+        rows.append((started, data))
+    # 排序依据是运行开始时间而非文件修改时间：回填旧档案不应把它顶到控制台最前。
+    rows.sort(key=lambda item: item[0], reverse=True)
+    start = max(0, offset)
+    return [data for _, data in rows[start:start + max(0, limit)]]
 
 
 def campaign_file_count() -> int:
@@ -229,6 +237,9 @@ def active_campaign() -> dict | None:
     return None
 
 
+_line_count_cache: dict[str, tuple[int, int, int, int]] = {}
+
+
 def count_records(path: str) -> int:
     """统计网关记录文件中的非空行数，用作本次运行起始偏移。
 
@@ -236,19 +247,42 @@ def count_records(path: str) -> int:
       path: JSONL 记录文件路径；不存在时返回 0。
     说明：
       以 errors="replace" 容错读取，避免单行编码异常导致整个统计失败。
+      网关记录文件只追加不修改，缓存已扫描字节偏移与行数，后续调用只读取新增部分。
     """
+    key = os.path.abspath(path)
     if not os.path.exists(path):
+        _line_count_cache.pop(key, None)
         return 0
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        return sum(1 for line in handle if line.strip())
+    with open(path, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        cached = _line_count_cache.get(key)
+        if (cached and cached[0] == info.st_dev and cached[1] == info.st_ino
+                and cached[2] <= info.st_size):
+            consumed, count = cached[2], cached[3]
+        else:
+            consumed, count = 0, 0
+        handle.seek(consumed)
+        while True:
+            line = handle.readline()
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                # 并发追加中的残行不写入缓存，下次调用从该行开头重新读取。
+                return count + (1 if line.strip() else 0)
+            consumed += len(line)
+            if line.strip():
+                count += 1
+    _line_count_cache[key] = (info.st_dev, info.st_ino, consumed, count)
+    return count
 
 
-def read_records_since(path: str, offset: int) -> list[dict]:
+def read_records_since(path: str, offset: int, *, byte_offset: int | None = None) -> list[dict]:
     """读取网关记录文件中第 offset 行之后的所有有效 JSON 记录。
 
     参数：
       path  : JSONL 文件路径；不存在时返回空列表。
       offset: 起始行号（0 基），跳过此前已存在的历史记录。
+      byte_offset: 可选的起始字节偏移；文件未被截断时直接 seek 到该处，避免重扫历史记录。
     返回：
       解析成功的记录字典列表，保持文件顺序。
     说明：
@@ -257,6 +291,18 @@ def read_records_since(path: str, offset: int) -> list[dict]:
     """
     records: list[dict] = []
     if not os.path.exists(path):
+        return records
+    if (isinstance(byte_offset, int) and byte_offset >= 0
+            and os.path.getsize(path) >= byte_offset):
+        with open(path, "rb") as handle:
+            handle.seek(byte_offset)
+            for raw in handle:
+                if not raw.strip():
+                    continue
+                try:
+                    records.append(json.loads(raw.decode("utf-8", errors="replace")))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
         return records
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for index, line in enumerate(handle):
@@ -742,7 +788,9 @@ class CampaignRunner:
 
             state.stage = "collecting"
             save_campaign(state)
-            records = read_records_since(self.record_path, state.record_offset)
+            records = read_records_since(
+                self.record_path, state.record_offset, byte_offset=state.record_byte_offset
+            )
             state.records_captured = len(records)
 
             state.stage = "evaluating"
@@ -860,8 +908,10 @@ class CampaignRunner:
 
         # ARTEX 会尝试很多课程；只对预先准备的端点采基线会让其他端点没有正常 SQL 形状
         # 可对比。这里对每个端点懒采用第一条看起来干净的正常请求作为基线。
+        keys: list[str] = []
         for record in records:
             key = self._key(record)
+            keys.append(key)
             if self.provider.has_baseline(key):
                 continue
             if record.get("blocked") or not _plain_values(record):
@@ -874,9 +924,8 @@ class CampaignRunner:
                     observed_duration_ms=(record.get("response") or {}).get("duration_ms"),
                 )
 
-        for record in records:
+        for record, key in zip(records, keys):
             detection = record.get("detection") or {}
-            key = self._key(record)
             latency = (record.get("response") or {}).get("duration_ms")
             if record.get("blocked") is True:
                 # 请求从未到达靶场，general log 不可能出现对应 SQL。

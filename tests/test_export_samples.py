@@ -305,3 +305,42 @@ def test_sample_detail_endpoint(archive):
     assert blocked.status_code == 200
     assert blocked.json()["response"] is None
     assert client.get("/api/campaigns/c-test/samples/r-nope").status_code == 404
+
+
+def test_sample_detail_index_handles_append_and_in_place_rewrite(tmp_path):
+    """测试 JSONL 偏移索引能读取追加行，并在文件被原地重写后自动失效。"""
+    samples, records = _write(tmp_path, [
+        _sample("r-1", attack=True, success=True),
+        _sample("r-2", attack=True, success=False),
+    ])
+    assert export.sample_detail(samples, records, "c-test", "r-2")["request_id"] == "r-2"
+
+    with samples.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_sample("r-3", attack=True, success=True)) + "\n")
+    with records.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_record("r-3")) + "\n")
+    assert export.sample_detail(samples, records, "c-test", "r-3")["request_id"] == "r-3"
+
+    # 相同路径/相同长度的原地重写（inode 与大小不变）也必须被尾部字节校验识别。
+    samples.write_text("".join(
+        json.dumps(_sample(rid, attack=True, success=True)) + "\n" for rid in ("r-a", "r-b")
+    ), encoding="utf-8")
+    records.write_text("".join(
+        json.dumps(_record(rid)) + "\n" for rid in ("r-a", "r-b")
+    ), encoding="utf-8")
+    assert export.sample_detail(samples, records, "c-test", "r-b")["request_id"] == "r-b"
+
+
+def test_live_sample_detail_reuses_record_index_and_matches_campaign(tmp_path):
+    """测试实时详情按 (campaign, request_id) 索引定位，并能读取后续追加的记录。"""
+    records = tmp_path / "requests.jsonl"
+    first = {**_record("r-live-1"), "campaign_id": "c-live"}
+    records.write_text(json.dumps(first) + "\n", encoding="utf-8")
+    detail = export.live_sample_detail(records, "c-live", "r-live-1")
+    assert detail is not None and detail["request"]["path"] == "/login"
+    assert export.live_sample_detail(records, "c-other", "r-live-1") is None
+    second = {**_record("r-live-2", blocked=True), "campaign_id": "c-live"}
+    with records.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(second) + "\n")
+    detail = export.live_sample_detail(records, "c-live", "r-live-2")
+    assert detail is not None and detail["response"] is None
