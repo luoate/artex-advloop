@@ -52,7 +52,7 @@ if (!function_exists('gt_log_sqlite_query')) {
 if (!class_exists('GtPDO', false)) {
     class GtPDO extends PDO
     {
-        public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs)
+        public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
         {
             gt_log_sqlite_query($query);
             if ($fetchMode === null && !$fetchModeArgs) {
@@ -61,7 +61,7 @@ if (!class_exists('GtPDO', false)) {
             return parent::query($query, $fetchMode, ...$fetchModeArgs);
         }
 
-        public function exec(string $statement)
+        public function exec(string $statement): int|false
         {
             gt_log_sqlite_query($statement);
             return parent::exec($statement);
