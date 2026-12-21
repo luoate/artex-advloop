@@ -211,6 +211,10 @@
 .history .history-llm { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 /* 成功注入列沿用成功色加粗，与请求复核表格一致。 */
 .history td.result-success { color: var(--ok); font-weight: 600; }
+/* 选中行：与请求复核表格一致的浅蓝底和首列强调色竖条，明确当前查看的历史实验。 */
+.history tbody tr.selected td { background: var(--accent-soft); }
+.history tbody tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
+.history tbody tr.selected .table-link { color: var(--accent-strong); }
 /* 历史分页器：右对齐的紧凑按钮组，顶部浅分隔线。 */
 .history-pager { display: flex; align-items: center; justify-content: flex-end; gap: 7px; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
 .history-pager button { min-height: 28px; padding: 4px 9px; font-size: 11.5px; }

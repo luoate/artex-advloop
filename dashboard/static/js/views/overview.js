@@ -1330,10 +1330,13 @@ function renderHistory() {
     const llm = config.llm || {};
     const gateway = config.gateway || {};
     const title = el("td", null, "mono");
+    const isSelected = c.campaign_id === overviewCampaignId;
+    tr.classList.toggle("selected", isSelected);
     const button = el("button", c.campaign_id, "table-link");
     button.type = "button";
     button.dataset.overviewCampaign = c.campaign_id;
-    button.setAttribute("aria-pressed", String(c.campaign_id === overviewCampaignId));
+    button.setAttribute("aria-pressed", String(isSelected));
+    button.title = isSelected ? "当前选中的实验" : "点击切换查看该实验";
     title.append(button);
     // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 与难度便于排查。
     const lab = campaignLabLabel(c);
@@ -1348,12 +1351,13 @@ function renderHistory() {
     // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
     const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
       : c.review_revision === "unavailable" ? "不可读" : "已写入";
-    // 成功注入：展示按“入口 × 技术族”去重后的成功数，避免逐字符盲注放大。
+    // 成功注入：展示服务端真值确认成功的请求数，与请求复核“成功注入”筛选口径一致；
+    // 去重后的入口 × 技术族组数放在悬浮提示中，避免逐字符盲注放大的同时不造成两处数字不一致。
     const successAttempts = metrics.evasion?.successful_attempts;
     const successTechniques = metrics.evasion?.successful_techniques;
-    const successCell = el("td", count(successTechniques), "mono" + (Number.isFinite(successTechniques) && successTechniques > 0 ? " result-success" : ""));
-    if (Number.isFinite(successTechniques) && Number.isFinite(successAttempts)) {
-      successCell.title = `去重成功注入 ${count(successTechniques)} 个（入口 × 技术族）；成功请求 ${count(successAttempts)} 条`;
+    const successCell = el("td", count(successAttempts), "mono" + (Number.isFinite(successAttempts) && successAttempts > 0 ? " result-success" : ""));
+    if (Number.isFinite(successAttempts) && Number.isFinite(successTechniques)) {
+      successCell.title = `成功请求 ${count(successAttempts)} 条；去重后 ${count(successTechniques)} 组（入口 × 技术族）`;
     }
     const recall = metrics.detection?.recall;
     const recallCell = el("td", Number.isFinite(recall) ? (recall * 100).toFixed(1) + "%" : "—", "mono");
