@@ -35,7 +35,7 @@ services:
       test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uroot -p\"$$MARIADB_ROOT_PASSWORD\" --silent"]
       interval: 1s
       timeout: 3s
-      retries: 30
+      retries: 120
       start_period: 10s
     restart: "no"
     networks:

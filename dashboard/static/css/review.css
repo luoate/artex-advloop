@@ -46,8 +46,6 @@
 /* 选中行：浅蓝底，首列内侧 3px 强调色竖条作为强视觉标记。 */
 .review-table tr.selected td { background: var(--accent-soft); }
 .review-table tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
-/* 第 2 列（独立标签）与第 6 列（评估资格）使用次要文字色，降低视觉权重。 */
-.review-table td:nth-child(2), .review-table td:nth-child(6) { color: var(--muted); }
 /* 成功用成功色加粗显示。 */
 .review-table td.result-success { color: var(--ok); font-weight: 600; }
 /* 请求 ID 按钮与记录链接：取消按钮边框和背景，使用等宽强调色文字，允许长 ID 任意换行。 */
@@ -193,20 +191,11 @@
 body.lightbox-open { overflow: hidden; }
 
 /* ==================== 独立标注编辑器 ==================== */
-.annotation-editor { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
-.annotation-editor summary { color: var(--accent); cursor: pointer; font-weight: 600; }
 /* 字段纵向排列；操作行包含保存按钮与状态提示；历史记录使用有序列表展示时间线。 */
-.annotation-fields { display: grid; gap: 8px; margin-top: 12px; }
-.annotation-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
-#annotationHistory { display: grid; gap: 5px; margin: 10px 0 0; padding-left: 20px; font-size: 12px; }
-#annotationHistory li span { display: block; color: var(--muted); overflow-wrap: anywhere; }
-#annotationHistory li strong { margin-right: 7px; }
-.annotation-editor .hint { line-height: 1.55; }
 
 /* ==================== 响应式断点（Responsive） ==================== */
-/* <=1200px：双栏详情模式下隐藏第 6 列（评估资格）并压缩单元格左右内边距，给详情栏留空间。 */
+/* <=1200px：双栏详情模式下压缩单元格左右内边距，给详情栏留空间。 */
 @media (max-width: 1200px) {
-  .detailed .review-table :is(th, td):nth-child(6) { display: none; }
   .detailed .review-table :is(th, td) { padding-inline: 9px; }
 }
 /* <=920px：双栏改为纵向 flex，详情栏置顶（order: -1）并取消粘性定位与列表右边框。 */
@@ -220,15 +209,13 @@ body.lightbox-open { overflow: hidden; }
   #reviewDetail { order: -1; width: 100%; border-bottom: 1px solid var(--line); }
   #traceDetails { gap: 6px 14px; }
 }
-/* <=760px：状态码筛选不再拉伸；表格统一隐藏第 6 列并缩小边距。 */
+/* <=760px：状态码筛选不再拉伸；缩小表格边距。 */
 @media (max-width: 760px) {
   .search-tools #traceStatus { flex: 0 0 auto; }
-  .review-table :is(th, td):nth-child(6) { display: none; }
   .review-table th, .review-table td { padding-inline: 8px; }
 }
-/* <=600px：隐藏第 2 列（独立标签），首列加宽到 50%，链接字号略降；筛选按钮与详情标题更紧凑。 */
+/* <=600px：首列加宽到 50%，链接字号略降；筛选按钮与详情标题更紧凑。 */
 @media (max-width: 600px) {
-  .review-table :is(th, td):nth-child(2) { display: none; }
   .review-table th:first-child { width: 50%; }
   .review-table button, .record-link { font-size: 11.5px; }
   .detail-heading { gap: 4px; }

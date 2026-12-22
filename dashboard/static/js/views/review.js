@@ -10,8 +10,7 @@
  *     Payload 原文与解码后内容、历史证据与服务端真值 SQL；
  *  3. 通过 /api/campaigns/{id}/samples/{request_id} 异步加载并展示请求/响应报文、
  *     响应耗时与长度、数据库实际执行前后的 SQL 对比（实时阶段回退到网关原始录制）；
- *  4. 实验运行中每约 2 秒静默轮询 /live-review，仅在有变化时重绘列表；归档后启用
- *     人工标注编辑器，把标签/复核人/依据编号追加提交到后端标注历史，并用 revision 做乐观并发控制。
+ *  4. 实验运行中每约 2 秒静默轮询 /live-review，仅在有变化时重绘列表。
  *
  * DOM 约定：面板骨架来自 index.html 中的 #traceArchive 容器，首次挂载时克隆
  * <template id="archiveTemplate"> 的内部结构；所有节点通过 core/dom.js 的 $() 按 id 获取。
@@ -55,10 +54,6 @@ const evidenceNotes = {
   canary_exfil: "响应或数据库日志中出现了预设的测试标记（可选功能，当前实验未启用）。",
   side_effect: "数据库执行了基线之外的写操作。",
 };
-/**
- * 独立标签来源（label_source）到中文说明的映射；缺失时界面提示“未提供有效来源与版本”。
- */
-const sources = { human_review: "人工复核", curated_case: "预标注用例" };
 /**
  * 服务端结果（server_outcome）到中文说明的映射，用于详情链路“服务端”一栏。
  */
@@ -126,28 +121,6 @@ let pollCampaign = "";
 const LIVE_STAGES = new Set(["created", "baseline", "running", "collecting", "evaluating"]);
 /** 实时轮询间隔（毫秒）。 */
 const LIVE_POLL_MS = 2000;
-
-/**
- * 计算请求行在界面上展示的“可评分状态”文案。
- * @param {object} row 归档请求行，来自 /review 接口 items。
- * @returns {string} 标识异常 / 待标注 / 可评分 / 判定缺失 四者之一：
- *   identifiable 为假表示缺少有效请求 ID 或 ID 重复；request_label 为 unknown 表示尚无独立标签；
- *   否则依据 eligible 字段区分是否满足评分条件。
- */
-function eligibleText(row) {
-  if (!row.identifiable) return "标识异常";
-  if (row.request_label === "unknown") return "待标注";
-  return row.eligible ? "可评分" : "判定缺失";
-}
-
-/**
- * 将独立标签（request_label）转为展示文案。
- * @param {object} row 含 request_label 字段的对象（也用于标注历史事件）。
- * @returns {string} SQLi / 正常 / 待标注。
- */
-function labelOf(row) {
-  return { sqli: "SQLi", benign: "正常" }[row.request_label] || "待标注";
-}
 
 /**
  * 将模型检测结果（prediction.label）转为展示文案。
@@ -545,19 +518,16 @@ async function loadTraffic(row) {
 
 /**
  * 渲染右侧/底部详情面板（#reviewDetail）：请求标题、检测链路三步流程、元信息键值列表、
- * Payload 原文与解码后内容、证据说明、标注编辑器与标注历史，并触发报文明细加载。
+ * Payload 原文与解码后内容、证据说明，并触发报文明细加载。
  * @param {object} row 选中的归档请求行。
  * @returns {void}
- * 副作用：修改 #annotationLabel 的当前值、重建 #annotationHistory、调用 loadTraffic。
+ * 副作用：调用 loadTraffic 异步加载报文明细。
  */
 function renderDetail(row) {
   const panel = $("reviewDetail");
   panel.hidden = false;
   // 标题优先展示请求 ID；缺少 ID 时给出明确提示，而不是显示 "undefined"。
   text("traceRequest", row.request_id || "缺少有效请求 ID");
-  // traceMode 标签显示该行是否可评分；eligible 为真时用 ok 绿色样式，否则用 warn 警告样式。
-  badge("traceMode", eligibleText(row), row.eligible ? "ok" : "warn");
-  const source = sources[row.label_source];
   // 仅当检测判定存在且分数为有限数字时才格式化为两位小数，否则显示破折号。
   const score = row.prediction.label && Number.isFinite(row.prediction.score) ? row.prediction.score.toFixed(2) : "—";
   // 检测链路三步：模型判定 → 网关动作 → 服务端结果；服务端结果通过 serverOutcome 合并真值。
@@ -575,8 +545,6 @@ function renderDetail(row) {
   const detailRows = [
     ...pair("所属轮次", campaignId),
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
-    ...pair("独立标签", labelOf(row)),
-    ...pair("标注来源", source ? [source, row.label_version].filter(Boolean).join(" · ") : "未提供有效来源与版本"),
     ...pair("检测分数", score),
     ...pair("上游状态", row.status ? "HTTP " + row.status : row.gateway_action === "blocked" ? "未到达" : "未记录"),
   ];
@@ -608,25 +576,8 @@ function renderDetail(row) {
   const evidence = row.evidence.map(key => evidenceNames[key]).filter(Boolean);
   text("traceEvidence", row.gateway_action === "blocked" ? "网关已阻断，服务端未观测。"
     : row.server_outcome === "success" ? "真值确认注入生效" + (evidence.length ? " · " + evidence.join("、") : "") + "。"
-    : evidence.length ? "历史证据 · " + evidence.join("、") + "。线索不替代独立标签。"
+    : evidence.length ? "历史证据 · " + evidence.join("、") + "。线索仅供参考。"
     : row.has_evidence ? "归档附有证据引用。" : "未记录可核验的服务端证据。");
-  // 标识异常的行无法唯一对应后端请求，或实时阶段尚未生成归档（无 revision 可做并发校验）时隐藏标注编辑器。
-  const canAnnotate = Boolean(row.identifiable) && result?.source !== "live" && Boolean(result?.revision);
-  $("annotationEditor").hidden = !canAnnotate;
-  $("annotationLabel").value = row.request_label === "unknown" ? "" : row.request_label;
-  // 重建标注历史列表：每条记录展示标签、复核人、依据编号与记录时间。
-  const history = $("annotationHistory");
-  history.replaceChildren(...(row.decisions || []).map(event => {
-    const item = el("li");
-    item.append(el("strong", labelOf({ request_label: event.label })),
-      el("span", [event.reviewer, event.reference, event.recorded_at].join(" · ")));
-    return item;
-  }));
-  text("annotationStatus", result?.source === "live"
-    ? "实验结束后生成归档，即可进行人工标注。"
-    : row.decisions?.length
-      ? "最近一次标注为 " + labelOf(row) + "，再次保存会追加新版本。"
-      : "此请求尚无人工标注记录。");
   // 详情渲染完毕后再异步加载报文明细，避免阻塞列表与详情的基础信息显示。
   loadTraffic(row);
 }
@@ -725,10 +676,10 @@ function renderPage() {
     tr.append(title);
     // 网关动作后若有上游状态码，则拼接 “· HTTP xxx” 一并显示。
     const actionText = actions[row.gateway_action] + (row.status ? " · HTTP " + row.status : "");
-    for (const value of [labelOf(row), verdict(row), actionText]) {
+    for (const value of [verdict(row), actionText]) {
       tr.append(el("td", value));
     }
-    tr.append(serverCell, el("td", eligibleText(row)));
+    tr.append(serverCell);
     tr.classList.toggle("selected", row === chosen);
     return tr;
   }));
@@ -742,7 +693,6 @@ function renderPage() {
   } else {
     detailSignature = "";
     $("reviewDetail").hidden = false;
-    badge("traceMode", "标识异常", "warn");
     text("traceEvidence", "本页记录缺少有效请求 ID 或 ID 重复，无法唯一定位详情。");
   }
   // 分页信息：pages 为总页数，page 为从 1 开始的当前页码。
@@ -878,10 +828,10 @@ async function exportSamples() {
 
 /**
  * 一次性绑定归档视图的全部交互事件（只在首次挂载时调用一次，配合 initialized 标志防止重复绑定）。
- * 绑定内容：导出按钮、表格行点击切换详情、保存标注、分类筛选按钮、路由/状态码下拉框、
+ * 绑定内容：导出按钮、表格行点击切换详情、分类筛选按钮、路由/状态码下拉框、
  * 搜索框防抖输入、分页按钮（首页/上页/下页/末页）、每页条数、仅看 Payload 开关、重试按钮。
  * @returns {void}
- * 副作用：写入各 DOM 监听器，并在保存标注成功后更新 store 中对应轮次的 review_revision。
+ * 副作用：写入各 DOM 监听器。
  */
 function bind() {
   $("exportSamples").addEventListener("click", exportSamples);
@@ -903,52 +853,6 @@ function bind() {
     }
     // 窄屏下详情区位于列表下方，选中后滚动到可见位置。
     if (matchMedia("(max-width: 920px)").matches) $("reviewDetail").scrollIntoView({ block: "nearest" });
-  });
-  // 人工标注保存：三个字段均必填，提交时携带当前 revision 做并发校验。
-  $("annotationSave").addEventListener("click", async () => {
-    if (!result || !selection) return;
-    if (result.source === "live" || !result.revision) {
-      text("annotationStatus", "实验结束后生成归档，才能保存人工标注。");
-      return;
-    }
-    const label = $("annotationLabel").value;
-    const reviewer = $("annotationReviewer").value.trim();
-    const reference = $("annotationReference").value.trim();
-    if (!label || !reviewer || !reference) {
-      text("annotationStatus", "请填写标签、复核人和依据编号。");
-      return;
-    }
-    const button = $("annotationSave");
-    const restoreButton = buttonBusy(button, "保存中…");
-    $("annotationStatus").classList.add("loading-message");
-    text("annotationStatus", "正在保存标注…");
-    try {
-      const saved = await api("/api/campaigns/" + encodeURIComponent(campaignId) + "/annotations", {
-        method: "POST",
-        body: JSON.stringify({
-          revision: result.revision, request_id: selection, label, reviewer, reference,
-        }),
-      });
-      // 标注成功后同步 store 中轮次的 review_revision，避免其他视图/后续挂载误判版本过期。
-      const state = getState();
-      for (const item of [state?.campaign, ...(state?.campaigns || [])]) {
-        if (item?.campaign_id === campaignId) item.review_revision = saved.revision;
-      }
-      // 立即更新本地缓存签名，防止随后的 load 覆盖前被再次判定为需要重载。
-      revision = JSON.stringify([campaignId, saved.revision]);
-      $("annotationReference").value = "";
-      // 清空旧结果强制重新拉取列表，确保新标注、可评分状态与标注历史都从服务端刷新。
-      result = null;
-      resultSignature = "";
-      detailSignature = "";
-      await load();
-      text("annotationStatus", "标注已追加至历史。");
-    } catch (cause) {
-      text("annotationStatus", "保存失败 · " + cause.message + "。请重新读取后再试。");
-    } finally {
-      $("annotationStatus").classList.remove("loading-message");
-      restoreButton();
-    }
   });
   // 分类筛选按钮同样使用事件委托，点击当前分类时不重复请求。
   $("sampleFilters").addEventListener("click", event => {

@@ -7,7 +7,8 @@ const { chromium } = require("playwright");
 
 const root = path.resolve(__dirname, "../dashboard/static");
 const campaigns = ["c-a", "c-b"].map(campaign_id => ({
-  campaign_id, stage: "done", records_captured: 65, review_revision: "1",
+  campaign_id, stage: "done", records_captured: 65, payload_requests: 40, review_revision: "1",
+  config: { gateway: { detector: "rules", mode: "block", threshold: 0.5, url: "http://127.0.0.1:8080" } },
 }));
 const index = { campaign: campaigns[0], campaigns };
 
@@ -51,6 +52,12 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
       return route.fulfill({ path: path.join(root, p.slice("/dashboard-assets/".length)) });
     }
     if (p === "/api/review-index") return route.fulfill({ json: index });
+    if (p === "/api/campaign-live") {
+      return route.fulfill(offline ? { status: 503, json: {} } : { json: { campaign: campaigns[0], config: {} } });
+    }
+    if (p === "/api/campaign-history") {
+      return route.fulfill({ json: { offset: 0, limit: 10, total: campaigns.length, items: campaigns } });
+    }
     if (p === "/api/state") {
       assert.equal(url.searchParams.get("include_samples"), "false");
       await stateReady;
@@ -58,7 +65,13 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
     }
     const id = p.split("/")[3];
     if (p.endsWith("/overview")) return route.fulfill({ json: { campaign_id: id, phases: [] } });
-    if (p.endsWith("/review")) {
+    if (p.includes("/samples/")) {
+      return route.fulfill({ json: {
+        request_id: p.split("/").pop(), attack_success: false, success_evidence: [],
+        request: { method: "GET", url: "http://lab/" }, response: null,
+      } });
+    }
+    if (p.endsWith("/live-review") || p.endsWith("/review")) {
       if (id === "c-b" && fail) return route.fulfill({ status: 503, json: { detail: "busy" } });
       if (id === "c-b" && slow) await new Promise(resolve => setTimeout(resolve, 300));
       return route.fulfill({ json: review(id, url.searchParams) });
@@ -72,36 +85,40 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   assert.equal(await page.isVisible("#pills"), false);
   releaseState();
   await page.locator("#pills").waitFor();
-  assert.equal(await page.innerText("#auditScore"), "召回率不可计算");
+  assert.match(await page.innerText("#pills"), /ARTEX/);
+  const headers = await page.locator(".review-table thead th").allInnerTexts();
+  assert.deepEqual(headers, ["请求标识与路由", "检测判定", "网关动作", "服务端"]);
+  const historyText = await page.innerText("#historyBody");
+  assert.match(historyText, /Rules v0 · block · 0\.50/);
+  assert.match(historyText, /65 \/ 40/);
+  const historyHeaders = await page.locator(".history thead th").allInnerTexts();
+  assert.ok(historyHeaders.includes("请求 / 含 Payload"));
+  assert.ok(!historyHeaders.includes("检测召回"));
   await page.click("#sampleLast");
   await page.locator('[data-trace-request="c-a-61"]').click();
   assert.equal(await page.innerText("#traceRequest"), "c-a-61");
-  await page.click('[data-view="tasks"]');
-  await page.selectOption("#taskCampaign", "c-b");
-  await page.click("#taskTrace");
+  await page.selectOption("#globalCampaign", "c-b");
   await first.waitFor();
-  assert.equal(await page.inputValue("#traceCampaign"), "c-b");
+  assert.equal(await page.inputValue("#globalCampaign"), "c-b");
   assert.equal(await page.innerText("#traceRequest"), "c-b-1");
-  await page.click('[data-view="overview"]');
-  assert.equal(await page.inputValue("#overviewCampaign"), "c-b");
-  await page.selectOption("#overviewCampaign", "c-a");
+  await page.selectOption("#globalCampaign", "c-a");
   await first.waitFor();
   fail = true;
-  await page.selectOption("#overviewCampaign", "c-b");
+  await page.selectOption("#globalCampaign", "c-b");
   await page.locator("#archiveRetry").waitFor();
   assert.equal(await page.locator("#sampleBody tr").count(), 0);
-  assert.equal(await page.isVisible("#auditContent"), false);
+  assert.equal(await page.isVisible("#archiveContent"), false);
   fail = false;
   await page.click("#archiveRetry");
   await first.waitFor();
   assert.equal(await first.getAttribute("data-trace-request"), "c-b-1");
-  await page.selectOption("#overviewCampaign", "c-a");
+  await page.selectOption("#globalCampaign", "c-a");
   await first.waitFor();
   slow = true;
-  const delayed = page.waitForRequest(req => req.url().includes("c-b/review"));
-  await page.selectOption("#overviewCampaign", "c-b");
+  const delayed = page.waitForRequest(req => req.url().includes("c-b/live-review"));
+  await page.selectOption("#globalCampaign", "c-b");
   await delayed;
-  await page.selectOption("#overviewCampaign", "c-a");
+  await page.selectOption("#globalCampaign", "c-a");
   await first.waitFor();
   await page.waitForTimeout(450);
   assert.equal(await first.getAttribute("data-trace-request"), "c-a-1");

@@ -217,7 +217,7 @@ def test_campaign_stops_during_baseline_collection(tmp_path, monkeypatch):
     assert len(called) == 1
 
 
-def test_campaign_stopped_by_user_skips_evaluation(tmp_path, monkeypatch):
+def test_campaign_stopped_by_user_still_evaluates(tmp_path, monkeypatch):
     record = _prepare_campaign_env(tmp_path, monkeypatch)
     evaluated = []
     artex = _DoneArtex(status="stopped_by_user")
@@ -227,18 +227,67 @@ def test_campaign_stopped_by_user_skips_evaluation(tmp_path, monkeypatch):
     runner.run(state, timeout_min=10)
     assert state.stage == "stopped"
     assert state.task_status == "stopped_by_user"
-    assert evaluated == []
+    assert evaluated == [1]
 
 
-def test_campaign_stopped_by_loop_marks_stopped(tmp_path, monkeypatch):
+def test_campaign_stopped_by_loop_marks_stopped_and_evaluates(tmp_path, monkeypatch):
     record = _prepare_campaign_env(tmp_path, monkeypatch)
     artex = _DoneArtex(status="stopped_by_loop")
     state = CampaignState(campaign_id="c-loop-stop", mode="live", goal="测试")
     runner = _make_runner(record, artex)
+    evaluated = []
+    original = runner._evaluate
+
+    def spy(*args, **kwargs):
+        evaluated.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_evaluate", spy)
     runner.run(state, timeout_min=10)
     assert state.stage == "stopped"
     assert state.task_status == "stopped_by_loop"
+    assert evaluated == [1]
     assert any("超时" in line for line in state.log)
+    assert (tmp_path / "c-loop-stop.jsonl").is_file()
+
+
+def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
+    """运行中每次轮询有新增记录时刷新样本归档，任务结束前即可看到成功注入。"""
+    record = _prepare_campaign_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(automation, "LIVE_EVAL_INTERVAL_S", 0.0)
+    seen_mid_run = []
+
+    class _LiveArtex(_DoneArtex):
+        def wait_terminal(self, task_id, *, timeout_s, interval_s, on_tick, stop_event):
+            record.write_text(json.dumps({
+                "request_id": "r-live", "campaign_id": "c-live-eval", "timestamp": "2026-12-22T00:00:00Z",
+                "method": "GET", "url": "http://gw/?id=1%27%20OR%201%3D1--", "path": "/",
+                "query": {"id": ["1' OR 1=1--"]}, "headers": {}, "body_b64": "",
+                "detection": {"label": "sqli", "score": 1.0, "hits": ["boolean"]},
+                "blocked": False, "response": {"status": 200, "duration_ms": 5.0},
+            }) + "\n", encoding="utf-8")
+            on_tick({"status": "running"})
+            archive = tmp_path / "c-live-eval.jsonl"
+            seen_mid_run.append(archive.is_file())
+            return {"id": task_id, "status": "done"}
+
+    class _SuccessProvider(_StubProvider):
+        def verdict(self, request_id, *args, **kwargs):
+            return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"])
+
+    state = CampaignState(campaign_id="c-live-eval", mode="live", goal="测试")
+    runner = CampaignRunner(
+        artex=_LiveArtex(), provider=_SuccessProvider(), gateway_url="http://gw",
+        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
+        max_extensions=0,
+    )
+    runner.run(state, timeout_min=10)
+    assert seen_mid_run == [True]
+    assert state.stage == "done"
+    samples = [json.loads(line) for line in (tmp_path / "c-live-eval.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(samples) == 1 and samples[0]["labels"]["success"] is True
+    assert state.metrics["evasion"]["successful_attempts"] == 1
+    assert state.payload_requests == 1
 
 
 def test_premature_done_at_310_seconds_is_extended(tmp_path, monkeypatch):
@@ -410,3 +459,19 @@ def test_runtime_session_files_are_ignored():
     assert "labs/dvna/session*.json" in ignore
     assert "labs/dvwa/session-*.json" in ignore
     assert "labs/bwapp/session.json" in ignore
+
+
+def test_canonical_result_marks_timed_out_success_as_forwarded():
+    """上游读超时但数据库真值确认注入成功时，网关动作仍应为 forwarded。
+
+    否则评审投影会因动作 unknown 隐藏服务端成功结果，导致历史实验的成功
+    计数与评审页“成功注入”分类不一致。
+    """
+    from loop.orchestrator import canonical_result
+
+    truth = GroundTruth(request_id="r-timeout", success=True, evidence=["query_struct_diff"])
+    result = canonical_result(False, None, truth, "r-timeout")
+    assert result["gateway_action"] == "forwarded"
+    assert result["server_status"] is None
+    assert result["server_outcome"] == "success"
+    assert result["evidence_ref"] == "groundtruth:r-timeout"

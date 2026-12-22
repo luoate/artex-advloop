@@ -174,12 +174,11 @@
         <div class="table-scroll">
           <table class="history" aria-label="历史实验">
             <thead><tr>
-              <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">模式</th><th scope="col">状态</th>
-              <th scope="col" class="mono" title="网关录制的请求数 / 提取出的样本数">请求 / 样本</th>
+              <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
+              <th scope="col" class="mono" title="网关录制的请求数 / 含 Payload 的请求数">请求 / 含 Payload</th>
               <th scope="col" class="mono" title="服务端真值确认成功的请求数（与请求复核“成功注入”口径一致，悬浮查看去重技术组数）">成功注入</th>
-              <th scope="col" class="mono" title="检测器对含 Payload 样本的召回率">检测召回</th>
               <th scope="col" title="真实攻击模式使用的 LLM 模型">LLM</th>
-              <th scope="col">归档文件</th><th scope="col">开始时间（北京时间）</th><th scope="col">耗时</th>
+              <th scope="col">归档文件</th><th scope="col">开始时间</th><th scope="col" title="实验结束前的耗时按当前时间实时刷新">耗时</th>
             </tr></thead>
             <tbody id="historyBody"><tr><td colspan="11" class="empty">暂无记录</td></tr></tbody>
           </table>
@@ -316,9 +315,9 @@
           <div class="review-columns">
             <div class="requests-list">
               <div class="table-scroll">
-                <!-- 归档请求表格：六列分别为请求标识/路由、独立标签、检测判定、网关动作、服务端证据、评估资格。 -->
+                <!-- 归档请求表格：四列分别为请求标识/路由、检测判定、网关动作、服务端证据。 -->
                 <table class="review-table" aria-label="请求记录">
-                  <thead><tr><th scope="col">请求标识与路由</th><th scope="col">独立标签</th><th scope="col">检测判定</th><th scope="col">网关动作</th><th scope="col">服务端</th><th scope="col">评估资格</th></tr></thead>
+                  <thead><tr><th scope="col">请求标识与路由</th><th scope="col">检测判定</th><th scope="col">网关动作</th><th scope="col">服务端</th></tr></thead>
                   <tbody id="sampleBody"></tbody>
                 </table>
               </div>
@@ -344,7 +343,7 @@
             </div>
             <!-- 请求详情栏：默认隐藏，选中列表行后显示；aria-live 便于读屏感知选中内容切换。 -->
             <section id="reviewDetail" hidden aria-label="请求详情" aria-live="polite">
-              <div class="detail-heading"><h3>请求档案</h3><span id="traceMode" class="tag"></span></div>
+              <div class="detail-heading"><h3>请求档案</h3></div>
               <strong id="traceRequest"></strong>
               <!-- 请求链路步骤（例如 请求 → 网关 → 靶场/服务端），由 trace 视图生成 li 项。 -->
               <ol id="reviewFlow" aria-label="已归档的请求链路"></ol>
@@ -396,27 +395,6 @@
                   <iframe id="traceResponseFrame" class="response-frame" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="HTML 响应渲染预览" hidden></iframe>
                 </details>
               </section>
-              <!-- 独立标注编辑器：与检测器判定分离，供人工复核记录标签、复核人和依据编号。 -->
-              <details class="annotation-editor" id="annotationEditor" hidden>
-                <summary>独立标注</summary>
-                <div class="annotation-fields">
-                  <label>独立标签
-                    <select id="annotationLabel" name="annotationLabel" autocomplete="off">
-                      <option value="">请选择</option>
-                      <option value="sqli">SQLi</option>
-                      <option value="benign">正常</option>
-                    </select>
-                  </label>
-                  <label>复核人 <input id="annotationReviewer" name="annotationReviewer" autocomplete="off" placeholder="姓名或标识…"></label>
-                  <label>依据编号 <input id="annotationReference" name="annotationReference" autocomplete="off" spellcheck="false" placeholder="工单 / 样本 / 记录编号…"></label>
-                </div>
-                <div class="annotation-actions">
-                  <button type="button" class="primary" id="annotationSave">保存标注</button>
-                  <span class="hint" id="annotationStatus" role="status" aria-live="polite"></span>
-                </div>
-                <!-- 标注历史列表：由脚本渲染此前的标注明细。 -->
-                <ul id="annotationHistory" aria-label="标注历史"></ul>
-              </details>
             </section>
           </div>
         </div>

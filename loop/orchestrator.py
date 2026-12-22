@@ -269,6 +269,11 @@ def canonical_result(blocked: bool, status, truth, request_id: str) -> dict:
         }
     valid_status = status if type(status) is int and 100 <= status <= 599 else None
     action = "forwarded" if valid_status is not None else "unknown"
+    # 上游响应超时/丢失时状态码为空，但若服务端真值证明 SQL 已在靶场执行，
+    # 说明请求确实已被网关转发，不能把动作降级为 unknown（否则评审页会
+    # 把这条成功注入排除在成功计数之外）。
+    if action == "unknown" and truth is not None and truth.success:
+        action = "forwarded"
     if truth is None or not request_id:
         outcome, ref = "unknown", None
     else:

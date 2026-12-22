@@ -102,22 +102,24 @@ function renderAuth(state) {
   const signature = [artex.reachable, artex.connected, artex.initialized, artex.error].join("|");
   if (signature === lastAuthSig) return;
   lastAuthSig = signature;
+  const artexUrl = browserUrl(artex.url) || artex.url || "";
+  const setupUrl = browserUrl(`${(artex.url || "").replace(/\/+$/, "")}/setup`);
 
   if (!artex.reachable) {
     badge("authTag", "不可达", "bad");
-    $("authBody").innerHTML = `<div class="hint">无法访问 ${escapeHtml(artex.url || "")}，请确认 ARTEX 容器在运行。</div>`;
+    $("authBody").innerHTML = `<div class="hint">无法访问 ${escapeHtml(artexUrl)}，请确认 ARTEX 容器在运行。</div>`;
     return;
   }
   if (artex.connected) {
     badge("authTag", "已连接", "ok");
-    $("authBody").innerHTML = `<div class="hint">已自动连接：<code>${escapeHtml(artex.url)}</code>。凭据保存在本机，重启控制台后会自动登录。</div>`;
+    $("authBody").innerHTML = `<div class="hint">已自动连接：<code>${escapeHtml(artexUrl)}</code>。凭据保存在本机，重启控制台后会自动登录。</div>`;
     return;
   }
   if (!artex.initialized) {
     badge("authTag", "需初始化", "warn");
     // 未初始化时引导用户在新标签页完成 ARTEX /setup，随后控制台会自动保存凭据并连接。
     $("authBody").innerHTML = `<div class="hint">ARTEX 尚未初始化。请先打开
-      <a href="${escapeHtml(artex.url || "")}/setup" target="_blank" rel="noreferrer">ARTEX 初始化页面</a>
+      <a href="${escapeHtml(setupUrl)}" target="_blank" rel="noreferrer">ARTEX 初始化页面</a>
       设置管理员密码；完成一次后控制台会保存凭据并自动连接。</div>`;
     return;
   }
@@ -231,17 +233,56 @@ function renderLabs(state) {
 }
 
 /**
- * 校验并解析靶场的访问入口地址。
- * @param {object} lab 靶场目录项，使用其 entry_url 字段。
- * @returns {string} 仅允许 http:/https: 协议的绝对 URL；解析失败、为空或协议不符合时返回空字符串。
+ * 判断主机名是否只能在服务器本机访问（回环地址或容器内部的单标签服务名）。
+ * @param {string} hostname URL.hostname 的值。
+ * @returns {boolean} 属于本机/内部主机时返回 true。
  */
-function labEntryUrl(lab) {
+function isServerLocalHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]"
+    || (host !== "" && !host.includes(".") && !host.includes(":"));
+}
+
+/**
+ * 把仅服务器本机可访问的 URL 改写为当前浏览器所在主机，避免局域网访问时跳到 127.0.0.1。
+ * @param {string} rawUrl 后端返回的 URL（如 ARTEX 地址）。
+ * @returns {string} 仅允许 http:/https: 协议的绝对 URL；解析失败或协议不符合时返回空字符串。
+ */
+function browserUrl(rawUrl) {
+  let url;
   try {
-    const url = new URL(lab.entry_url || "", window.location.href);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    url = new URL(rawUrl || "", window.location.href);
   } catch {
     return "";
   }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  if (isServerLocalHost(url.hostname) && url.hostname.toLowerCase() !== window.location.hostname.toLowerCase()) {
+    url.hostname = window.location.hostname;
+  }
+  return url.href;
+}
+
+/**
+ * 校验并解析靶场的访问入口地址。
+ * 局域网访问时，靶场入口（loopback 端口 18080-18085）只绑定服务器回环，需改用监听所有网卡的网关端口。
+ * @param {object} lab 靶场目录项，使用其 entry_url 与 gateway_port 字段。
+ * @returns {string} 仅允许 http:/https: 协议的绝对 URL；解析失败、为空或协议不符合时返回空字符串。
+ */
+function labEntryUrl(lab) {
+  let url;
+  try {
+    url = new URL(lab.entry_url || "", window.location.href);
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  const currentHost = window.location.hostname;
+  const currentIsLocal = isServerLocalHost(currentHost);
+  if (!currentIsLocal && isServerLocalHost(url.hostname) && url.hostname.toLowerCase() !== currentHost.toLowerCase()) {
+    url.hostname = currentHost;
+    if (lab.gateway_port) url.port = String(lab.gateway_port);
+  }
+  return url.href;
 }
 
 /**

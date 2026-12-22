@@ -72,3 +72,20 @@ def test_data_statements_filters_plumbing():
     assert len(kept) == 1
     # 唯一保留的是真正的业务查询语句
     assert kept[0].sql.startswith("SELECT * FROM users")
+
+
+def test_single_digit_hour_lines_are_parsed():
+    """MariaDB 在凌晨会把小时输出为一位数字（如 ``261222  2:32:55``）。
+
+    预期：带单数字小时的完整日志行能正确解析，而不是被当作噪声丢弃。
+    """
+    log = (
+        "261222  2:32:55\t    48 Connect\tsqli@host on security using TCP/IP\n"
+        "\t    48 Query\tSET @gt_req='r-94ed'\n"
+        "\t    48 Init DB\tsecurity\n"
+        "261222  2:32:55\t    48 Query\tSELECT * FROM users WHERE id=('1') LIMIT 0,1\n"
+        "\t    48 Quit\t\n"
+    )
+    grouped = group_by_request(parse_general_log(log.splitlines()))
+    kept = data_statements(grouped["r-94ed"])
+    assert [stmt.sql for stmt in kept] == ["SELECT * FROM users WHERE id=('1') LIMIT 0,1"]

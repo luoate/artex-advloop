@@ -168,6 +168,25 @@ def test_live_review_uses_archive_when_finished(archive):
     assert {row["request_id"] for row in payload_only["items"]} == {"r-hit", "r-miss"}
 
 
+def test_live_review_marks_active_archive_as_live(archive, monkeypatch):
+    """运行中已写出周期评估归档时，数据取自归档但 source 仍为 live，保留实时轮询与操作限制。"""
+    client, write = archive
+    write([{
+        "request_id": "r-live-hit", "request": {"method": "GET", "url": "http://example.test/?id=1"},
+        "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--"},
+        "prediction": {"label": "sqli"}, "ground_truth": {"success": True},
+        "gateway_action": "forwarded", "server_status": 200, "server_outcome": "success",
+        "evidence_ref": "e-live",
+    }])
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 1})
+    monkeypatch.setattr(server, "_reconcile_stale_campaign", lambda record: record)
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert data["source"] == "live"
+    assert data["counts"]["success"] == 1
+    assert data["items"][0]["server_outcome"] == "success"
+
+
 def test_review_exposes_server_outcome_for_live_bypass_rows(archive):
     """测试复核项为实时绕过（被检测器判 benign 但真值成功）的行暴露完整真值与证据。
 

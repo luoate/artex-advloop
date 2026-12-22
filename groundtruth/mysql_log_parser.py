@@ -24,7 +24,7 @@ from dataclasses import dataclass
 # 正则同时兼容 ISO 时间戳（带 T/空格、可选小数秒和 Z）与 YYMMDD HH:MM:SS。
 LOG_LINE_RE = re.compile(
     r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)"
-    r"|\d{6}\s+\d{2}:\d{2}:\d{2})"
+    r"|\d{6}\s+\d{1,2}:\d{2}:\d{2})"
     r"\s+(?P<thread>\d+)\s+"
     r"(?P<command>Close stmt|Init DB|Change user|Field List|Query|Connect|Prepare"
     r"|Execute|Statistics|Quit|Ping|Shutdown|Killed)"
@@ -122,6 +122,12 @@ def apply_grouping(
         statements: 本次新解析出的语句列表。
     """
     for statement in statements:
+        # 连接线程号可能被数据库复用（尤其是服务重启后）；Connect/Quit 明确标志
+        # 一次会话的边界，必须清掉旧的请求归属，否则后续未带标记的查询会被
+        # 错误归到上一个请求。
+        if statement.command.lower() in ("connect", "quit"):
+            current.pop(statement.thread_id, None)
+            continue
         marker = extract_request_marker(statement.sql)
         if marker is not None:
             # 遇到新的标记：切换该线程当前归属，并确保该请求在结果中有条目。

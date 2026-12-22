@@ -200,8 +200,8 @@
 .history-tools { display: flex; align-items: center; gap: 12px; }
 .history-tools label { display: flex; align-items: center; gap: 7px; margin: 0; white-space: nowrap; }
 .history-tools select { width: auto; min-width: 68px; min-height: 28px; padding: 3px 22px 3px 7px; background: var(--panel); font-family: var(--mono); font-size: 12px; }
-/* 历史表格横向最小宽度 1040px，保证多列不挤压换行；单元格默认不换行。 */
-.history { min-width: 1040px; }
+/* 历史表格横向最小宽度 1160px，保证多列不挤压换行；单元格默认不换行。 */
+.history { min-width: 1080px; }
 .history td, .history th { white-space: nowrap; }
 /* 首列实验 ID：最大宽度 190px，单行省略；内部链接同样截断，完整 ID 可通过 title 查看。 */
 .history td:first-child { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
@@ -209,6 +209,7 @@
 /* 靶场与路由列限制最大宽度并单行省略，完整内容通过 title 悬浮查看。 */
 .history .history-lab { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 .history .history-llm { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.history .history-gateway { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
 /* 成功注入列沿用成功色加粗，与请求复核表格一致。 */
 .history td.result-success { color: var(--ok); font-weight: 600; }
 /* 选中行：与请求复核表格一致的浅蓝底和首列强调色竖条，明确当前查看的历史实验。 */
@@ -368,16 +369,16 @@
 .candidate-lab .lab-name .muted { font-weight: 400; font-size: 11px; }
 
 /* ==================== 页面级响应式断点（Responsive） ==================== */
-/* <=1200px：历史实验表格隐藏检测召回与 LLM 列，并收紧最小宽度，优先保留关键状态信息。 */
+/* <=1200px：历史实验表格隐藏 LLM 列，并收紧最小宽度，优先保留关键状态信息。 */
 @media (max-width: 1200px) {
-  .history { min-width: 860px; }
-  .history th:nth-child(7), .history td:nth-child(7),
+  .history { min-width: 920px; }
   .history th:nth-child(8), .history td:nth-child(8) { display: none; }
 }
-/* <=760px：继续隐藏模式、归档与开始时间列，仅保留 ID、靶场、状态、请求/样本、成功注入与耗时。 */
+/* <=760px：继续隐藏模式、检测网关、归档与开始时间列，仅保留 ID、靶场、状态、请求/含 Payload、成功注入与耗时。 */
 @media (max-width: 760px) {
   .history { min-width: 640px; }
   .history th:nth-child(3), .history td:nth-child(3),
+  .history th:nth-child(4), .history td:nth-child(4),
   .history th:nth-child(9), .history td:nth-child(9),
   .history th:nth-child(10), .history td:nth-child(10) { display: none; }
 }

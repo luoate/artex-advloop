@@ -1713,7 +1713,10 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
             raise HTTPException(404, str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
-        return {**data, "available": True, "source": "archive"}
+        # 运行中已由 CampaignRunner 周期评估写出归档时，数据来自归档但对外仍标记为实时，
+        # 让前端保持实时轮询并禁用导出/标注，直到任务真正结束。
+        active = campaign.get("stage") in ACTIVE_CAMPAIGN_STAGES
+        return {**data, "available": True, "source": "live" if active else "archive"}
 
     rows = _live_review_rows(campaign_id, campaign)
     empty_response = {
@@ -2015,7 +2018,7 @@ def review_index() -> dict:
     current, campaigns = _campaign_index()
     fields = ("campaign_id", "stage", "mode", "lab_id", "task_id", "task_status", "target",
               "started_at", "finished_at", "records_captured", "record_byte_offset",
-              "samples", "review_revision")
+              "samples", "payload_requests", "review_revision")
 
     def project(record: dict) -> dict:
         """只保留白名单中的字段，过滤掉实验记录里其余大体积/敏感内容。"""
@@ -2105,7 +2108,7 @@ def campaign_live() -> dict:
             for key in (
                 "campaign_id", "mode", "stage", "lab_id", "task_id", "task_status",
                 "target", "started_at", "finished_at", "record_byte_offset",
-                "records_captured", "samples", "error",
+                "records_captured", "samples", "benign", "payload_requests", "families", "metrics", "error",
             )
             if key in campaign
         }

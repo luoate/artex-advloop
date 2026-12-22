@@ -40,6 +40,8 @@ from loop.orchestrator import _blocked_response, canonical_result, capture_basel
 CAMPAIGN_DIR = "reports/campaigns"
 # 实时/模拟 campaign 生成的样本 JSONL 保存目录。
 SAMPLE_DIR = "dataset/samples"
+# 运行中实时评估的最小间隔（秒），避免每次等待轮询都重写整份样本归档。
+LIVE_EVAL_INTERVAL_S = 10.0
 # 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
@@ -84,6 +86,7 @@ class CampaignState:
       record_byte_offset: 运行开始时记录文件的字节大小（辅助定位，当前未用于截取）。
       records_captured : 本次运行期间网关新增的记录条数（on_tick 中持续更新）。
       samples/benign   : 攻击尝试样本数与正常流量数（实时评估后填充）。
+      payload_requests : 含有效 Payload 的请求数（payload.raw/decoded 非空）。
       payloads         : payload 数量（实时模式下等于 attack attempts，模拟模式为回放样本数）。
       families         : 各技术家族样本计数。
       metrics          : 检测指标、按家族召回、逃逸与流量统计。
@@ -109,6 +112,7 @@ class CampaignState:
     records_captured: int = 0
     samples: int = 0
     benign: int = 0
+    payload_requests: int = 0
     payloads: int = 0
     families: dict = field(default_factory=dict)
     metrics: dict = field(default_factory=dict)
@@ -592,14 +596,27 @@ def _suspicious_sql(sql: str) -> bool:
     )
 
 
+def _has_payload(sample: dict) -> bool:
+    """判断样本是否携带非空 Payload，口径与请求复核页“仅含 Payload”一致。"""
+    payload = sample.get("payload") or {}
+    return bool(str(payload.get("raw") or "").strip()
+                or str(payload.get("decoded") or "").strip())
+
+
 def _write_jsonl(path: str, rows: list[dict]) -> None:
-    """将样本列表以 UTF-8 JSONL 覆盖写入 path；自动创建父目录。"""
+    """将样本列表以 UTF-8 JSONL 原子覆盖写入 path；自动创建父目录。
+
+    先写同目录临时文件再 os.replace，避免运行中实时评估刷新归档时，
+    控制台读到半截 JSONL。
+    """
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
 
 
 class CampaignRunner:
@@ -687,15 +704,18 @@ class CampaignRunner:
              - 每次 tick 保存状态；
           5. 循环 wait_terminal 直到终态：
              - 若任务被用户停止或等待超时（stopped_by_user/stopped_by_loop），
-               直接标记 stage=stopped 并跳过评估；
+               记录停止原因并退出循环，仍继续收尾评估（保留已有样本与指标）；
              - 若状态为 done、续跑次数未超限、已耗时间 < timeout 的 80% 且未停止，
                判定为“过早完成”，追加 continuation goal 让 ARTEX 继续（revive 任务）；
                add_goal 失败则恢复之前状态并退出循环；
              - 否则结束循环；
-          6. stage=collecting：读取本次新增记录并更新 records_captured；
-          7. stage=evaluating：调用 _evaluate 生成带标签样本与指标；
-          8. stage=done；ArtexError 或其他异常 -> 记录 error 并 stage=failed；
-          9. finally：写入 finished_at 并保存状态。
+          6. 运行期间 on_tick 每隔 LIVE_EVAL_INTERVAL_S 对新增记录做一次不冻结日志的
+             实时评估并刷新样本归档，让仪表盘在任务结束前就能显示成功注入与指标；
+          7. stage=collecting：读取本次新增记录并更新 records_captured；
+          8. stage=evaluating：调用 _evaluate 生成带标签样本与指标；
+          9. 正常结束 stage=done，用户停止或超时 stage=stopped；
+             ArtexError 或其他异常 -> 记录 error 并 stage=failed；
+         10. finally：写入 finished_at 并保存状态。
         """
         try:
             clear_active_campaign()
@@ -766,15 +786,19 @@ class CampaignRunner:
             state.note(f"ARTEX 任务已创建: {state.task_id}")
             save_campaign(state)
 
+            last_live_eval = 0.0
+            last_live_count = 0
+
             def on_tick(task_snapshot: dict) -> None:
-                """wait_terminal 每次轮询时的回调：同步状态、处理启动卡死并统计新增记录。
+                """wait_terminal 每次轮询时的回调：同步状态、处理启动卡死、统计并实时评估新增记录。
 
                 参数：
                   task_snapshot: ARTEX 返回的任务快照字典（含 status、worker_actual_count 等）。
                 副作用：
-                  更新 state.task_status / records_captured 并保存 campaign 状态；
-                  满足条件时可能对任务执行一次 pause/resume 控制操作。
+                  更新 state.task_status / records_captured，按间隔刷新样本归档与指标，
+                  并保存 campaign 状态；满足条件时可能对任务执行一次 pause/resume 控制操作。
                 """
+                nonlocal last_live_eval, last_live_count
                 state.task_status = task_snapshot.get("status", "")
                 # ARTEX 偶尔会让刚创建的任务停留在 "created" 且没有 worker
                 # （在长时间空闲后观察到）。resume 会重新走准入并启动 worker。
@@ -796,11 +820,32 @@ class CampaignRunner:
                 state.records_captured = max(
                     0, count_records(self.record_path) - state.record_offset
                 )
+                # 运行中定期评估新增记录：不冻结日志，且单条判定不等待日志落盘，
+                # 未落盘的请求在下一轮评估时会被纠正；任务结束后再做一次冻结评估。
+                now = time.monotonic()
+                if (
+                    state.records_captured > last_live_count
+                    and now - last_live_eval >= LIVE_EVAL_INTERVAL_S
+                ):
+                    last_live_eval = now
+                    last_live_count = state.records_captured
+                    try:
+                        live_records = read_records_since(
+                            self.record_path, state.record_offset,
+                            byte_offset=state.record_byte_offset,
+                        )
+                        self._evaluate(
+                            state, live_records, settle=False,
+                            log_timeout_s=0.0, announce=False,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 实时评估失败不拖垮任务
+                        state.note(f"实时评估失败: {type(exc).__name__}: {exc}")
                 save_campaign(state)
 
             # deadline 在任务超时基础上多给 120 秒宽限，覆盖网络与 ARTEX 收尾延迟。
             deadline = time.monotonic() + timeout_min * 60 + 120
             extensions = 0
+            stopped = False
             while True:
                 final = self.artex.wait_terminal(
                     state.task_id,
@@ -811,12 +856,12 @@ class CampaignRunner:
                 )
                 state.task_status = final.get("status", "")
                 if state.task_status in ("stopped_by_user", "stopped_by_loop"):
-                    state.stage = "stopped"
+                    stopped = True
                     if state.task_status == "stopped_by_user":
                         state.note("实验已被用户停止")
                     else:
                         state.note("等待 ARTEX 任务超时，已暂停任务")
-                    return state
+                    break
                 elapsed = time.monotonic() - self._task_created_at
                 # 过早完成判定：done + 仍可续跑 + 耗时不到超时的 80% + 未被用户停止。
                 premature = (
@@ -860,7 +905,7 @@ class CampaignRunner:
             state.stage = "evaluating"
             save_campaign(state)
             self._evaluate(state, records)
-            state.stage = "done"
+            state.stage = "stopped" if stopped else "done"
         except ArtexError as exc:
             state.error = str(exc)
             state.stage = "failed"
@@ -910,14 +955,21 @@ class CampaignRunner:
         names = sorted({name for name in names if name}) or ["id"]
         return endpoint_key(self.lab_id, record.get("method", "GET"), record.get("path", ""), names)
 
-    def _evaluate(self, state: CampaignState, records: list[dict]) -> None:
+    def _evaluate(self, state: CampaignState, records: list[dict], *,
+                  settle: bool = True, log_timeout_s: float | None = None,
+                  announce: bool = True) -> None:
         """对本次运行采集的网关记录做真值判定、打标签、统计指标并写出样本文件。
 
         参数：
-          state  : 当前 campaign 状态（原地更新 samples/benign/payloads/families/metrics）。
-          records: 本次运行新增的网关记录列表。
+          state        : 当前 campaign 状态（原地更新 samples/benign/payloads/families/metrics）。
+          records      : 本次运行新增的网关记录列表。
+          settle       : 是否调用 provider.settle 冻结 general log；任务结束后为 True，
+                         运行中实时评估必须为 False，否则后续请求不会再被解析。
+          log_timeout_s: 传给 provider.verdict/peek_sql 的等待日志超时；None 使用默认值，
+                         运行中实时评估传 0 以跳过等待、由下一轮评估纠正。
+          announce     : 是否追加“评估完成”日志（运行中高频评估不刷屏）。
         副作用：
-          调用 provider.settle（若存在）冻结 general log；
+          按 settle 调用 provider.settle（若存在）冻结 general log；
           可能为先前未准备基线的端点懒捕获基线；
           逐条调用 provider.verdict；
           写出 dataset/samples/<campaign_id>.jsonl。
@@ -941,7 +993,8 @@ class CampaignRunner:
              请求才算正常流量，不计为漏报；benign 计数器累加；
              写入 labels.is_attack / success=injected / evaded=injected and not flagged。
           5. state.samples 统计 is_attack 为真的样本数，state.benign=正常流量数，
-             state.payloads 与攻击尝试数相同；统计 payload 家族分布；
+             state.payload_requests 统计含 Payload 的请求数，state.payloads 与攻击尝试数相同；
+             统计 payload 家族分布；
           6. 指标：binary_metrics（基于 is_attack 标签与 detection.label）、
              recall_by_family、evasion_stats，以及 traffic 摘要（请求总数、攻击尝试数、
              正常流量数与说明性 note：实时流量没有人工正常语料，precision 不可与
@@ -953,10 +1006,10 @@ class CampaignRunner:
 
         # 评估发生在任务进入终态之后，此时本次运行产生的所有查询都应已写入 general log。
         # 冻结它可以把每个“等待该请求日志行”的最多 5 秒轮询降为字典查找。
-        settle = getattr(self.provider, "settle", None)
-        if callable(settle):
+        settle_fn = getattr(self.provider, "settle", None)
+        if settle and callable(settle_fn):
             try:
-                settle()
+                settle_fn()
             except OSError:
                 pass
 
@@ -980,7 +1033,10 @@ class CampaignRunner:
                 continue
             if record.get("blocked") or not _plain_values(record):
                 continue
-            sqls = self.provider.peek_sql(record.get("request_id", ""))
+            if log_timeout_s is None:
+                sqls = self.provider.peek_sql(record.get("request_id", ""))
+            else:
+                sqls = self.provider.peek_sql(record.get("request_id", ""), timeout_s=log_timeout_s)
             if sqls and not any(_suspicious_sql(sql) for sql in sqls):
                 self.provider.capture_baseline(
                     key,
@@ -998,8 +1054,11 @@ class CampaignRunner:
                 truth = GroundTruth(request_id=record.get("request_id", ""), success=False)
             else:
                 try:
+                    kwargs = {"key": key, "observed_duration_ms": latency}
+                    if log_timeout_s is not None:
+                        kwargs["timeout_s"] = log_timeout_s
                     truth = self.provider.verdict(
-                        record.get("request_id", ""), key=key, observed_duration_ms=latency
+                        record.get("request_id", ""), **kwargs
                     )
                 except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
@@ -1018,6 +1077,7 @@ class CampaignRunner:
 
         state.samples = sum(1 for s in samples if s["labels"]["is_attack"])
         state.benign = benign
+        state.payload_requests = sum(1 for s in samples if _has_payload(s))
         state.payloads = state.samples
         families: dict[str, int] = {}
         for sample in samples:
@@ -1039,7 +1099,8 @@ class CampaignRunner:
         }
 
         _write_jsonl(os.path.join(SAMPLE_DIR, f"{state.campaign_id}.jsonl"), samples)
-        state.note(f"评估完成: {len(samples)} 个请求样本")
+        if announce:
+            state.note(f"评估完成: {len(samples)} 个请求样本")
 
 
 def run_simulated_campaign(
@@ -1182,6 +1243,7 @@ def run_simulated_campaign(
             families[family] = families.get(family, 0) + 1
         state.families = families
         state.samples = len(samples)
+        state.payload_requests = sum(1 for sample in samples if _has_payload(sample))
         state.metrics = {
             "detection": binary_metrics(samples).as_dict(),
             "recall_by_family": recall_by_family(samples),

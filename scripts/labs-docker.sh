@@ -184,6 +184,15 @@ build_inputs_hash() {
 # 仅在镜像不存在或源码指纹变化时才构建；强制参数 1 或 ARTEX_FORCE_BUILD=1 时总是构建。
 ensure_image() {
   local force="${1:-0}" current_hash
+  # 离线部署：镜像已预加载时直接使用，不触发会访问外部网络的构建流程。
+  if [[ "${ARTEX_SKIP_IMAGE_BUILD:-0}" == "1" ]]; then
+    if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+      echo "Offline mode: using preloaded image $IMAGE; skipping build."
+      return 0
+    fi
+    echo "ARTEX_SKIP_IMAGE_BUILD=1 but image $IMAGE is not loaded." >&2
+    return 1
+  fi
   current_hash="$(build_inputs_hash)"
   if [[ "$force" != "1" && "${ARTEX_FORCE_BUILD:-0}" != "1" ]] \
     && docker image inspect "$IMAGE" >/dev/null 2>&1 \
@@ -202,6 +211,19 @@ ensure_image() {
 prepare_gt_directory() {
   mkdir -p "$ROOT/labs/$LAB_ID/gt"
   chmod 777 "$ROOT/labs/$LAB_ID/gt" 2>/dev/null || true
+}
+
+# 让宿主控制台用户能读取数据库真值日志：
+# MariaDB/PostgreSQL 容器内以非 root 用户创建日志文件（默认 0600/0660），Linux
+# 部署时宿主进程与容器 uid 不同会读取失败；数据库就绪后以容器 root 追加其他用户读权限。
+fix_gt_log_permissions() {
+  if [[ "$LAB_ID" == juice-shop ]]; then
+    return
+  elif [[ "$LAB_ID" == vulnado ]]; then
+    compose exec -T --user 0 db chmod a+r /var/log/postgresql/postgres.log 2>/dev/null || true
+    return
+  fi
+  compose exec -T --user 0 db chmod a+r /var/log/mysql/general.log 2>/dev/null || true
 }
 
 # SQLi-Labs 首次启动时初始化两套数据库：
@@ -360,15 +382,17 @@ start_services() {
   # compose up --wait 会等待健康检查通过（超时 150 秒），随后再做 HTTP 就绪探测。
   if [[ "$LAB_ID" == vulnado ]]; then
     compose up -d --wait --wait-timeout 150
+    fix_gt_log_permissions
     wait_ready
     return
   fi
-  # MySQL 类靶场先单独拉起 db（等待 90 秒健康检查）并完成建库，再启动 app 和 ingress，
+  # MySQL 类靶场先单独拉起 db（首次初始化可能较慢，等待 180 秒健康检查）并完成建库，再启动 app 和 ingress，
   # 避免应用容器在数据库尚未初始化时启动失败。
   if [[ "$LAB_ID" == juice-shop ]]; then
     prepare_juice_data
   else
-    compose up -d --wait --wait-timeout 90 db
+    compose up -d --wait --wait-timeout 180 db
+    fix_gt_log_permissions
     if [[ "$LAB_ID" == sqli-labs ]]; then seed_sqli_labs_if_needed; fi
   fi
   # app 与 ingress 需要等待健康检查（最多 180 秒），随后按需刷新需要认证的靶场会话。

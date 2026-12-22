@@ -189,3 +189,23 @@ def test_decode_response_text_reads_base64_body():
     assert decode_response_text(response) == body
     assert decode_response_text(None) == ""
     assert decode_response_text({"body_b64": "not-base64"}) == ""
+
+
+def test_group_by_request_resets_marker_across_reused_connection_id():
+    """连接线程号被复用后，新会话中未带标记的查询不能归到旧请求。
+
+    构造：线程 12 先执行带 r-1 标记的查询并 Quit，随后服务重启/复用同一
+    线程号建立新连接，且没有新的 @gt_req 标记。
+    预期：r-1 只保留第一次会话的查询，新会话的查询被丢弃。
+    """
+    log = """\
+261221 03:50:00\t    12 Connect\tsqli@host on security using TCP/IP
+\t    12 Query\tSET @gt_req='r-1'
+\t    12 Query\tSELECT * FROM users WHERE id='1'
+\t    12 Quit\t
+261221 03:50:05\t    12 Connect\tsqli@host on security using TCP/IP
+\t    12 Query\tSELECT * FROM users WHERE id='2'
+\t    12 Quit\t
+"""
+    grouped = group_by_request(parse_general_log(log.splitlines()))
+    assert [s.sql for s in grouped["r-1"]] == ["SELECT * FROM users WHERE id='1'"]
