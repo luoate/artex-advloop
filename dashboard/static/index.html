@@ -241,9 +241,9 @@
             <option value="simulated">固定样本 · 模拟回放</option>
           </select>
         </label>
-        <!-- 超时上限限制在 1 到 240 分钟，后端仍会校验。 -->
-        <label for="runTimeout">最长运行时间（分钟）
-          <input id="runTimeout" type="number" min="1" max="240" value="30">
+        <!-- 最长运行时间（分钟）：任意整数，小于等于 0 表示不限时（一直运行）。 -->
+        <label for="runTimeout">最长运行时间（分钟，≤0 不限时）
+          <input id="runTimeout" type="number" step="1" value="30" title="填 0 或负数表示一直运行">
         </label>
         <!-- 靶场配置提示（地址、说明等）由脚本更新，role=status 便于读屏播报变化。 -->
         <div class="campaign-target-note" id="runHint" role="status"></div>

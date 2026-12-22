@@ -787,7 +787,9 @@ function renderCampaign(campaign) {
         const threshold = Number.isFinite(gateway.threshold) ? ` · 阈值 ${Number(gateway.threshold).toFixed(2)}` : "";
         rows.push(["网关", `${detectorName} · ${gateway.mode || "unknown"}${threshold} · ${gateway.url}`]);
       }
-      if (config.timeout_min) rows.push(["超时", `${config.timeout_min} 分钟`]);
+      if (config.timeout_min !== undefined && config.timeout_min !== null) {
+        rows.push(["超时", Number(config.timeout_min) <= 0 ? "不限时" : `${config.timeout_min} 分钟`]);
+      }
       if (campaign.task_id) {
         rows.push(["ARTEX 任务", campaign.task_id + (campaign.task_status ? " · " + campaign.task_status : "")]);
       }
@@ -1921,7 +1923,7 @@ function render(state) {
  * 提交“新建实验”弹窗表单并启动一轮新实验（POST /api/campaigns）。
  *
  * 流程与副作用：
- *  1. 校验超时分钟数为 1~240 的整数，不合法时 toast 提示并聚焦输入框；
+ *  1. 校验超时分钟数为整数（无上限，<=0 统一为 0 表示不限时），不合法时提示并聚焦输入框；
  *  2. 标记 startingCampaign、用 buttonBusy 禁用启动按钮，显示启动进度提示（隐藏错误样式），
  *     禁用弹窗取消/关闭按钮及全部表单字段（防止提交过程中修改或关闭弹窗）；
  *  3. 提交 lab_id（远程来源提交 vulfocus:<环境ID>）、DVWA 时的 security_level
@@ -1943,12 +1945,14 @@ async function startCampaign() {
   }
   // 留空表示“使用靶场默认目标”，由后端补全。
   const goal = $("runGoal").value.trim();
-  const timeout = Number($("runTimeout").value);
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 240) {
-    toast("最长运行时间需在 1 到 240 分钟之间。");
+  const timeoutInput = $("runTimeout").value.trim();
+  const timeout = Number(timeoutInput);
+  if (!timeoutInput || !Number.isInteger(timeout)) {
+    toast("最长运行时间需为整数；填 0 或负数表示一直运行。");
     $("runTimeout").focus();
     return;
   }
+  const timeoutMin = timeout <= 0 ? 0 : timeout;
   const disabledFields = [
     "runSource", "runLab", "runRemoteLab", "runRemoteSearch",
     "runDvwaLevel", "runMode", "runTimeout", "runGoal",
@@ -1972,7 +1976,7 @@ async function startCampaign() {
         security_level: !isRemote && ["dvwa", "bwapp"].includes($("runLab").value) ? $("runDvwaLevel").value : undefined,
         mode: isRemote ? "live" : $("runMode").value,
         goal,
-        timeout_min: timeout,
+        timeout_min: timeoutMin,
       }),
     });
     $("campaignDialog").close();

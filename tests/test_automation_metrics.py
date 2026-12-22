@@ -301,7 +301,7 @@ class FakeArtex:
         return {}
 
 
-def _run_runner(tmp_path, monkeypatch, **runner_kwargs):
+def _run_runner(tmp_path, monkeypatch, timeout_min=10, **runner_kwargs):
     # 运行一个完整 CampaignRunner 辅助：隔离目录、空请求记录文件、假 ARTEX，
     # 便于测试目标扩展等与 run 主流程相关的行为。
     monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
@@ -320,7 +320,7 @@ def _run_runner(tmp_path, monkeypatch, **runner_kwargs):
         **runner_kwargs,
     )
     state = CampaignState(campaign_id="c-extend", mode="live", goal="测试")
-    runner.run(state, timeout_min=10)
+    runner.run(state, timeout_min=timeout_min)
     return artex, state
 
 
@@ -339,6 +339,59 @@ def test_early_goal_met_is_extended_with_a_new_goal(tmp_path, monkeypatch):
     assert "再获得 5 次可验证的成功注入" in artex.goals[0][1]
     assert state.stage == "done"
     assert any("已追加目标续跑" in line for line in state.log)
+
+
+def test_non_positive_timeout_disables_deadline_and_allows_large_timeout(tmp_path, monkeypatch):
+    """测试超时上限已放宽：非正数传 0 秒给 ARTEX 且等待无 deadline，大数值原样生效。"""
+
+    class CapturingArtex(FakeArtex):
+        def __init__(self):
+            super().__init__()
+            self.created = {}
+            self.wait_timeouts = []
+
+        def create_task(self, **kwargs):
+            self.created = dict(kwargs)
+            return super().create_task(**kwargs)
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s, on_tick, stop_event):
+            self.wait_timeouts.append(timeout_s)
+            return super().wait_terminal(
+                task_id, timeout_s=timeout_s, interval_s=interval_s,
+                on_tick=on_tick, stop_event=stop_event,
+            )
+
+    cases = [(0, 0, True), (-5, 0, True), (10000, 600000, False)]
+    for index, (minutes, expected_seconds, unlimited) in enumerate(cases):
+        root = tmp_path / f"case-{index}"
+        root.mkdir()
+        monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(root))
+        monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(root))
+        monkeypatch.setattr("loop.automation.ACTIVE_CAMPAIGN_FILE", root / "active-campaign.json")
+        record = root / "requests.jsonl"
+        record.write_text("", encoding="utf-8")
+        artex = CapturingArtex()
+        runner = CampaignRunner(
+            artex=artex, provider=StubProvider({}), gateway_url="http://gw",
+            record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
+            max_extensions=0,
+        )
+        state = CampaignState(campaign_id=f"c-timeout-{index}", mode="live", goal="测试")
+        runner.run(state, timeout_min=minutes)
+        assert artex.created["timeout_seconds"] == expected_seconds
+        assert len(artex.wait_timeouts) == 1
+        if unlimited:
+            assert artex.wait_timeouts[0] is None
+        else:
+            assert artex.wait_timeouts[0] is not None and artex.wait_timeouts[0] > expected_seconds
+        assert state.stage == "done"
+
+
+def test_unlimited_timeout_still_extends_premature_done(tmp_path, monkeypatch):
+    """无线运行时 ARTEX 提前 done 仍按 max_extensions 续跑。"""
+    artex, state = _run_runner(tmp_path, monkeypatch, timeout_min=0, max_extensions=2, extension_attempts=5)
+    assert len(artex.goals) == 2
+    assert state.stage == "done"
 
 
 def test_no_extension_when_disabled(tmp_path, monkeypatch):

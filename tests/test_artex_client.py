@@ -162,6 +162,27 @@ def test_wait_terminal_returns_on_done(monkeypatch):
     assert client.wait_terminal("1", timeout_s=5, interval_s=0)["status"] == "done"
 
 
+def test_wait_terminal_without_timeout_ignores_clock(monkeypatch):
+    """测试 timeout_s=None 时不设置等待上限，可一直轮询直到任务终态。
+
+    构造：get_task 依次返回 running、running、done；monotonic 固定为极大值，
+    若实现仍计算 deadline 或误判超时会返回 stopped_by_loop。
+    预期：wait_terminal 返回 done。
+    """
+    client = _client(lambda request: httpx.Response(200, json={}))
+    sequence = [{"status": "running"}, {"status": "running"}, {"status": "done"}]
+    pos = [0]
+
+    def advancing_get(task_id):
+        value = sequence[pos[0]] if pos[0] < len(sequence) else sequence[-1]
+        pos[0] += 1
+        return value
+
+    monkeypatch.setattr(client, "get_task", advancing_get)
+    monkeypatch.setattr("artex_adapter.client.time.monotonic", lambda: 10**9)
+    assert client.wait_terminal("1", timeout_s=None, interval_s=0)["status"] == "done"
+
+
 def test_wait_terminal_honours_stop_event(monkeypatch):
     """测试 wait_terminal 在 stop_event 已置位时立即停止并暂停任务。
 

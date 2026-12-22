@@ -609,7 +609,7 @@ class ArtexClient:
         self,
         task_id: str,
         *,
-        timeout_s: float,
+        timeout_s: float | None,
         interval_s: float = 5.0,
         on_tick=None,
         stop_event=None,
@@ -618,7 +618,7 @@ class ArtexClient:
 
         参数:
             task_id: 任务 id。
-            timeout_s: 最大等待秒数；超时后暂停任务并返回。
+            timeout_s: 最大等待秒数；None 表示不限制等待时间；超时后暂停任务并返回。
             interval_s: 轮询间隔（秒）。
             on_tick: 可选回调，每次获取到任务状态后调用 ``on_tick(task)``。
             stop_event: 可选 threading.Event；置位时暂停任务并提前返回。
@@ -627,7 +627,7 @@ class ArtexClient:
             最后一次获取的任务字典；若被用户或上层循环停止，会以
             ``status="stopped_by_user"`` / ``"stopped_by_loop"`` 覆盖状态返回。
         """
-        deadline = time.monotonic() + timeout_s
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         last: dict = {}
         while True:
             last = self.get_task(task_id)
@@ -640,7 +640,7 @@ class ArtexClient:
                 # 用户主动停止：先暂停远端任务，再返回带标记的状态副本。
                 self.control([task_id], "pause")
                 return dict(last, status="stopped_by_user")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 # 等待超时：同样暂停远端任务，避免其继续消耗资源。
                 self.control([task_id], "pause")
                 return dict(last, status="stopped_by_loop")

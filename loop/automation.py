@@ -1125,6 +1125,9 @@ class CampaignRunner:
     def run(self, state: CampaignState, *, timeout_min: int = 30, stop_event=None) -> CampaignState:
         """执行完整实时 campaign 生命周期并返回更新后的 state。
 
+        timeout_min: ARTEX 任务超时分钟数；<=0 表示不限时（一直运行）。
+        stop_event: 可选停止事件。
+
         流程要点：
           1. stage=baseline：按 baseline_specs 采集正常请求的 SQL 形状；
           2. 记录起始 offset 与字节偏移，stage=running，启动独立的后台实时评估线程
@@ -1208,11 +1211,12 @@ class CampaignRunner:
                     "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
                     "达到目标后继续覆盖尚未测试的入口与尚未成功的技术族。"
                 )
+                unlimited = timeout_min <= 0
                 task = self.artex.create_task(
                     description=f"[advloop] {state.campaign_id}",
                     goal=goal,
                     name=f"advloop-{state.campaign_id}",
-                    timeout_seconds=timeout_min * 60,
+                    timeout_seconds=0 if unlimited else timeout_min * 60,
                     worker_count=1,
                     seed_first_intent=True,
                 )
@@ -1266,14 +1270,15 @@ class CampaignRunner:
                         )
                         save_campaign(state)
 
-                # deadline 在任务超时基础上多给 120 秒宽限，覆盖网络与 ARTEX 收尾延迟。
-                deadline = time.monotonic() + timeout_min * 60 + 120
+                # 有超时限制时在任务超时基础上多给 120 秒宽限；<=0 表示不限时，不设置 deadline。
+                deadline = None if unlimited else time.monotonic() + timeout_min * 60 + 120
                 extensions = 0
                 stopped = False
                 while True:
+                    wait_timeout = None if deadline is None else max(30.0, deadline - time.monotonic())
                     final = self.artex.wait_terminal(
                         state.task_id,
-                        timeout_s=max(30.0, deadline - time.monotonic()),
+                        timeout_s=wait_timeout,
                         interval_s=self.poll_interval_s,
                         on_tick=on_tick,
                         stop_event=stop_event,
@@ -1291,7 +1296,7 @@ class CampaignRunner:
                     premature = (
                         state.task_status == "done"
                         and extensions < self.max_extensions
-                        and elapsed < timeout_min * 60 * 0.8
+                        and (unlimited or elapsed < timeout_min * 60 * 0.8)
                         and (stop_event is None or not stop_event.is_set())
                     )
                     if not premature:

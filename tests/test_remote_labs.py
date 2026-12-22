@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import pytest
 
 from dashboard import remote_labs, server
 from gateway.config import GatewayConfig, read_dynamic_upstream
@@ -214,13 +216,15 @@ def test_start_campaign_remote_lab_writes_and_clears_upstream(monkeypatch, tmp_p
 
         def run(self, state, *, timeout_min=30, stop_event=None):
             captured["state"] = state
+            captured["timeout_min"] = timeout_min
             state.stage = "done"
 
     monkeypatch.setattr(server, "CampaignRunner", FakeRunner)
     response = TestClient(server.app).post(
-        "/api/campaigns", json={"lab_id": "vulfocus:demo-1", "mode": "live"}
+        "/api/campaigns", json={"lab_id": "vulfocus:demo-1", "mode": "live", "timeout_min": -3}
     )
     assert response.status_code == 200
+    assert fake_manager.state.config["timeout_min"] == 0
     data = response.json()
     assert data["ok"] is True and data["campaign_id"].startswith("c-")
     state = fake_manager.state
@@ -234,8 +238,21 @@ def test_start_campaign_remote_lab_writes_and_clears_upstream(monkeypatch, tmp_p
 
     # 后台线程收尾：清理动态上游文件并停止远程容器
     fake_manager.factory(state)
+    assert captured["timeout_min"] == 0
     assert stopped == ["demo-1"]
     assert not upstream_file.exists()
+
+
+def test_parse_timeout_min_accepts_unlimited_and_large_values():
+    assert server._parse_timeout_min(None) == 30
+    assert server._parse_timeout_min("") == 30
+    assert server._parse_timeout_min(0) == 0
+    assert server._parse_timeout_min(-10) == 0
+    assert server._parse_timeout_min(240) == 240
+    assert server._parse_timeout_min(100000) == 100000
+    with pytest.raises(HTTPException) as exc:
+        server._parse_timeout_min("abc")
+    assert exc.value.status_code == 400
 
 
 def test_start_campaign_remote_rejects_simulated(monkeypatch):

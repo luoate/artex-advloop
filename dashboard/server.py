@@ -3077,6 +3077,17 @@ async def _wait_finishing_campaign(timeout_s: float = 60.0) -> None:
         await asyncio.to_thread(waiter, timeout_s)
 
 
+def _parse_timeout_min(value) -> int:
+    """解析实验最长运行分钟数；省略或空串按默认 30，<=0 表示不限时。"""
+    if value is None or value == "":
+        return 30
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "最长运行时间需为整数（分钟）；<=0 表示不限时") from exc
+    return 0 if minutes <= 0 else minutes
+
+
 @app.post("/api/campaigns")
 async def start_campaign(request: Request) -> dict:
     """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
@@ -3084,7 +3095,7 @@ async def start_campaign(request: Request) -> dict:
     请求体字段：mode（live/simulated，默认 live）、lab_id（本地靶场 ID 或
     ``vulfocus:<远程环境ID>``）、security_level（DVWA 默认 low）、goal（默认用靶场
     profile 目标）、path（基线路由，默认从 goal
-    推断或 profile 默认）、timeout_min（默认 30 分钟）。
+    推断或 profile 默认）、timeout_min（默认 30 分钟，无上限，<=0 表示不限时）。
 
     主要流程：
     1. 校验当前没有运行中的实验；本地靶场需在目录中且为 integrated 并具备启停命令，
@@ -3135,7 +3146,7 @@ async def start_campaign(request: Request) -> dict:
         profile = {"path": "/", "goal": _remote_goal(remote_item), "session": ""}
         goal = body.get("goal") or profile["goal"]
         path = "/"
-        timeout_min = int(body.get("timeout_min") or 30)
+        timeout_min = _parse_timeout_min(body.get("timeout_min"))
         session_headers = {}
         provider = ResponseOnlyProvider()
         baselines = []
@@ -3182,7 +3193,7 @@ async def start_campaign(request: Request) -> dict:
             path = body["path"]
         else:
             path = _goal_path(goal) or profile["path"]
-        timeout_min = int(body.get("timeout_min") or 30)
+        timeout_min = _parse_timeout_min(body.get("timeout_min"))
         session_headers = _session_headers(lab_id, security_level)
 
         baseline_file = str(ROOT / "groundtruth/baselines.json")
