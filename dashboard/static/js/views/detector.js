@@ -70,6 +70,30 @@ let modelCheckId = "";
 const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP", vulnado: "OWASP Vulnado" };
 
 /**
+ * 按模型配置 ID 从快照中解析配置名称；未匹配时返回空串。
+ * @param {string} modelId 模型配置 ID。
+ * @returns {string} 配置名称。
+ */
+function detectorProfileName(modelId) {
+  const profile = (snapshot?.model_profiles || []).find(item => item.id === modelId);
+  return profile?.name || "";
+}
+
+/**
+ * 把网关状态中的检测器类型转为展示名称：模型检测器优先显示配置名称，
+ * 规则检测器显示 Rules v0。
+ * @param {object} status 网关健康状态。
+ * @returns {string} 检测器展示名称。
+ */
+function detectorDisplayName(status) {
+  if (status?.detector === "model") {
+    return detectorProfileName(status.model_id) || status.model_id || "模型检测器";
+  }
+  if (status?.detector === "rules") return "Rules v0";
+  return status?.detector || "未知";
+}
+
+/**
  * 渲染各靶场网关的在线状态卡片（#detectorGatewayStatuses）。
  * @param {Object<string, object>} [gateways={}] 后端返回的网关状态映射，键为靶场 ID，
  *   值可含 ok、detector、mode 字段。
@@ -88,9 +112,9 @@ function renderGateways(gateways = {}) {
     const status = gateways[id] || {};
     const card = el("div", null, "detector-gateway");
     card.append(el("strong", names[id] || id));
-    // 在线时显示“检测器类型 · 网关模式”，离线（ok 为假）统一显示“离线”。
+    // 在线时显示“检测器名称 · 网关模式”，离线（ok 为假）统一显示“离线”。
     const active = status.ok
-      ? `${status.detector || "未知"} · ${status.mode || "未知"}`
+      ? `${detectorDisplayName(status)} · ${status.mode || "未知"}`
       : "离线";
     card.append(el("span", active));
     return card;
@@ -115,10 +139,13 @@ function renderSnapshot() {
   badge("detectorStatusTag", active ? "网关在线" : "网关离线", active ? "ok" : "bad");
   badge("detectorSavedTag", snapshot.saved ? "配置已保存" : "运行时配置", snapshot.saved ? "ok" : "");
 
-  // 当前生效配置摘要键值对：未知检测器/模式时给出明确的中文兜底文案。
+  // 当前生效配置摘要键值对：模型检测器展示配置名称（linersvc 等），不再只显示内部配置 ID。
+  const activeProfileName = detectorProfileName(active?.model_id) || active?.model_id || "";
   const rows = [
-    ["检测器", active?.detector === "model" ? "模型检测器" : active?.detector === "rules" ? "Rules v0" : "未连接"],
-    ["模型配置", active?.model_id || "—"],
+    ["检测器", active?.detector === "model"
+      ? (activeProfileName ? `模型检测器 · ${activeProfileName}` : "模型检测器")
+      : active?.detector === "rules" ? "Rules v0" : "未连接"],
+    ["模型配置", activeProfileName || "—"],
     ["模型服务地址", active?.model_url || "—"],
     ["网关模式", active?.mode === "observe" ? "观察 · 放行" : active?.mode === "block" ? "阻断 · 403" : "未知"],
     ["阈值", Number.isFinite(active?.threshold) ? Number(active.threshold).toFixed(2) : "—"],

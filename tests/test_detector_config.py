@@ -108,6 +108,16 @@ def test_effective_settings_resolves_default_profile(tmp_path, monkeypatch):
     assert profile["id"] == "demo"
 
 
+def test_model_profile_name_lookup(tmp_path, monkeypatch):
+    """模型检测器展示名按 model_id 从配置目录解析，未知或空 id 返回空串。"""
+    models = _write_models(tmp_path)
+    monkeypatch.setattr(server, "profiles_path", lambda: models)
+    assert server._model_profile_name("demo") == "Demo detector"
+    assert server._model_profile_name("missing") == ""
+    assert server._model_profile_name("") == ""
+    assert server._model_profile_name(None) == ""
+
+
 def test_detector_settings_from_health():
     """测试 _detector_settings_from_health 从健康响应中提取检测器设置字段。
 

@@ -18,7 +18,9 @@
 const { AsyncLocalStorage } = require("async_hooks");
 const store = new AsyncLocalStorage();
 // 当前正在同步执行的 Sequelize Query.run 携带的请求 id。
-let currentQueryRid = "";
+// undefined 表示不在 Query.run 内（可回退到 AsyncLocalStorage）；
+// 空字符串表示 Query.run 明确没有归属请求，此时不能再回退到可能过期的上下文。
+let currentQueryRid;
 
 function safeRid(value) {
   return String(value || "").replace(/[^A-Za-z0-9._-]/g, "");
@@ -73,6 +75,22 @@ function instrumentBluebird(Bluebird) {
   };
   patched.__gtPatched = true;
   proto.then = patched;
+  // Sequelize 使用 bluebird.getNewLibraryCopy() 得到独立原型，必须把副本也一起补丁，
+  // 否则其 .then 回调会沿用连接 I/O 的旧请求上下文，导致 SQL 标记串到前一个请求。
+  if (typeof Bluebird.getNewLibraryCopy === "function" && !Bluebird.getNewLibraryCopy.__gtPatched) {
+    const origGetNewLibraryCopy = Bluebird.getNewLibraryCopy;
+    const getNewLibraryCopy = function () {
+      const copy = origGetNewLibraryCopy.apply(this, arguments);
+      try {
+        instrumentBluebird(copy);
+      } catch (err) {
+        console.error("[gt] bluebird copy hook failed: " + err.message);
+      }
+      return copy;
+    };
+    getNewLibraryCopy.__gtPatched = true;
+    Bluebird.getNewLibraryCopy = getNewLibraryCopy;
+  }
   return true;
 }
 
@@ -133,7 +151,8 @@ function instrument(mysql2) {
   function emitMarker(connection, sql) {
     const text = typeof sql === "string" ? sql : sql && sql.sql;
     if (!text || /^\s*set\s+@gt_req/i.test(text)) return;
-    const safe = safeRid(currentQueryRid || store.getStore() || "");
+    const rid = currentQueryRid !== undefined ? currentQueryRid : (store.getStore() || "");
+    const safe = safeRid(rid);
     // 没有归属请求时也清空会话变量，避免连接复用后把 SQL 误归到上一个请求。
     origQuery.call(connection, "SET @gt_req='" + safe + "'", function () {});
   }

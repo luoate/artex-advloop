@@ -22,6 +22,7 @@ import httpx
 import typer
 
 from groundtruth.collector import GeneralLogProvider, endpoint_key
+from groundtruth.criteria import confirm_truth
 from loop import orchestrator
 from loop.archive import create_archive, evaluate_archive
 from loop.campaign import CampaignConfig
@@ -239,6 +240,10 @@ def gt_demo(
             provider.response_lookup = {attack_id: attack.text}.get
         truth = provider.verdict(
             attack_id, key=key, observed_duration_ms=attack.elapsed.total_seconds() * 1000
+        )
+        truth = confirm_truth(
+            truth,
+            [{"location": "query", "name": param, "raw": payload, "decoded": payload}],
         )
 
     typer.echo(

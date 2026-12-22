@@ -73,7 +73,7 @@ def test_sample_endpoint_key_matches_live_field_names():
     }) == "sqli-labs|POST|/Less-18/|passwd,submit,uname"
     assert key("GET", "http://x/Less-20/", {
         "location": "cookie", "param": "uname",
-    }) == "sqli-labs|GET|/Less-20/|id"
+    }) == "sqli-labs|GET|/Less-20/|"
     assert key("POST", "http://x/sqli_8-2.php", {
         "location": "xml", "param": "secret", "extra": {"login": "bee"},
     }) == "sqli-labs|POST|/sqli_8-2.php|login,secret"
@@ -166,7 +166,7 @@ def test_capture_baseline_cookie_send_param_prime_and_raw_body(monkeypatch):
         param="id", benign="1", provider=provider, send_param=False,
         cookies={"uname": "admin"}, extra_headers={"Cookie": "PHPSESSID=abc"},
     )
-    assert result["key"] == "sqli-labs|GET|/Less-20/|id"
+    assert result["key"] == "sqli-labs|GET|/Less-20/|"
     call = created[-1].calls[-1]
     assert call[2]["params"] == {}
     cookie_header = next(value for key, value in created[-1].init_headers.items() if key.lower() == "cookie")

@@ -6,6 +6,8 @@
 #      必须被判定为可疑并拒绝作为基线。
 from __future__ import annotations
 
+import base64
+
 from loop.automation import _plain_values, _suspicious_sql
 
 
@@ -32,6 +34,34 @@ def test_injected_values_never_seed_a_baseline():
     """
     for value in ("1'", "1' OR 1=1-- ", "1 union select 1,2", "1%27"):
         assert not _plain_values(_record(value)), value
+
+
+def test_injected_body_values_never_seed_a_baseline():
+    """测试表单/JSON 请求体中的注入值同样不能作为基线种子。"""
+    body = base64.b64encode(b"login=q%27").decode("ascii")
+    record = {
+        "method": "POST",
+        "path": "/app/usersearch",
+        "query": {},
+        "headers": {"content-type": "application/x-www-form-urlencoded"},
+        "body_b64": body,
+    }
+    assert not _plain_values(record)
+
+    benign = base64.b64encode(b'{"name":"apple"}').decode("ascii")
+    record["headers"] = {"content-type": "application/json"}
+    record["body_b64"] = benign
+    assert _plain_values(record)
+
+
+def test_operator_parameters_never_seed_a_baseline():
+    """Sequelize 操作符参数即使取值普通，也会改变 SQL 结构，不能作为基线种子。"""
+    assert not _plain_values({"query": {"id[$col]": ["name"]}})
+    assert not _plain_values({"query": {"id[$ne]": ["1"]}})
+    assert not _plain_values({"query": {"id[$or][0][$gt]": ["0"]}})
+    assert not _plain_values({"query": {"id[0]": ["1"]}})
+    assert not _plain_values({"query": {"id[]": ["1"]}})
+    assert _plain_values({"query": {"id": ["1"]}})
 
 
 def test_plain_query_is_a_valid_baseline():

@@ -212,6 +212,10 @@
 .history .history-gateway { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
 /* 成功注入列沿用成功色加粗，与请求复核表格一致。 */
 .history td.result-success { color: var(--ok); font-weight: 600; }
+/* 评估状态小标签：实时为提醒色、评估中为中性色、失败为错误色。 */
+.history .eval-tag { margin-left: 6px; font-size: 11px; font-weight: 500; color: var(--muted); }
+.history .eval-tag.live { color: var(--warn); }
+.history .eval-tag.bad { color: var(--bad); }
 /* 选中行：与请求复核表格一致的浅蓝底和首列强调色竖条，明确当前查看的历史实验。 */
 .history tbody tr.selected td { background: var(--accent-soft); }
 .history tbody tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }

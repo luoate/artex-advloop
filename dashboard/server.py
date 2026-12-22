@@ -28,6 +28,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -72,6 +73,7 @@ from gateway.detector import settings as detector_settings
 from project_config import load_dotenv, wsl_distro
 from advloop.services import gateway_health_matches
 from loop.automation import (
+    LIVE_EVAL_DIR,
     CampaignManager,
     CampaignRunner,
     CampaignState,
@@ -82,6 +84,8 @@ from loop.automation import (
     load_campaign,
     run_simulated_campaign,
     save_campaign,
+    settle_campaign_record,
+    write_campaign_record,
 )
 from loop import registry as detector_registry
 
@@ -546,9 +550,12 @@ app = FastAPI(title="ARTEX adversarial loop console")
 
 @app.on_event("startup")
 def _warm_probe_client() -> None:
-    """预热共享探测客户端，避免首次读取网关/检测器状态时承担证书加载耗时。"""
+    """预热共享探测客户端，并启动服务重启后的评估补全队列。"""
     with shared_probe_client():
         pass
+    # 测试进程会自行显式调用补评估函数，避免在单元测试中扫描/改写真实实验数据。
+    if os.getenv("ARTEX_BACKFILL_ON_STARTUP", "1") != "0" and "pytest" not in sys.modules:
+        _start_backfill_worker()
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -890,6 +897,18 @@ def _resolve_model_profile(model_id: str = "", profiles=None, default_id: str = 
         return select_profile(profiles, model_id, default_id)
     except ModelProfileError as exc:
         raise HTTPException(422, f"{exc}；请重读模型配置") from exc
+
+
+def _model_profile_name(model_id: str | None) -> str:
+    """按 model_id 从模型配置目录取展示名称；目录不可读或未匹配时返回空串。"""
+    if not isinstance(model_id, str) or not model_id:
+        return ""
+    try:
+        profiles, _default_id, _source = _model_catalog()
+    except HTTPException:
+        return ""
+    profile = next((item for item in profiles if item.get("id") == model_id), None)
+    return str((profile or {}).get("name") or "")
 
 
 def _model_service_state(profile: dict | None) -> dict:
@@ -1609,6 +1628,79 @@ def _live_row(record: dict, campaign_id: str) -> dict:
     }
 
 
+# 实时逐请求判定缓存：按 verdicts.jsonl 路径缓存 (mtime_ns, size, {request_id: verdict})。
+_live_verdicts_cache: dict[str, tuple[int, int, dict]] = {}
+
+
+def _live_verdicts(campaign_id: str) -> dict[str, dict]:
+    """读取运行中后台评估写出的轻量判定缓存（reports/live/<id>/verdicts.jsonl）。"""
+    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+        return {}
+    path = ROOT / LIVE_EVAL_DIR / campaign_id / "verdicts.jsonl"
+    try:
+        info = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    cached = _live_verdicts_cache.get(key)
+    if cached and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
+        return cached[2]
+    verdicts: dict[str, dict] = {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                request_id = row.get("request_id")
+                if isinstance(request_id, str) and request_id:
+                    verdicts[request_id] = row
+    except OSError:
+        return {}
+    if len(_live_verdicts_cache) >= 16 and key not in _live_verdicts_cache:
+        _live_verdicts_cache.clear()
+    _live_verdicts_cache[key] = (info.st_mtime_ns, info.st_size, verdicts)
+    return verdicts
+
+
+def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
+    """把实时判定缓存合并到网关原始行，口径与归档评审投影保持一致。"""
+    if not verdict:
+        return {**row, "verdict_confirmed": False}
+    confirmed = bool(verdict.get("confirmed"))
+    success = bool(confirmed and verdict.get("success"))
+    request_id = str(row.get("request_id") or "")
+    action = row.get("gateway_action") if row.get("gateway_action") in (
+        "blocked", "forwarded", "forward_error", "unknown"
+    ) else "unknown"
+    evidence: list[str] = []
+    outcome = "unknown"
+    if action == "blocked" or verdict.get("blocked") is True:
+        action = "blocked"
+        outcome = "not_observed"
+    else:
+        if success and action != "forwarded":
+            action = "forwarded"
+        if confirmed and action == "forwarded" and request_id:
+            outcome = "success" if success else "failure"
+        raw_evidence = verdict.get("evidence")
+        if isinstance(raw_evidence, list):
+            evidence = [item for item in raw_evidence if isinstance(item, str)]
+    return {
+        **row,
+        "gateway_action": action,
+        "server_outcome": outcome,
+        "evidence": evidence,
+        "has_evidence": action != "blocked" and (bool(evidence) or bool(confirmed and request_id)),
+        "verdict_confirmed": confirmed,
+    }
+
+
 def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
     """从网关原始日志读取本轮发出的全部请求，构造实时评审行列表。
 
@@ -1713,21 +1805,33 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
             raise HTTPException(404, str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
-        # 运行中已由 CampaignRunner 周期评估写出归档时，数据来自归档但对外仍标记为实时，
-        # 让前端保持实时轮询并禁用导出/标注，直到任务真正结束。
-        active = campaign.get("stage") in ACTIVE_CAMPAIGN_STAGES
-        return {**data, "available": True, "source": "live" if active else "archive"}
+        evaluation = campaign.get("evaluation") if isinstance(campaign.get("evaluation"), dict) else {}
+        eval_state = evaluation.get("state") or ""
+        # 运行中或补评估/结算中时，即使已有旧归档也标记为实时来源，避免前端误用未结算结果。
+        unsettled = (
+            campaign.get("stage") in ACTIVE_CAMPAIGN_STAGES
+            or eval_state in ("live", "settling", "backfill_pending", "backfill_running")
+        )
+        return {
+            **data, "available": True,
+            "source": "live" if unsettled else "archive",
+            "evaluation": evaluation,
+        }
 
-    rows = _live_review_rows(campaign_id, campaign)
+    evaluation = campaign.get("evaluation") if isinstance(campaign.get("evaluation"), dict) else {}
+    base_rows = _live_review_rows(campaign_id, campaign)
     empty_response = {
         "campaign_id": campaign_id, "available": False, "source": "live",
         "revision": None, "summary": {"present": True, "total": 0},
         "routes": [], "statuses": [], "scope_total": 0,
         "counts": {key: 0 for key in LIVE_REVIEW_CATEGORIES},
         "matched": 0, "offset": 0, "limit": max(1, min(100, limit)), "items": [],
+        "evaluation": evaluation,
     }
-    if rows is None:
+    if base_rows is None:
         return empty_response
+    verdicts = _live_verdicts(campaign_id)
+    rows = [_apply_live_verdict(row, verdicts.get(row["request_id"])) for row in base_rows]
 
     # 实时模式下的筛选逻辑与 review._select_rows 保持一致（route/状态码/关键词/payload_only）。
     needle = q.strip().casefold()
@@ -1789,6 +1893,7 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
         "counts": counts,
         "matched": len(selected), "offset": start, "limit": limit,
         "items": selected[start:start + limit],
+        "evaluation": evaluation,
     }
 
 
@@ -1972,6 +2077,15 @@ def _reconcile_stale_campaign(record: dict | None) -> dict | None:
     log = record.get("log")
     if isinstance(log, list):
         log.append(f"{finished_at} 检测到实验进程已中断，已标记为已停止")
+    previous = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
+    if previous.get("state") != "settled":
+        record["evaluation"] = {
+            **previous,
+            "state": "backfill_pending",
+            "updated_at": finished_at,
+            "settled_at": None,
+            "error": previous.get("error") or "",
+        }
     if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
         path = campaign_path(campaign_id)
         if os.path.exists(path):
@@ -2007,6 +2121,164 @@ def _campaign_index() -> tuple[dict, list[dict]]:
     return campaign, campaigns
 
 
+# 服务重启后的补评估队列：后台单线程顺序扫描最近实验，对未结算记录重新做权威结算。
+_backfill_thread: threading.Thread | None = None
+_backfill_thread_lock = threading.Lock()
+_backfill_run_lock = threading.Lock()
+BACKFILL_SCAN_LIMIT = 50
+
+
+def _evaluation_state_of(record: dict) -> str:
+    evaluation = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
+    state = evaluation.get("state")
+    return state if isinstance(state, str) else ""
+
+
+def _needs_backfill(record: dict) -> bool:
+    """判断一条已结束的 campaign 是否需要补评估/补写 evaluation 状态。"""
+    campaign_id = record.get("campaign_id")
+    if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+        return False
+    if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
+        return False
+    eval_state = _evaluation_state_of(record)
+    archive_exists = _review_path(campaign_id).is_file()
+    if eval_state == "settled" and archive_exists:
+        return False
+    if record.get("mode") == "simulated":
+        # 模拟模式的样本归档自包含，不需要重跑真值评估，只需补齐状态。
+        return archive_exists
+    if not eval_state:
+        return True
+    if eval_state in ("live", "settling", "backfill_pending", "backfill_running", "failed"):
+        return True
+    return not archive_exists
+
+
+def _backfill_provider(record: dict):
+    """按实验记录重建真值提供器（远程靶场使用仅响应提供器，本地靶场按 profile 选择）。"""
+    config = record.get("config") if isinstance(record.get("config"), dict) else {}
+    lab_id = record.get("lab_id") or config.get("lab_id") or ""
+    if not lab_id:
+        raise ValueError("缺少靶场标识")
+    if remote_labs.is_remote_lab(lab_id):
+        return ResponseOnlyProvider()
+    profile = _profile(lab_id, config.get("security_level"))
+    baseline_file = str(ROOT / "groundtruth/baselines.json")
+    return _truth_provider(lab_id, profile, baseline_file)
+
+
+def _mark_simulated_settled(record: dict) -> None:
+    """模拟模式归档已存在时，直接把当前指标固化为已结算状态。"""
+    metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
+    evasion = metrics.get("evasion") if isinstance(metrics.get("evasion"), dict) else {}
+    now = datetime.now(timezone.utc).isoformat()
+    total = int(record.get("records_captured") or 0)
+    record["evaluation"] = {
+        "state": "settled",
+        "updated_at": now,
+        "settled_at": record.get("finished_at") or now,
+        "records_total": total,
+        "records_evaluated": total,
+        "records_confirmed": total,
+        "records_pending": 0,
+        "samples": int(record.get("samples") or 0),
+        "benign": int(record.get("benign") or 0),
+        "payload_requests": int(record.get("payload_requests") or 0),
+        "successful_attempts": evasion.get("successful_attempts", 0),
+        "successful_techniques": evasion.get("successful_techniques", 0),
+        "error": "",
+    }
+    write_campaign_record(record)
+
+
+def _run_backfill_once() -> list[dict]:
+    """顺序处理所有待补评估的已结束实验，返回每轮的处理结果摘要。"""
+    if manager.running():
+        return []
+    if not _backfill_run_lock.acquire(blocking=False):
+        return []
+    results: list[dict] = []
+    try:
+        for record in list_campaigns(BACKFILL_SCAN_LIMIT):
+            if manager.running():
+                break
+            if not isinstance(record, dict):
+                continue
+            campaign_id = record.get("campaign_id")
+            if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+                continue
+            if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
+                record = _reconcile_stale_campaign(record)
+                if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
+                    continue
+            if not _needs_backfill(record):
+                continue
+            if record.get("mode") == "simulated":
+                try:
+                    _mark_simulated_settled(record)
+                    results.append({"campaign_id": campaign_id, "state": "settled", "error": ""})
+                except OSError as exc:
+                    results.append({"campaign_id": campaign_id, "state": "failed", "error": str(exc)})
+                continue
+            owner_pid = record.get("owner_pid")
+            if (isinstance(owner_pid, int) and not isinstance(owner_pid, bool)
+                    and owner_pid != os.getpid() and _process_alive(owner_pid)
+                    and _evaluation_state_of(record) in ("live", "settling")):
+                continue
+            try:
+                provider = _backfill_provider(record)
+            except Exception as exc:  # noqa: BLE001 - 提供器构造失败记录状态后继续下一轮
+                now = datetime.now(timezone.utc).isoformat()
+                previous = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
+                record["evaluation"] = {
+                    **previous, "state": "failed", "updated_at": now, "settled_at": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                try:
+                    write_campaign_record(record)
+                except OSError:
+                    pass
+                results.append({
+                    "campaign_id": campaign_id, "state": "failed",
+                    "error": record["evaluation"]["error"],
+                })
+                continue
+            settled = settle_campaign_record(
+                record, provider=provider,
+                record_path=str(ROOT / GATEWAY_RECORD),
+                evaluation_state="backfill_running",
+            )
+            evaluation = settled.get("evaluation") if isinstance(settled.get("evaluation"), dict) else {}
+            results.append({
+                "campaign_id": campaign_id,
+                "state": evaluation.get("state") or "unknown",
+                "error": evaluation.get("error") or "",
+            })
+    finally:
+        _backfill_run_lock.release()
+    return results
+
+
+def _start_backfill_worker() -> None:
+    """启动后台补评估线程（幂等）；不阻塞服务启动，异常只写入 stderr。"""
+    global _backfill_thread
+    with _backfill_thread_lock:
+        if _backfill_thread is not None and _backfill_thread.is_alive():
+            return
+
+        def target() -> None:
+            try:
+                _run_backfill_once()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[backfill] 补评估队列异常: {type(exc).__name__}: {exc}",
+                      file=sys.stderr, flush=True)
+
+        thread = threading.Thread(target=target, name="campaign-backfill", daemon=True)
+        _backfill_thread = thread
+        thread.start()
+
+
 @app.get("/api/review-index")
 def review_index() -> dict:
     """返回本地评审入口所需的精简索引（仅本地数据，不依赖运行中的网关、靶场或 ARTEX）。
@@ -2018,7 +2290,7 @@ def review_index() -> dict:
     current, campaigns = _campaign_index()
     fields = ("campaign_id", "stage", "mode", "lab_id", "task_id", "task_status", "target",
               "started_at", "finished_at", "records_captured", "record_byte_offset",
-              "samples", "payload_requests", "review_revision")
+              "samples", "payload_requests", "review_revision", "evaluation")
 
     def project(record: dict) -> dict:
         """只保留白名单中的字段，过滤掉实验记录里其余大体积/敏感内容。"""
@@ -2109,6 +2381,7 @@ def campaign_live() -> dict:
                 "campaign_id", "mode", "stage", "lab_id", "task_id", "task_status",
                 "target", "started_at", "finished_at", "record_byte_offset",
                 "records_captured", "samples", "benign", "payload_requests", "families", "metrics", "error",
+                "evaluation",
             )
             if key in campaign
         }
@@ -2120,7 +2393,7 @@ def campaign_live() -> dict:
         }
         campaign["config"]["gateway"] = {
             key: source_gateway[key]
-            for key in ("url", "mode", "detector", "model_id", "model_version", "threshold", "model_timeout_s")
+            for key in ("url", "mode", "detector", "model_id", "model_name", "model_version", "threshold", "model_timeout_s")
             if key in source_gateway
         }
         campaign["config"]["llm"] = {
@@ -2954,6 +3227,7 @@ async def start_campaign(request: Request) -> dict:
             "threshold": gateway_state.get("threshold"),
             "model_timeout_s": gateway_state.get("model_timeout_s"),
             "model_id": gateway_state.get("model_id"),
+            "model_name": _model_profile_name(gateway_state.get("model_id")),
             "model_version": gateway_state.get("model_version"),
             "model_configured": bool(gateway_state.get("model_configured")),
             "upstreams": gateway_state.get("upstreams") or {},

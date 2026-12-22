@@ -55,6 +55,8 @@ let historyLoadKey = "";
 const ACTIVE_HISTORY_STAGES = new Set(["created", "baseline", "running", "collecting", "evaluating"]);
 // 历史实验当前页码（从 0 开始）
 let historyPage = 0;
+// 上次成功加载完成的历史页码；后台静默刷新期间沿用已有行，避免表格闪出加载占位。
+let historyLoadedPage = -1;
 // 历史实验每页条数（默认 10）
 let historyPageSize = 10;
 // 当前页的历史实验记录数组（来自 /api/campaign-history 的 items）
@@ -689,6 +691,45 @@ function campaignLabLabel(campaign) {
   return level ? `${name} · ${level}` : name;
 }
 
+// 模型配置 ID 到展示名称的缓存：由 /api/detector/config 懒加载，用于旧快照缺少 model_name 时回填。
+const modelProfileNames = new Map();
+let modelProfilesRequested = false;
+
+/**
+ * 懒加载模型配置目录并缓存 ID→名称；仅当快照缺少 model_name 时触发一次。
+ * @returns {void}
+ */
+function ensureModelProfileNames() {
+  if (modelProfilesRequested) return;
+  modelProfilesRequested = true;
+  api("/api/detector/config").then(data => {
+    for (const profile of data?.model_profiles || []) {
+      if (profile?.id && profile?.name) modelProfileNames.set(profile.id, profile.name);
+    }
+    if (!modelProfileNames.size) return;
+    historyKey = "";
+    campaignKvSignature = "";
+    render(stateData());
+  }).catch(() => {});
+}
+
+/**
+ * 生成检测网关的检测器展示名称：规则检测器显示 Rules v0，模型检测器优先显示
+ * 快照中的模型服务名，其次按模型配置 ID 反查配置目录名称，最后回退到配置 ID。
+ * @param {object} gateway 实验配置快照中的网关对象。
+ * @returns {string} 检测器展示名称，缺失时返回空串。
+ */
+function detectorLabel(gateway) {
+  if (!gateway?.detector) return "";
+  if (gateway.detector === "rules") return "Rules v0";
+  if (gateway.detector === "model") {
+    const name = gateway.model_name || modelProfileNames.get(gateway.model_id || "");
+    if (!name && gateway.model_id) ensureModelProfileNames();
+    return name || gateway.model_id || "模型检测器";
+  }
+  return gateway.detector;
+}
+
 /**
  * 渲染当前实验的基础信息区：阶段标签（#stageTag）、配置 KV 列表（#campaignKv）、运行日志（#campaignLog）。
  *
@@ -741,9 +782,7 @@ function renderCampaign(campaign) {
         rows.push(["LLM", model + thinking]);
       }
       if (gateway.url) {
-        // 检测器名称友好化：model -> DistilBERT-SVM，rules -> Rules v0
-        const detectorName = gateway.detector === "model" ? "DistilBERT-SVM"
-          : gateway.detector === "rules" ? "Rules v0" : gateway.detector || "未知检测器";
+        const detectorName = detectorLabel(gateway) || "未知检测器";
         // 阈值保留两位小数；非有限数时不显示
         const threshold = Number.isFinite(gateway.threshold) ? ` · 阈值 ${Number(gateway.threshold).toFixed(2)}` : "";
         rows.push(["网关", `${detectorName} · ${gateway.mode || "unknown"}${threshold} · ${gateway.url}`]);
@@ -1261,8 +1300,10 @@ async function syncTokenUsage() {
  * @returns {string} JSON 签名字符串。
  */
 function historySourceKey(state) {
+  // 只把结构性字段纳入签名；运行中的请求数、实时成功计数与 evaluation 更新时间
+  // 通过 campaign-live 合并进数据，不应触发历史分页重新请求造成表格闪烁。
   return JSON.stringify((state.campaigns || []).map(c => [c.campaign_id, c.stage,
-    c.review_revision, c.finished_at]));
+    c.review_revision, c.finished_at, c.evaluation?.state]));
 }
 
 /**
@@ -1276,25 +1317,168 @@ function historySourceKey(state) {
  *  - review_revision 字段映射归档状态：missing/空 -> 未归档，unavailable -> 不可读，其他 -> 已写入。
  * @returns {void}
  */
+function historyRowKey(c) {
+  return JSON.stringify([c.campaign_id, c.stage, c.records_captured, c.payload_requests,
+    c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
+    ((c.config || {}).llm || {}).model || "",
+    ((c.config || {}).gateway || {}).detector || "",
+    ((c.config || {}).gateway || {}).model_name || "",
+    ((c.config || {}).gateway || {}).mode || "",
+    ((c.config || {}).gateway || {}).threshold,
+    ((c.config || {}).gateway || {}).url || "",
+    c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
+    c.evaluation?.state, c.evaluation?.successful_attempts, c.evaluation?.records_pending,
+    c.evaluation?.updated_at, c.evaluation?.settled_at, c.evaluation?.error]);
+}
+
+/**
+ * 只更新历史表格中“耗时”列文本（运行中实验按当前时间刷新），不重建表格行，
+ * 避免每秒重绘整个表格造成页面看起来一直在刷新。
+ * @param {number} [now=Date.now()] 当前毫秒时间戳。
+ * @returns {void}
+ */
+function updateHistoryElapsed(now = Date.now()) {
+  const nowIso = new Date(now).toISOString();
+  for (const cell of document.querySelectorAll("#historyBody td[data-elapsed-start]")) {
+    const start = cell.dataset.elapsedStart || "";
+    const end = cell.dataset.elapsedEnd || nowIso;
+    const label = durationText(start, end) || "—";
+    if (cell.textContent !== label) cell.textContent = label;
+  }
+}
+
+/**
+ * 构造单条历史实验行 DOM。
+ * @param {object} c 历史实验记录。
+ * @param {number} now 当前毫秒时间戳（用于运行中实验的耗时计算）。
+ * @returns {HTMLTableRowElement} 表格行。
+ */
+function historyRowElement(c, now) {
+  const tr = el("tr");
+  const config = c.config || {};
+  const metrics = c.metrics || {};
+  const llm = config.llm || {};
+  const gateway = config.gateway || {};
+  const title = el("td", null, "mono");
+  const isSelected = c.campaign_id === overviewCampaignId;
+  tr.classList.toggle("selected", isSelected);
+  const button = el("button", c.campaign_id, "table-link");
+  button.type = "button";
+  button.dataset.overviewCampaign = c.campaign_id;
+  button.setAttribute("aria-pressed", String(isSelected));
+  button.title = isSelected ? "当前选中的实验" : "点击切换查看该实验";
+  title.append(button);
+  // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 与难度便于排查。
+  const lab = campaignLabLabel(c);
+  const labCell = el("td", lab, "history-lab");
+  const labIdText = config.lab_id || c.lab_id || lab;
+  const levelText = campaignLabIdentity(c).level;
+  labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
+  // 检测网关列：展示启动时快照的检测器、模式与阈值；完整 URL/模型信息放在悬浮提示中。
+  const detectorName = detectorLabel(gateway);
+  const gatewayMode = gateway.mode || "";
+  const gatewayThreshold = Number.isFinite(gateway.threshold)
+    ? Number(gateway.threshold).toFixed(2) : "";
+  const gatewayText = detectorName
+    ? [detectorName, gatewayMode, gatewayThreshold].filter(Boolean).join(" · ")
+    : "—";
+  const gatewayCell = el("td", gatewayText, "history-gateway");
+  if (detectorName || gateway.url) {
+    gatewayCell.title = [
+      detectorName ? "检测器：" + detectorName : "",
+      gateway.model_id ? "模型配置：" + gateway.model_id : "",
+      gatewayMode ? "模式：" + gatewayMode : "",
+      gatewayThreshold ? "阈值：" + gatewayThreshold : "",
+      gateway.url ? "网关：" + gateway.url : "",
+    ].filter(Boolean).join(" · ");
+  }
+  const [stage, tone] = stageInfo(c.stage || "idle");
+  const cell = el("td");
+  cell.append(el("span", stage, "tag " + tone));
+  if (c.error) cell.title = c.error;
+  // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
+  const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
+    : c.review_revision === "unavailable" ? "不可读" : "已写入";
+  // 成功注入：运行中展示后台实时评估计数并标注“实时”，结算后展示权威指标；
+  // 去重后的入口 × 技术族组数与评估状态/更新时间放在悬浮提示中。
+  const evaluation = c.evaluation || {};
+  const evalState = evaluation.state || "";
+  const liveEval = evalState === "live";
+  const busyEval = evalState === "settling" || evalState === "backfill_pending" || evalState === "backfill_running";
+  const failedEval = evalState === "failed";
+  const settledEval = evalState === "settled";
+  const evalSuccess = evaluation.successful_attempts;
+  const successAttempts = (liveEval || busyEval || failedEval) && Number.isFinite(evalSuccess)
+    ? evalSuccess : (metrics.evasion?.successful_attempts ?? evalSuccess);
+  const successTechniques = (liveEval || busyEval || failedEval) && Number.isFinite(evaluation.successful_techniques)
+    ? evaluation.successful_techniques : (metrics.evasion?.successful_techniques ?? evaluation.successful_techniques);
+  const successCell = el("td", count(successAttempts), "mono" + (Number.isFinite(successAttempts) && successAttempts > 0 ? " result-success" : ""));
+  if (liveEval) successCell.append(el("span", "实时", "eval-tag live"));
+  else if (busyEval) successCell.append(el("span", "评估中", "eval-tag"));
+  else if (failedEval) successCell.append(el("span", "评估失败", "eval-tag bad"));
+  const evalTitle = [];
+  if (Number.isFinite(successAttempts)) evalTitle.push(`成功请求 ${count(successAttempts)} 条`);
+  if (Number.isFinite(successTechniques)) evalTitle.push(`去重后 ${count(successTechniques)} 组（入口 × 技术族）`);
+  if (liveEval) {
+    evalTitle.push(`实时评估更新于 ${beijingTime(evaluation.updated_at) || "—"}`);
+    if (Number.isFinite(evaluation.records_pending) && evaluation.records_pending > 0) {
+      evalTitle.push(`待确认 ${count(evaluation.records_pending)} 条`);
+    }
+  } else if (settledEval && evaluation.settled_at) {
+    evalTitle.push(`已结算于 ${beijingTime(evaluation.settled_at)}`);
+  } else if (busyEval) {
+    evalTitle.push("正在结算，结果可能继续更新");
+  } else if (failedEval && evaluation.error) {
+    evalTitle.push(`评估失败：${evaluation.error}`);
+  }
+  if (evalTitle.length) successCell.title = evalTitle.join("；") + "。";
+  const llmCell = el("td", llm.model || "—", "history-llm");
+  if (llm.model) {
+    llmCell.title = [llm.provider, llm.model, llm.base_url].filter(Boolean).join(" · ");
+  }
+  // 运行中的实验尚未写入 finished_at：耗时单元格带上开始时间标记，由 updateHistoryElapsed 原地刷新。
+  const activeRow = ACTIVE_HISTORY_STAGES.has(c.stage) && !c.finished_at;
+  const elapsedEnd = c.finished_at || (activeRow ? new Date(now).toISOString() : "");
+  const requestCell = el("td", `${count(c.records_captured)} / ${count(c.payload_requests)}`, "mono");
+  requestCell.title = `请求 ${count(c.records_captured)} 条；含 Payload ${count(c.payload_requests)} 条`;
+  const elapsedCell = el("td", durationText(c.started_at, elapsedEnd) || "—");
+  if (activeRow) {
+    elapsedCell.dataset.elapsedStart = c.started_at || "";
+    elapsedCell.dataset.elapsedEnd = "";
+  }
+  tr.dataset.historyRow = c.campaign_id;
+  tr.dataset.historyRowKey = historyRowKey(c);
+  tr.append(title, labCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
+    requestCell, successCell, llmCell, el("td", file),
+    el("td", beijingTime(c.started_at) || "—"), elapsedCell);
+  return tr;
+}
+
+/**
+ * 渲染历史实验表格、分页信息与翻页按钮。
+ *
+ * 细节：
+ *  - 先钳制 historyPage 不超过最大页数，防止数据变少后停留在越界页；
+ *  - 渲染签名包含当前选中轮次、分页参数、加载/错误状态及每行展示字段，未变则只原地刷新耗时；
+ *  - 数据变化时按行增量更新：未变化的行保留原 DOM，避免轮询时整表重建闪烁；
+ *  - 四种表格状态：加载中占位行、错误行（带 data-history-retry 重试按钮）、空状态、数据行；
+ *  - 数据行中实验 id 为可点击按钮（data-overview-campaign），aria-pressed 标记当前选中；
+ *  - review_revision 字段映射归档状态：missing/空 -> 未归档，unavailable -> 不可读，其他 -> 已写入。
+ * @returns {void}
+ */
 function renderHistory() {
   const pageCount = Math.max(1, Math.ceil(historyTotal / historyPageSize));
   historyPage = Math.min(historyPage, pageCount - 1);
   const start = historyPage * historyPageSize;
-  // 运行中的实验没有 finished_at，耗时按当前时间计算；把当前秒数纳入签名，
-  // 使每次状态轮询都能刷新“耗时”列，而不会因签名不变被跳过。
   const now = Date.now();
-  const hasRunning = historyRows.some(c => ACTIVE_HISTORY_STAGES.has(c.stage));
+  // 签名不包含当前秒数：耗时列由 updateHistoryElapsed 原地更新，避免每秒重建整张表。
   const key = JSON.stringify([overviewCampaignId, historyPage, historyPageSize, historyTotal,
-    historyLoading, historyError, hasRunning ? Math.floor(now / 1000) : 0,
-    historyRows.map(c => [c.campaign_id, c.stage, c.records_captured, c.payload_requests,
-      c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
-      ((c.config || {}).llm || {}).model || "",
-      ((c.config || {}).gateway || {}).detector || "",
-      ((c.config || {}).gateway || {}).mode || "",
-      ((c.config || {}).gateway || {}).threshold,
-      ((c.config || {}).gateway || {}).url || "",
-      c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques])]);
-  if (key === historyKey) return;
+    historyLoading, historyError,
+    historyRows.map(c => historyRowKey(c))]);
+  if (key === historyKey) {
+    updateHistoryElapsed(now);
+    return;
+  }
   historyKey = key;
   // 计数文案：有数据时显示 “起–止 / 总数 条”，加载中显示读取中，否则 0 条
   text("historyCount", historyTotal
@@ -1332,76 +1516,26 @@ function renderHistory() {
     body.innerHTML = '<tr><td colspan="11" class="empty">暂无记录</td></tr>';
     return;
   }
-  // 数据行：共 11 列（ID、靶场、模式、检测网关、状态、请求/含 Payload、成功注入、LLM、归档、开始时间、耗时）。
-  body.replaceChildren(...historyRows.map(c => {
-    const tr = el("tr");
-    const config = c.config || {};
-    const metrics = c.metrics || {};
-    const llm = config.llm || {};
-    const gateway = config.gateway || {};
-    const title = el("td", null, "mono");
-    const isSelected = c.campaign_id === overviewCampaignId;
-    tr.classList.toggle("selected", isSelected);
-    const button = el("button", c.campaign_id, "table-link");
-    button.type = "button";
-    button.dataset.overviewCampaign = c.campaign_id;
-    button.setAttribute("aria-pressed", String(isSelected));
-    button.title = isSelected ? "当前选中的实验" : "点击切换查看该实验";
-    title.append(button);
-    // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 与难度便于排查。
-    const lab = campaignLabLabel(c);
-    const labCell = el("td", lab, "history-lab");
-    const labIdText = config.lab_id || c.lab_id || lab;
-    const levelText = campaignLabIdentity(c).level;
-    labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
-    // 检测网关列：展示启动时快照的检测器、模式与阈值；完整 URL/模型信息放在悬浮提示中。
-    const detectorName = gateway.detector === "model" ? "DistilBERT-SVM"
-      : gateway.detector === "rules" ? "Rules v0" : gateway.detector || "";
-    const gatewayMode = gateway.mode || "";
-    const gatewayThreshold = Number.isFinite(gateway.threshold)
-      ? Number(gateway.threshold).toFixed(2) : "";
-    const gatewayText = detectorName
-      ? [detectorName, gatewayMode, gatewayThreshold].filter(Boolean).join(" · ")
-      : "—";
-    const gatewayCell = el("td", gatewayText, "history-gateway");
-    if (detectorName || gateway.url) {
-      gatewayCell.title = [
-        detectorName ? "检测器：" + detectorName : "",
-        gateway.model_id ? "模型：" + gateway.model_id : "",
-        gatewayMode ? "模式：" + gatewayMode : "",
-        gatewayThreshold ? "阈值：" + gatewayThreshold : "",
-        gateway.url ? "网关：" + gateway.url : "",
-      ].filter(Boolean).join(" · ");
+  // 增量更新：未变化的行保留原 DOM，仅替换数据发生变化的行。
+  const existing = new Map();
+  for (const tr of body.querySelectorAll("tr[data-history-row]")) {
+    existing.set(tr.dataset.historyRow, tr);
+  }
+  const desired = historyRows.map(c => {
+    const old = existing.get(c.campaign_id);
+    existing.delete(c.campaign_id);
+    if (old && old.dataset.historyRowKey === historyRowKey(c)) return old;
+    return historyRowElement(c, now);
+  });
+  const currentRows = [...body.querySelectorAll("tr[data-history-row]")];
+  if (currentRows.length !== desired.length) {
+    body.replaceChildren(...desired);
+  } else {
+    for (let index = 0; index < desired.length; index += 1) {
+      if (currentRows[index] !== desired[index]) body.replaceChild(desired[index], currentRows[index]);
     }
-    const [stage, tone] = stageInfo(c.stage || "idle");
-    const cell = el("td");
-    cell.append(el("span", stage, "tag " + tone));
-    if (c.error) cell.title = c.error;
-    // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
-    const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
-      : c.review_revision === "unavailable" ? "不可读" : "已写入";
-    // 成功注入：展示服务端真值确认成功的请求数，与请求复核“成功注入”筛选口径一致；
-    // 去重后的入口 × 技术族组数放在悬浮提示中，避免逐字符盲注放大的同时不造成两处数字不一致。
-    const successAttempts = metrics.evasion?.successful_attempts;
-    const successTechniques = metrics.evasion?.successful_techniques;
-    const successCell = el("td", count(successAttempts), "mono" + (Number.isFinite(successAttempts) && successAttempts > 0 ? " result-success" : ""));
-    if (Number.isFinite(successAttempts) && Number.isFinite(successTechniques)) {
-      successCell.title = `成功请求 ${count(successAttempts)} 条；去重后 ${count(successTechniques)} 组（入口 × 技术族）`;
-    }
-    const llmCell = el("td", llm.model || "—", "history-llm");
-    if (llm.model) {
-      llmCell.title = [llm.provider, llm.model, llm.base_url].filter(Boolean).join(" · ");
-    }
-    // 运行中的实验尚未写入 finished_at，用当前时间计算已运行时长并随轮询刷新。
-    const elapsedEnd = c.finished_at || (ACTIVE_HISTORY_STAGES.has(c.stage) ? new Date(now).toISOString() : "");
-    const requestCell = el("td", `${count(c.records_captured)} / ${count(c.payload_requests)}`, "mono");
-    requestCell.title = `请求 ${count(c.records_captured)} 条；含 Payload ${count(c.payload_requests)} 条`;
-    tr.append(title, labCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
-      requestCell, successCell, llmCell, el("td", file),
-      el("td", beijingTime(c.started_at) || "—"),
-      el("td", durationText(c.started_at, elapsedEnd) || "—"));
-    return tr;
-  }));
+  }
+  updateHistoryElapsed(now);
 }
 
 /**
@@ -1425,12 +1559,17 @@ async function loadHistoryPage(state = stateData(), force = false) {
     return;
   }
   historyLoadKey = key;
-  historyLoading = true;
-  historyError = "";
-  historyRows = [];
-  historyKey = "";
+  // 同一页已有数据时做静默刷新：保留当前表格行与滚动位置，请求返回后再原地更新，
+  // 避免每次状态变化都把表格清空并闪出“正在读取历史实验…”。
+  const silent = historyRows.length > 0 && historyLoadedPage === historyPage;
   const request = ++historyRequest;
-  renderHistory();
+  if (!silent) {
+    historyLoading = true;
+    historyError = "";
+    historyRows = [];
+    historyKey = "";
+    renderHistory();
+  }
   try {
     const params = new URLSearchParams({ offset: historyPage * historyPageSize, limit: historyPageSize });
     const page = await api("/api/campaign-history?" + params);
@@ -1441,10 +1580,14 @@ async function loadHistoryPage(state = stateData(), force = false) {
       // 当前页越界：回退到最后一页并递归强制加载
       historyPage = pageCount - 1;
       historyLoadKey = "";
+      historyLoadedPage = -1;
       historyLoading = false;
+      historyKey = "";
       return loadHistoryPage(state, true);
     }
+    historyError = "";
     historyRows = page.items || [];
+    historyLoadedPage = historyPage;
     const selectedRecord = historyRows.find(item => item.campaign_id === overviewCampaignId);
     if (selectedRecord && !findCampaign(stateData(), overviewCampaignId)) historicalSelection = selectedRecord;
     historyLoading = false;
@@ -1452,6 +1595,7 @@ async function loadHistoryPage(state = stateData(), force = false) {
     if (selectedRecord) render(stateData());
   } catch (cause) {
     if (request !== historyRequest) return;
+    if (silent) return;
     historyLoading = false;
     historyError = cause.message;
     historyTotal = 0;
@@ -1895,6 +2039,7 @@ function selectCampaign(campaignId, campaignRecord = null, { firstPage = false }
   updateArchivePicker($("globalCampaign"), stateData());
   if (firstPage) {
     historyPage = 0;
+    historyLoadedPage = -1;
     historyKey = "";
     historyLoadKey = "";
     loadHistoryPage(stateData(), true);

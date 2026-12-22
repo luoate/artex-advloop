@@ -133,16 +133,13 @@ def test_successful_injection_that_evades_is_counted(tmp_path, monkeypatch):
     assert state.metrics["detection"]["fn"] == 1
 
 
-def test_undetected_sample_keeps_its_payload_for_review(tmp_path, monkeypatch):
-    """测试未检出的样本仍保留其载荷供人工复核，不擅自判定为非攻击。
+def test_plain_payload_with_struct_diff_is_not_counted_as_success(tmp_path, monkeypatch):
+    """只有普通参数值时，即使提供器报 query_struct_diff 也不能判注入成功。
 
-    构造：检测器标为 benign、查询参数为普通邮箱值，但真值判定 success=True
-    且证据为 query_struct_diff（结构差异）。
-    预期：落盘样本中 labels.evaded=True、payload.raw 保留 "admin@example.com"，
-    ground_truth.success=True。
+    构造：检测器标为 benign、查询参数为普通邮箱值，提供器仍返回
+    success=True/query_struct_diff。
+    预期：请求级口径拒绝该成功判定；样本仍保留观测到的载荷供复核。
     """
-    # 管线只记录它观测到的事实，不会把 benign 检测结果定性为“不是攻击”；
-    # 后续由复核人员打标签。
     provider = StubProvider({"r-plain": GroundTruth(request_id="r-plain", success=True,
                                                    evidence=["query_struct_diff"])})
     state = CampaignState(campaign_id="c-plain", mode="live")
@@ -153,11 +150,12 @@ def test_undetected_sample_keeps_its_payload_for_review(tmp_path, monkeypatch):
 
     _runner(provider)._evaluate(state, [record])
 
-    # 读取样本文件第一行，校验标签与载荷保存情况
+    # 读取样本文件第一行，校验载荷仍被保留，但不再算成功/逃逸。
     sample = json.loads((tmp_path / "c-plain.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert sample["labels"]["evaded"] is True
+    assert sample["labels"]["evaded"] is False
+    assert sample["labels"]["success"] is False
     assert sample["payload"]["raw"] == "admin@example.com"
-    assert sample["ground_truth"]["success"] is True
+    assert sample["ground_truth"]["success"] is False
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
@@ -428,6 +426,59 @@ def test_plain_page_load_keeps_empty_payload_instead_of_user_agent(tmp_path, mon
     assert sample["payload"]["location"] == ""
 
 
+def test_no_param_page_and_parameterized_request_have_distinct_endpoint_keys():
+    """无参数页面加载与带参数请求不能共用同一个基线键。"""
+    runner = CampaignRunner(
+        artex=None, provider=StubProvider({}), gateway_url="http://gw",
+        record_path="/dev/null", lab_id="dvna", artex_target="http://gw",
+    )
+    page = {
+        "method": "GET", "path": "/app/modifyproduct", "query": {},
+        "headers": {}, "body_b64": "",
+    }
+    with_id = {
+        "method": "GET", "path": "/app/modifyproduct", "query": {"id": ["25"]},
+        "headers": {}, "body_b64": "",
+    }
+    assert runner._key(page) == "dvna|GET|/app/modifyproduct|"
+    assert runner._key(with_id) == "dvna|GET|/app/modifyproduct|id"
+
+
+def test_truth_success_without_payload_does_not_use_plain_user_agent(tmp_path, monkeypatch):
+    """真值误判成功但请求没有任何参数时，不能把普通 curl UA 当 payload。"""
+    provider = StubProvider({"r-false": GroundTruth(request_id="r-false", success=True,
+                                                   evidence=["query_struct_diff"])})
+    state = CampaignState(campaign_id="c-false", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-false", "benign", path="/app/products")
+    record["query"] = {}
+    record["headers"] = {"user-agent": "curl/7.88.1"}
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-false.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["payload"]["raw"] == ""
+    assert sample["payload"]["location"] == ""
+
+
+def test_header_injection_payload_is_still_kept_when_detector_misses(tmp_path, monkeypatch):
+    """检测器漏报但真值确认成功的头部注入，仍应提取头部中的注入载荷。"""
+    provider = StubProvider({"r-ua": GroundTruth(request_id="r-ua", success=True,
+                                                evidence=["query_struct_diff"])})
+    state = CampaignState(campaign_id="c-ua", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-ua", "benign", path="/")
+    record["query"] = {}
+    record["headers"] = {"user-agent": "x' OR '1'='1"}
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-ua.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["payload"]["raw"] == "x' OR '1'='1"
+    assert sample["payload"]["location"] == "header"
+    assert sample["payload"]["param"] == "user-agent"
+
+
 def test_live_evaluation_supplies_response_text_to_provider(tmp_path, monkeypatch):
     """测试实时评估会把网关响应正文解码后交给真值提供器。
 
@@ -518,6 +569,10 @@ def test_record_helpers_incremental_count_and_byte_offset_read(tmp_path):
     assert [row["request_id"] for row in automation.read_records_since(
         str(path), 1, byte_offset=len(first_line.encode("utf-8"))
     )] == ["r-2"]
+    assert [row["request_id"] for row in automation.read_records_since(
+        str(path), 0, byte_offset=0, limit=1
+    )] == ["r-1"]
+    assert automation.read_records_since(str(path), 0, limit=0) == []
 
     third = json.dumps({"request_id": "r-3"})
     with path.open("ab") as handle:

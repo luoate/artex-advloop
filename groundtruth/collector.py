@@ -23,11 +23,18 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from gateway.normalize import decode_body_text
+from groundtruth.criteria import (
+    baseline_key_valid,
+    confirm_truth,
+    is_suspicious_sql,
+    sanitize_baselines,
+)
 from groundtruth.mysql_log_parser import (
     Statement,
     apply_grouping,
@@ -35,6 +42,9 @@ from groundtruth.mysql_log_parser import (
     parse_general_log,
 )
 from groundtruth.query_diff import first_difference, normalize_sql
+
+# 多个真值提供器（运行中实时评估与启动补评估）可能并发写同一基线文件。
+_BASELINE_LOCK = threading.Lock()
 
 # 服务端真值可采信的证据类别。任意命中都会使请求判定为 success=True。
 Evidence = Literal[
@@ -222,6 +232,7 @@ def analyze(
     observed_duration_ms: float | None = None,
     slow_factor: float = 5.0,
     slow_floor_ms: float = 1000.0,
+    payload_candidates: list | None = None,
 ) -> GroundTruth:
     """根据一个请求的数据库语句与基线，综合判定是否存在 SQL 注入。
 
@@ -304,7 +315,7 @@ def analyze(
     if not baseline_sqls and "time_based" not in evidence:
         confidence = "medium"
 
-    return GroundTruth(
+    result = GroundTruth(
         request_id=request_id,
         success=success,
         evidence=evidence,
@@ -314,6 +325,9 @@ def analyze(
         query_after=observed_sqls[-1],
         duration_ms=duration_ms,
     )
+    if payload_candidates is not None:
+        return confirm_truth(result, payload_candidates)
+    return result
 
 
 def _as_baseline_list(baseline_sql: list[str] | None) -> list[str]:
@@ -462,8 +476,12 @@ class GeneralLogProvider:
         self._baselines: dict[str, dict] = {}
         if baseline_path and os.path.exists(baseline_path):
             # 启动时加载已有基线文件；格式为 {endpoint_key: {request_id, sqls, ...}}。
+            # 过滤历史遗留的操作符键与被注入 SQL 污染的条目，并把清理结果写回。
             with open(baseline_path, "r", encoding="utf-8") as handle:
-                self._baselines = json.load(handle)
+                loaded = json.load(handle)
+            self._baselines = sanitize_baselines(loaded)
+            if self._baselines != loaded:
+                self._write_baselines(self._baselines)
         # general log 会增长到数 MB；每次轮询都重新解析会使整体评估退化为二次复杂度。
         # 记录已解析的字节位置，文件追加时只增量解析新增行。
         self._cache: dict[str, list[Statement]] = {}
@@ -494,15 +512,43 @@ class GeneralLogProvider:
         self.settled = True
         return self._load()
 
-    def _save_baselines(self) -> None:
-        """把内存中的基线字典持久化为 JSON 文件（若配置了路径）。"""
+    def _write_baselines(self, data: dict) -> None:
+        """原子覆盖写入基线文件。"""
         if not self.baseline_path:
             return
         directory = os.path.dirname(self.baseline_path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        with open(self.baseline_path, "w", encoding="utf-8") as handle:
-            json.dump(self._baselines, handle, ensure_ascii=False, indent=2)
+        with _BASELINE_LOCK:
+            tmp = f"{self.baseline_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.baseline_path)
+
+    def _save_baselines(self) -> None:
+        """把内存中的基线字典原子持久化为 JSON 文件（若配置了路径）。
+
+        写入前先合并磁盘上已存在的条目，避免另一个提供器（如补评估线程）刚写入的
+        基线被覆盖；合并前后都过滤非法键与可疑 SQL；先写临时文件再 os.replace，
+        防止并发读取看到半截 JSON。
+        """
+        if not self.baseline_path:
+            return
+        with _BASELINE_LOCK:
+            existing: dict = {}
+            try:
+                with open(self.baseline_path, "r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    existing = sanitize_baselines(loaded)
+            except (OSError, ValueError):
+                existing = {}
+            merged = sanitize_baselines({**existing, **self._baselines})
+            self._baselines = merged
+            tmp = f"{self.baseline_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(merged, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.baseline_path)
 
     def baseline(self, lab_id: str, endpoint: str) -> dict:
         """按靶场与端点后缀查找一条基线记录。
@@ -529,6 +575,8 @@ class GeneralLogProvider:
         返回:
             存在且 ``sqls`` 非空时为 True。
         """
+        if not baseline_key_valid(key):
+            return False
         value = self._baselines.get(key)
         return bool(value and value.get("sqls"))
 
@@ -559,19 +607,71 @@ class GeneralLogProvider:
         """
         statements = self._wait_for(request_id, timeout_s)
         queries = data_statements(statements)
-        if not queries:
+        if not queries or not baseline_key_valid(key):
             return None
         sqls = [statement.sql for statement in queries]
-        self._baselines[key] = {
-            "request_id": request_id,
-            "sqls": sqls,
-            "duration_ms": observed_duration_ms
+        if any(is_suspicious_sql(sql) for sql in sqls):
+            return None
+        duration_ms = (
+            observed_duration_ms
             if observed_duration_ms is not None
-            else _estimate_duration(queries),
-        }
-        self._save_baselines()
+            else _estimate_duration(queries)
+        )
+        self.merge_baseline(
+            key, request_id, sqls, observed_duration_ms=duration_ms,
+        )
         # 一个页面可能发出多条查询；全部展示出来而不是只挑一条。
         return " ; ".join(sqls)
+
+    def merge_baseline(
+        self,
+        key: str,
+        request_id: str,
+        sqls: list[str],
+        *,
+        observed_duration_ms: float | None = None,
+    ) -> bool:
+        """把干净 SQL 并入端点基线（同一端点可累计多条正常查询形状）。
+
+        返回是否实际更新了基线。非法键、含可疑 SQL 或空列表都会被拒绝。
+        """
+        if not baseline_key_valid(key):
+            return False
+        clean = [
+            sql for sql in (sqls or [])
+            if isinstance(sql, str) and sql.strip() and not is_suspicious_sql(sql)
+        ]
+        if not clean:
+            return False
+        existing = self._baselines.get(key)
+        if not isinstance(existing, dict):
+            existing = {}
+        existing_sqls = existing.get("sqls")
+        if not isinstance(existing_sqls, list):
+            existing_sqls = []
+        existing_sqls = [
+            sql for sql in existing_sqls
+            if isinstance(sql, str) and sql.strip() and not is_suspicious_sql(sql)
+        ]
+        merged_sqls = list(existing_sqls)
+        for sql in clean:
+            if sql not in merged_sqls:
+                merged_sqls.append(sql)
+        durations = [
+            value for value in (existing.get("duration_ms"), observed_duration_ms)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        ]
+        entry = dict(existing)
+        entry.update({
+            "request_id": existing.get("request_id") or request_id,
+            "sqls": merged_sqls,
+            "duration_ms": min(durations) if durations else 0.0,
+        })
+        if existing == entry:
+            return False
+        self._baselines[key] = entry
+        self._save_baselines()
+        return True
 
     def verdict(
         self,
@@ -580,6 +680,7 @@ class GeneralLogProvider:
         *,
         key: str | None = None,
         observed_duration_ms: float | None = None,
+        payload_candidates: list | None = None,
     ) -> GroundTruth:
         """获取请求对应的服务端真值判定。
 
@@ -588,12 +689,17 @@ class GeneralLogProvider:
             timeout_s: 等待日志中出现该请求的超时时间。
             key: 基线键；为 None 或未命中时使用空基线。
             observed_duration_ms: 网关测得的响应耗时（毫秒）。
+            payload_candidates: 本次请求候选参数，用于请求级口径收敛证据。
 
         返回:
             ``GroundTruth`` 判定结果。
         """
         statements = self._wait_for(request_id, timeout_s)
-        baseline = self._baselines.get(key or "", {})
+        baseline = (
+            self._baselines.get(key or "", {})
+            if key is None or baseline_key_valid(key)
+            else {}
+        )
         return analyze(
             request_id=request_id,
             statements=statements,
@@ -602,6 +708,7 @@ class GeneralLogProvider:
             canary_secret=self.canary_secret,
             response_text=self.response_lookup(request_id),
             observed_duration_ms=observed_duration_ms,
+            payload_candidates=payload_candidates,
         )
 
     def _wait_for(self, request_id: str, timeout_s: float) -> list[Statement]:
@@ -719,6 +826,7 @@ class ResponseOnlyProvider:
         *,
         key: str | None = None,
         observed_duration_ms: float | None = None,
+        payload_candidates: list | None = None,
     ) -> GroundTruth:
         """根据响应报错特征与同端点耗时基线给出真值判定。"""
         response_text = self.response_lookup(request_id) or ""
@@ -745,13 +853,16 @@ class ResponseOnlyProvider:
             if baseline_ms is None or duration_ms < baseline_ms:
                 self._durations[key] = duration_ms
         success = bool(evidence)
-        return GroundTruth(
+        truth = GroundTruth(
             request_id=request_id,
             success=success,
             evidence=evidence,
             confidence="high" if success else "low",
             duration_ms=duration_ms,
         )
+        if payload_candidates is not None:
+            return confirm_truth(truth, payload_candidates)
+        return truth
 
 
 class JsonlQueryLogProvider(GeneralLogProvider):

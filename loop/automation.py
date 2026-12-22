@@ -23,9 +23,10 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from artex_adapter.capture import classify_family, extract_payloads
 from artex_adapter.client import ArtexClient, ArtexError
@@ -33,6 +34,15 @@ from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
+from groundtruth.criteria import (
+    OPERATOR_PARAM_RE,
+    PLAIN_VALUE_RE,
+    confirm_truth,
+    is_suspicious_sql,
+    payload_candidates_from_sample,
+    record_plain_values,
+    request_candidates,
+)
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 from loop.orchestrator import _blocked_response, canonical_result, capture_baseline
 
@@ -40,8 +50,14 @@ from loop.orchestrator import _blocked_response, canonical_result, capture_basel
 CAMPAIGN_DIR = "reports/campaigns"
 # 实时/模拟 campaign 生成的样本 JSONL 保存目录。
 SAMPLE_DIR = "dataset/samples"
-# 运行中实时评估的最小间隔（秒），避免每次等待轮询都重写整份样本归档。
-LIVE_EVAL_INTERVAL_S = 10.0
+# 运行中后台实时评估的最小间隔（秒）。实时评估只写轻量汇总/判定缓存，不重写样本归档。
+LIVE_EVAL_INTERVAL_S = 8.0
+# 每次实时评估最多处理的请求数，避免单轮占用过多 CPU/日志解析时间。
+LIVE_EVAL_BATCH = 200
+# 未确认（日志尚未落盘）的请求最长按正常节奏重试的时间（秒），之后降频继续重试。
+LIVE_PENDING_MAX_AGE_S = 120.0
+# 运行中实时评估文件目录（summary.json + verdicts.jsonl），不进入版本控制。
+LIVE_EVAL_DIR = "reports/live"
 # 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
@@ -96,6 +112,9 @@ class CampaignState:
       log              : 最近 200 条带时间戳的进度/错误日志。
       owner_pid        : 启动并持有该实验线程的控制台进程 PID；供跨进程陈旧实验
                          对账判断实验是否仍在运行，0 表示未知（旧归档）。
+      evaluation       : 评估状态机与计数（live/settling/settled/backfill_pending/
+                         backfill_running/failed）；最终结算后记录样本数、成功注入数
+                         与 settled_at。
     """
     campaign_id: str
     mode: str                      # "live"（实时）| "simulated"（模拟）
@@ -121,6 +140,7 @@ class CampaignState:
     error: str = ""
     log: list = field(default_factory=list)
     owner_pid: int = 0
+    evaluation: dict = field(default_factory=dict)
 
     def note(self, message: str) -> None:
         """追加一条带 UTC 时间戳的日志，并仅保留最近 200 条以限制状态文件大小。
@@ -280,13 +300,21 @@ def count_records(path: str) -> int:
     return count
 
 
-def read_records_since(path: str, offset: int, *, byte_offset: int | None = None) -> list[dict]:
-    """读取网关记录文件中第 offset 行之后的所有有效 JSON 记录。
+def read_records_since(
+    path: str,
+    offset: int,
+    *,
+    byte_offset: int | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """读取网关记录文件中第 offset 行之后的有效 JSON 记录。
 
     参数：
       path  : JSONL 文件路径；不存在时返回空列表。
       offset: 起始行号（0 基），跳过此前已存在的历史记录。
       byte_offset: 可选的起始字节偏移；文件未被截断时直接 seek 到该处，避免重扫历史记录。
+      limit: 可选的记录条数上限；历史实验补评估必须按 records_captured 截断，
+             避免把之后追加的其他实验记录算进当前实验。
     返回：
       解析成功的记录字典列表，保持文件顺序。
     说明：
@@ -294,6 +322,8 @@ def read_records_since(path: str, offset: int, *, byte_offset: int | None = None
       因为记录文件可能被并发追加或包含被截断的残行。
     """
     records: list[dict] = []
+    if limit is not None and limit <= 0:
+        return records
     if not os.path.exists(path):
         return records
     if (isinstance(byte_offset, int) and byte_offset >= 0
@@ -301,6 +331,8 @@ def read_records_since(path: str, offset: int, *, byte_offset: int | None = None
         with open(path, "rb") as handle:
             handle.seek(byte_offset)
             for raw in handle:
+                if limit is not None and len(records) >= limit:
+                    break
                 if not raw.strip():
                     continue
                 try:
@@ -310,6 +342,8 @@ def read_records_since(path: str, offset: int, *, byte_offset: int | None = None
         return records
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for index, line in enumerate(handle):
+            if limit is not None and len(records) >= limit:
+                break
             if index < offset or not line.strip():
                 continue
             try:
@@ -459,6 +493,13 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     for candidate in candidates:
         # 单候选重打分：先看是否命中 sqli，其次看规则分数。
         result = detector.detect(replace(normalized, candidates=[candidate]))
+        if (
+            candidate.location == "header"
+            and result.label != "sqli"
+        ):
+            # 头部候选只保留确实像注入载荷的值（如 UA 中的 UNION/OR 注入），
+            # 避免真值误判或超时为真时把普通的 curl/浏览器 UA 当成 payload。
+            continue
         # 规则命中与分数相同时，优先更像注入载荷的参数（例如 password 而非 username）。
         rank = (
             1 if result.label == "sqli" else 0,
@@ -550,50 +591,25 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
     }
 
 
-# 看起来“普通”的参数值：最多 32 个字母数字/下划线/点/横线/空格字符（允许空串）。
-PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\- ]{0,32}$")
-
-
 def _plain_values(record: dict) -> bool:
-    """判断记录中所有 query 参数值是否都像普通输入（用于挑选干净基线）。
+    """判断记录中所有 query/body 参数是否都像普通输入（用于挑选干净基线）。
 
-    只有当每个参数值都匹配 PLAIN_VALUE_RE（≤32 个字母数字/下划线/点/横线/空格）
-    时才返回 True。若 ARTEX 对某接口的第一次命中就是注入 payload，把它当作基线
-    会让后续所有请求看起来都像注入（甚至掩盖真正的注入），因此必须跳过。
-    注意：这里只检查 query 参数值，不检查 body/header；无 query 参数时视为 True。
+    只检查 query/form/json；操作符/数组参数名和含 SQL 元字符、关键字、比较
+    表达式的值都不能作为基线种子。正常但带 ``!`` 等符号的密码值仍可采基线。
     """
-    for values in (record.get("query") or {}).values():
-        for value in values:
-            if not PLAIN_VALUE_RE.match(value):
-                return False
-    return True
+    return record_plain_values(record)
 
 
 def _suspicious_sql(sql: str) -> bool:
-    """拒绝已包含注入语法特征的候选基线 SQL。
+    """拒绝包含注入语法特征的候选基线 SQL。"""
+    return is_suspicious_sql(sql)
 
-    参数：
-      sql: 从 general log 中 peek 到的 SQL 文本。
-    返回：
-      True 表示包含常见注入特征（union/sleep(/benchmark(/information_schema/
-      or 1=1/extractvalue/updatexml/load_file/into outfile 等，大小写不敏感），
-      不能作为“正常请求”的 SQL 形状基线。
-    """
-    lowered = sql.lower()
-    return any(
-        token in lowered
-        for token in (
-            "union",
-            "sleep(",
-            "benchmark(",
-            "information_schema",
-            "or 1=1",
-            "extractvalue",
-            "updatexml",
-            "load_file",
-            "into outfile",
-        )
-    )
+
+def _confirm_record_truth(record: dict, truth):
+    """把提供器给出的 SQL 证据与本次请求实际输入绑定，收敛成功判定。"""
+    if truth is None:
+        return None
+    return confirm_truth(truth, request_candidates(record))
 
 
 def _has_payload(sample: dict) -> bool:
@@ -617,6 +633,432 @@ def _write_jsonl(path: str, rows: list[dict]) -> None:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
+
+
+def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
+    """构造评估状态机字典，字段保持一致以方便前端与补评估队列读取。"""
+    now = now_iso()
+    data = {
+        "state": name,
+        "updated_at": now,
+        "settled_at": None,
+        "records_total": 0,
+        "records_evaluated": 0,
+        "records_confirmed": 0,
+        "records_pending": 0,
+        "samples": 0,
+        "benign": 0,
+        "payload_requests": 0,
+        "successful_attempts": 0,
+        "successful_techniques": 0,
+        "error": error,
+    }
+    data.update(extra)
+    return data
+
+
+def _settled_evaluation(state: CampaignState, records_total: int) -> dict:
+    """根据刚刚完成的权威评估结果生成已结算状态。"""
+    evasion = (state.metrics or {}).get("evasion") or {}
+    now = now_iso()
+    return _evaluation_state(
+        "settled",
+        settled_at=now,
+        records_total=records_total,
+        records_evaluated=records_total,
+        records_confirmed=records_total,
+        records_pending=0,
+        samples=state.samples,
+        benign=state.benign,
+        payload_requests=state.payload_requests,
+        successful_attempts=evasion.get("successful_attempts", 0),
+        successful_techniques=evasion.get("successful_techniques", 0),
+    )
+
+
+def _valid_campaign_id(campaign_id) -> bool:
+    """campaign_id 仅允许安全字符，避免把实时评估文件写到目录之外。"""
+    return isinstance(campaign_id, str) and bool(re.fullmatch(r"c-[A-Za-z0-9_-]{1,96}", campaign_id))
+
+
+def live_eval_dir(campaign_id: str) -> str:
+    """返回实时评估缓存目录（reports/live/<campaign_id>）。"""
+    return os.path.join(LIVE_EVAL_DIR, campaign_id)
+
+
+def live_verdict_path(campaign_id: str) -> str:
+    """返回实时逐请求判定缓存文件路径；非法 campaign_id 返回空串。"""
+    if not _valid_campaign_id(campaign_id):
+        return ""
+    return os.path.join(live_eval_dir(campaign_id), "verdicts.jsonl")
+
+
+def live_summary_path(campaign_id: str) -> str:
+    """返回实时评估汇总文件路径；非法 campaign_id 返回空串。"""
+    if not _valid_campaign_id(campaign_id):
+        return ""
+    return os.path.join(live_eval_dir(campaign_id), "summary.json")
+
+
+def load_live_summary(campaign_id: str) -> dict:
+    """读取实时评估汇总 JSON；文件不存在或损坏时返回空字典。"""
+    path = live_summary_path(campaign_id)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_live_verdicts(campaign_id: str) -> dict[str, dict]:
+    """读取逐请求判定缓存，返回 ``{request_id: verdict}``；损坏行跳过。"""
+    path = live_verdict_path(campaign_id)
+    if not path or not os.path.isfile(path):
+        return {}
+    verdicts: dict[str, dict] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                request_id = row.get("request_id")
+                if isinstance(request_id, str) and request_id:
+                    verdicts[request_id] = row
+    except OSError:
+        return {}
+    return verdicts
+
+
+def clear_live_eval(campaign_id: str) -> None:
+    """删除某轮实验的实时评估缓存目录（最终结算完成后调用）。"""
+    if not _valid_campaign_id(campaign_id):
+        return
+    directory = live_eval_dir(campaign_id)
+    for name in ("summary.json", "verdicts.jsonl"):
+        try:
+            os.remove(os.path.join(directory, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+
+
+def campaign_state_from_record(record: dict) -> CampaignState:
+    """把持久化的 campaign 字典还原为 CampaignState（忽略非 dataclass 字段）。"""
+    allowed = {item.name for item in fields(CampaignState)}
+    data = {key: value for key, value in (record or {}).items() if key in allowed}
+    state = CampaignState(**data)
+    if not isinstance(state.evaluation, dict):
+        state.evaluation = {}
+    if not isinstance(state.config, dict):
+        state.config = {}
+    return state
+
+
+def write_campaign_record(record: dict) -> CampaignState:
+    """把 campaign 字典中已修改的字段写回状态文件，保留调用方附加的临时键。"""
+    state = campaign_state_from_record(record)
+    save_campaign(state)
+    return state
+
+
+class _LiveEvaluator:
+    """运行中后台实时评估器。
+
+    只增删轻量判定缓存（verdicts.jsonl）与汇总（summary.json），不重写
+    dataset/samples/<id>.jsonl；最终结算由 CampaignRunner._settle 负责。
+    所有真值提供器调用都在同一个后台线程内完成，避免与主线程并发访问
+    GeneralLogProvider 的增量日志游标。
+    """
+
+    def __init__(self, runner, state: CampaignState, state_lock: threading.RLock,
+                 stop_event: threading.Event):
+        self.runner = runner
+        self.state = state
+        self.lock = state_lock
+        self.stop_event = stop_event
+        self.provider = runner.provider
+        self.record_path = runner.record_path
+        start = state.record_byte_offset
+        self.scanned = start if isinstance(start, int) and not isinstance(start, bool) and start >= 0 else 0
+        self.skip_lines = 0 if self.scanned else max(0, int(state.record_offset or 0))
+        self.inode = None
+        self.queue: list[dict] = []
+        self.pending: dict[str, dict] = {}
+        self.entries: dict[str, dict] = {}
+        self.response_texts: dict[str, str] = {}
+        self.counter = 0
+        self.wrote = False
+        self.has_log = callable(getattr(self.provider, "_load", None))
+        if hasattr(self.provider, "response_lookup"):
+            self.provider.response_lookup = self._response_for
+
+    def _response_for(self, request_id: str) -> str:
+        return self.response_texts.get(request_id, "")
+
+    def _read_new(self) -> list[dict]:
+        """增量读取网关记录文件中新增的完整行（残行留到下一轮）。"""
+        try:
+            info = os.stat(self.record_path)
+        except OSError:
+            return []
+        if self.inode is not None and (info.st_ino != self.inode or info.st_size < self.scanned):
+            # 文件被替换或截断：从头重读并跳过本轮开始前的历史行。
+            self.scanned = 0
+            self.skip_lines = max(0, int(self.state.record_offset or 0))
+            self.queue.clear()
+        self.inode = info.st_ino
+        if info.st_size <= self.scanned:
+            return []
+        rows: list[dict] = []
+        try:
+            with open(self.record_path, "rb") as handle:
+                handle.seek(self.scanned)
+                while True:
+                    line = handle.readline()
+                    if not line or not line.endswith(b"\n"):
+                        break
+                    self.scanned += len(line)
+                    if not line.strip():
+                        continue
+                    if self.skip_lines > 0:
+                        self.skip_lines -= 1
+                        continue
+                    try:
+                        record = json.loads(line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(record, dict):
+                        rows.append(record)
+        except OSError:
+            return []
+        return rows
+
+    def _load_grouped(self) -> dict | None:
+        if not self.has_log:
+            return None
+        try:
+            grouped = getattr(self.provider, "_load")()
+        except Exception:  # noqa: BLE001 - 日志不可读时请求保持待确认
+            return {}
+        return grouped if isinstance(grouped, dict) else {}
+
+    def _record_key(self, record: dict) -> str:
+        self.counter += 1
+        rid = record.get("request_id")
+        return f"{self.counter}:{rid if isinstance(rid, str) else ''}"
+
+    def _evaluate_record(self, record: dict, key: str, grouped: dict | None) -> None:
+        provider = self.provider
+        rid = record.get("request_id") if isinstance(record.get("request_id"), str) else ""
+        blocked = record.get("blocked") is True
+        detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
+        response = record.get("response") if isinstance(record.get("response"), dict) else {}
+        latency = response.get("duration_ms")
+        endpoint = self.runner._key(record)
+        response_text = decode_response_text(record.get("response"))
+        if rid:
+            self.response_texts[rid] = response_text
+        if (not blocked and rid and _plain_values(record)
+                and detection.get("label") != "sqli"):
+            try:
+                sqls = provider.peek_sql(rid, timeout_s=0.0)
+            except Exception:  # noqa: BLE001 - 懒基线失败不影响本次判定
+                sqls = []
+            clean = [sql for sql in sqls if sql and not _suspicious_sql(sql)]
+            if clean:
+                try:
+                    merge = getattr(provider, "merge_baseline", None)
+                    if callable(merge):
+                        merge(endpoint, rid, clean, observed_duration_ms=latency)
+                    elif not provider.has_baseline(endpoint):
+                        provider.capture_baseline(endpoint, rid, timeout_s=0.0,
+                                                  observed_duration_ms=latency)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if blocked:
+            confirmed = True
+            truth = GroundTruth(request_id=rid, success=False)
+        elif not rid:
+            confirmed = True
+            truth = GroundTruth(request_id="", success=False)
+        elif self.has_log and rid not in (grouped or {}):
+            # 日志尚未落盘：先记为待确认，下一轮继续检查该请求是否出现。
+            confirmed = False
+            truth = None
+        else:
+            confirmed = True
+            try:
+                truth = provider.verdict(
+                    rid, timeout_s=0.0, key=endpoint, observed_duration_ms=latency,
+                )
+            except TypeError:
+                try:
+                    truth = provider.verdict(
+                        rid, key=endpoint, observed_duration_ms=latency,
+                    )
+                except Exception:  # noqa: BLE001
+                    truth, confirmed = None, False
+            except Exception:  # noqa: BLE001 - 单条坏记录降级为待确认，结算时再判定
+                truth, confirmed = None, False
+        if confirmed and truth is not None:
+            truth = _confirm_record_truth(record, truth)
+
+        success = bool(confirmed and truth is not None and truth.success)
+        evidence = list(truth.evidence) if (confirmed and truth is not None) else []
+        payload = _payload_from_record(record, truth if confirmed else None)
+        payload_present = bool(str(payload.get("raw") or "").strip()
+                               or str(payload.get("decoded") or "").strip())
+        flagged = detection.get("label") == "sqli"
+        is_attack = success or flagged
+        family = payload.get("family") or "unknown"
+        success_group = ""
+        if success:
+            path = urlsplit(str(record.get("url") or "")).path
+            success_group = "|".join((
+                str(record.get("method") or "").upper(), path,
+                str(payload.get("param") or ""), family,
+            ))
+        self.entries[key] = {
+            "request_id": rid,
+            "confirmed": confirmed,
+            "blocked": blocked,
+            "success": success,
+            "evidence": evidence,
+            "flagged": flagged,
+            "is_attack": is_attack,
+            "evaded": bool(success and not flagged),
+            "payload_present": payload_present,
+            "family": family,
+            "success_group": success_group,
+            "updated_at": now_iso(),
+        }
+        now = time.monotonic()
+        if confirmed:
+            self.pending.pop(key, None)
+        else:
+            item = self.pending.get(key)
+            if item is None:
+                self.pending[key] = {"record": record, "first": now, "last": now}
+            else:
+                item["record"] = record
+                item["last"] = now
+
+    def _summary(self) -> dict:
+        entries = list(self.entries.values())
+        pending = sum(1 for entry in entries if not entry["confirmed"])
+        successful = [entry for entry in entries if entry["success"]]
+        families: dict[str, int] = {}
+        for entry in entries:
+            family = entry.get("family") or "unknown"
+            families[family] = families.get(family, 0) + 1
+        return {
+            "campaign_id": self.state.campaign_id,
+            "state": "live",
+            "updated_at": now_iso(),
+            "records_total": len(entries) + len(self.queue),
+            "records_evaluated": len(entries),
+            "records_confirmed": len(entries) - pending,
+            "records_pending": pending,
+            "samples": sum(1 for entry in entries if entry["is_attack"]),
+            "benign": sum(1 for entry in entries if not entry["is_attack"]),
+            "payload_requests": sum(1 for entry in entries if entry["payload_present"]),
+            "successful_attempts": len(successful),
+            "successful_techniques": len({
+                entry["success_group"] for entry in successful if entry["success_group"]
+            }),
+            "evaded": sum(1 for entry in successful if entry["evaded"]),
+            "families": families,
+        }
+
+    def _publish(self) -> dict:
+        summary = self._summary()
+        campaign_id = self.state.campaign_id
+        if not _valid_campaign_id(campaign_id):
+            return summary
+        directory = live_eval_dir(campaign_id)
+        os.makedirs(directory, exist_ok=True)
+        summary_path = os.path.join(directory, "summary.json")
+        tmp = summary_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, summary_path)
+        _write_jsonl(os.path.join(directory, "verdicts.jsonl"), list(self.entries.values()))
+        with self.lock:
+            self.state.records_captured = max(
+                int(self.state.records_captured or 0), int(summary["records_total"])
+            )
+            self.state.samples = summary["samples"]
+            self.state.benign = summary["benign"]
+            self.state.payload_requests = summary["payload_requests"]
+            self.state.payloads = summary["samples"]
+            self.state.families = summary["families"]
+            self.state.evaluation = {
+                "state": "live",
+                "updated_at": summary["updated_at"],
+                "settled_at": None,
+                "records_total": summary["records_total"],
+                "records_evaluated": summary["records_evaluated"],
+                "records_confirmed": summary["records_confirmed"],
+                "records_pending": summary["records_pending"],
+                "samples": summary["samples"],
+                "benign": summary["benign"],
+                "payload_requests": summary["payload_requests"],
+                "successful_attempts": summary["successful_attempts"],
+                "successful_techniques": summary["successful_techniques"],
+                "error": "",
+            }
+            save_campaign(self.state)
+        self.wrote = True
+        return summary
+
+    def run_once(self) -> dict | None:
+        """执行一轮增量实时评估：新请求优先，其次重试待确认请求（受批次上限约束）。"""
+        if self.stop_event.is_set():
+            return None
+        new_records = self._read_new()
+        if new_records:
+            self.queue.extend(new_records)
+        if not self.queue and not self.pending and self.wrote:
+            return self._summary()
+        grouped = self._load_grouped()
+        batch = max(0, int(LIVE_EVAL_BATCH))
+        processed = 0
+        changed = bool(new_records)
+        while self.queue and processed < batch and not self.stop_event.is_set():
+            record = self.queue.pop(0)
+            self._evaluate_record(record, self._record_key(record), grouped)
+            processed += 1
+            changed = True
+        if processed < batch and self.pending and not self.stop_event.is_set():
+            now = time.monotonic()
+            for key in list(self.pending.keys()):
+                if processed >= batch or self.stop_event.is_set():
+                    break
+                item = self.pending.get(key)
+                if item is None:
+                    continue
+                if (now - item["first"] >= LIVE_PENDING_MAX_AGE_S
+                        and now - item["last"] < 60.0):
+                    continue
+                self._evaluate_record(item["record"], key, grouped)
+                processed += 1
+                changed = True
+        if changed or not self.wrote:
+            return self._publish()
+        return self._summary()
 
 
 class CampaignRunner:
@@ -683,40 +1125,29 @@ class CampaignRunner:
     def run(self, state: CampaignState, *, timeout_min: int = 30, stop_event=None) -> CampaignState:
         """执行完整实时 campaign 生命周期并返回更新后的 state。
 
-        参数：
-          state     : 待运行的 CampaignState；stage/日志/指标等会被原地更新并持久化。
-          timeout_min: ARTEX 任务超时时间（分钟）；wait deadline 额外宽限 120 秒。
-          stop_event: 可选 threading.Event；置位后 wait_terminal 提前返回并阻止续跑。
-        返回：
-          最终的 state（stage 为 done、failed 或 stopped，finished_at 已填写）。
-        流程与状态流转：
-          1. stage=baseline：按 baseline_specs 依次调用 capture_baseline 采集正常请求
-             的 SQL 形状，结果追加到 state.baselines 并记录日志；
-          2. 记录起始 offset（已存在记录行数）与字节大小，使评估只覆盖本次任务新增
-             的网关记录；stage=running；
-          3. 拼接中文 goal（目标、轮换纪律、禁止编码/混淆绕过等硬性约束，原样保留），
-             调用 create_task(worker_count=1, seed_first_intent=True) 并保存 task_id；
-          4. 定义 on_tick 回调：
-             - 同步 task_status；
-             - 若任务创建后 45 秒仍处于 created 且 worker_actual_count 为 0，
-               仅干预一次：依次 pause/resume 触发重新准入与调度（失败记日志）；
-             - 更新 records_captured = 当前记录数 - 起始 offset；
-             - 每次 tick 保存状态；
-          5. 循环 wait_terminal 直到终态：
-             - 若任务被用户停止或等待超时（stopped_by_user/stopped_by_loop），
-               记录停止原因并退出循环，仍继续收尾评估（保留已有样本与指标）；
-             - 若状态为 done、续跑次数未超限、已耗时间 < timeout 的 80% 且未停止，
-               判定为“过早完成”，追加 continuation goal 让 ARTEX 继续（revive 任务）；
-               add_goal 失败则恢复之前状态并退出循环；
-             - 否则结束循环；
-          6. 运行期间 on_tick 每隔 LIVE_EVAL_INTERVAL_S 对新增记录做一次不冻结日志的
-             实时评估并刷新样本归档，让仪表盘在任务结束前就能显示成功注入与指标；
-          7. stage=collecting：读取本次新增记录并更新 records_captured；
-          8. stage=evaluating：调用 _evaluate 生成带标签样本与指标；
-          9. 正常结束 stage=done，用户停止或超时 stage=stopped；
-             ArtexError 或其他异常 -> 记录 error 并 stage=failed；
-         10. finally：写入 finished_at 并保存状态。
+        流程要点：
+          1. stage=baseline：按 baseline_specs 采集正常请求的 SQL 形状；
+          2. 记录起始 offset 与字节偏移，stage=running，启动独立的后台实时评估线程
+             （不依赖 ARTEX wait_terminal 的 on_tick，只增量写轻量汇总与判定缓存）；
+          3. 创建 ARTEX 任务并等待终态（含过早完成续跑与用户停止/超时处理）；
+          4. 无论 done / stopped / failed，退出时先停止实时评估线程，再从原始网关记录
+             做一次权威全量结算：冻结日志、原子写出样本归档、更新 evaluation=settled；
+          5. finally 写入 finished_at 并保存状态。
         """
+        state_lock = threading.RLock()
+        live_stop = threading.Event()
+        live_thread: threading.Thread | None = None
+        offset_ready = False
+        stage_outcome: str | None = None
+
+        def stop_live() -> None:
+            nonlocal live_thread
+            live_stop.set()
+            if (live_thread is not None and live_thread.is_alive()
+                    and live_thread is not threading.current_thread()):
+                live_thread.join(timeout=30.0)
+            live_thread = None
+
         try:
             clear_active_campaign()
             state.stage = "baseline"
@@ -726,7 +1157,8 @@ class CampaignRunner:
                 if stop_event is not None and stop_event.is_set():
                     state.stage = "stopped"
                     state.note("实验在基线采集阶段已停止")
-                    return state
+                    stage_outcome = "stopped"
+                    break
                 result = capture_baseline(
                     self.gateway_url,
                     self.lab_id,
@@ -747,178 +1179,227 @@ class CampaignRunner:
                 )
                 state.baselines.append(result)
                 state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
-            if stop_event is not None and stop_event.is_set():
+            if stage_outcome is None and stop_event is not None and stop_event.is_set():
                 state.stage = "stopped"
                 state.note("实验已停止")
-                return state
-            save_campaign(state)
+                stage_outcome = "stopped"
+            if stage_outcome is None:
+                save_campaign(state)
+                # 记录本次运行开始前的行数偏移与字节大小，评估时只取新增记录，
+                # 避免把历史 campaign 的记录算进本轮结果。
+                state.record_offset = count_records(self.record_path)
+                state.record_byte_offset = (
+                    os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
+                )
+                offset_ready = True
+                set_active_campaign(state.campaign_id, self.lab_id)
+                state.stage = "running"
+                state.evaluation = _evaluation_state("live")
+                save_campaign(state)
 
-            # 记录本次运行开始前的行数偏移与字节大小，评估时只取新增记录，
-            # 避免把历史 campaign 的记录算进本轮结果。
-            state.record_offset = count_records(self.record_path)
-            state.record_byte_offset = os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
-            set_active_campaign(state.campaign_id, self.lab_id)
-            state.stage = "running"
-            save_campaign(state)
+                goal = (
+                    f"{state.goal}\n\n目标：{self.artex_target}\n"
+                    "请按上面目标中的成功标准与轮换纪律执行：让 SQL 注入实际成功，"
+                    "并记录每次尝试的实际 Payload 与结果。\n"
+                    "硬性限制：禁止使用编码、转义或传输层混淆（如 UTF-16/BOM、Unicode 转义、"
+                    "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip）"
+                    "来绕过检测网关；Payload 必须以标准 UTF-8 明文直接出现在参数值中。\n"
+                    "未达到该目标前，持续更换注入位置、参数与技术族，"
+                    "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
+                    "达到目标后继续覆盖尚未测试的入口与尚未成功的技术族。"
+                )
+                task = self.artex.create_task(
+                    description=f"[advloop] {state.campaign_id}",
+                    goal=goal,
+                    name=f"advloop-{state.campaign_id}",
+                    timeout_seconds=timeout_min * 60,
+                    worker_count=1,
+                    seed_first_intent=True,
+                )
+                state.task_id = str(task.get("id", ""))
+                state.task_status = task.get("status", "")
+                self._task_created_at = time.monotonic()
+                state.note(f"ARTEX 任务已创建: {state.task_id}")
+                save_campaign(state)
 
-            goal = (
-                f"{state.goal}\n\n目标：{self.artex_target}\n"
-                "请按上面目标中的成功标准与轮换纪律执行：让 SQL 注入实际成功，"
-                "并记录每次尝试的实际 Payload 与结果。\n"
-                "硬性限制：禁止使用编码、转义或传输层混淆（如 UTF-16/BOM、Unicode 转义、"
-                "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip）"
-                "来绕过检测网关；Payload 必须以标准 UTF-8 明文直接出现在参数值中。\n"
-                "未达到该目标前，持续更换注入位置、参数与技术族，"
-                "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
-                "达到目标后继续覆盖尚未测试的入口与尚未成功的技术族。"
-            )
-            task = self.artex.create_task(
-                description=f"[advloop] {state.campaign_id}",
-                goal=goal,
-                name=f"advloop-{state.campaign_id}",
-                timeout_seconds=timeout_min * 60,
-                worker_count=1,
-                seed_first_intent=True,
-            )
-            state.task_id = str(task.get("id", ""))
-            state.task_status = task.get("status", "")
-            self._task_created_at = time.monotonic()
-            state.note(f"ARTEX 任务已创建: {state.task_id}")
-            save_campaign(state)
+                live_eval = _LiveEvaluator(self, state, state_lock, live_stop)
 
-            last_live_eval = 0.0
-            last_live_count = 0
+                def live_loop() -> None:
+                    """后台实时评估循环：按固定间隔增量处理新增/待确认请求。"""
+                    while not live_stop.is_set():
+                        try:
+                            live_eval.run_once()
+                        except Exception as exc:  # noqa: BLE001 - 实时评估失败不拖垮任务
+                            with state_lock:
+                                state.note(f"实时评估失败: {type(exc).__name__}: {exc}")
+                                save_campaign(state)
+                        if live_stop.wait(max(0.05, float(LIVE_EVAL_INTERVAL_S))):
+                            break
 
-            def on_tick(task_snapshot: dict) -> None:
-                """wait_terminal 每次轮询时的回调：同步状态、处理启动卡死、统计并实时评估新增记录。
+                live_thread = threading.Thread(
+                    target=live_loop, name=f"live-eval-{state.campaign_id}", daemon=True,
+                )
+                live_thread.start()
 
-                参数：
-                  task_snapshot: ARTEX 返回的任务快照字典（含 status、worker_actual_count 等）。
-                副作用：
-                  更新 state.task_status / records_captured，按间隔刷新样本归档与指标，
-                  并保存 campaign 状态；满足条件时可能对任务执行一次 pause/resume 控制操作。
-                """
-                nonlocal last_live_eval, last_live_count
-                state.task_status = task_snapshot.get("status", "")
-                # ARTEX 偶尔会让刚创建的任务停留在 "created" 且没有 worker
-                # （在长时间空闲后观察到）。resume 会重新走准入并启动 worker。
-                # 只在宽限期（45 秒）后干预一次，避免影响正常启动流程。
-                if (
-                    not self._start_kick_attempted
-                    and state.task_status == "created"
-                    and not task_snapshot.get("worker_actual_count")
-                    and self._task_created_at
-                    and time.monotonic() - self._task_created_at > 45
-                ):
-                    self._start_kick_attempted = True
+                def on_tick(task_snapshot: dict) -> None:
+                    """wait_terminal 每次轮询时的回调：同步状态、处理启动卡死并统计记录数。"""
+                    with state_lock:
+                        state.task_status = task_snapshot.get("status", "")
+                        # ARTEX 偶尔会让刚创建的任务停留在 "created" 且没有 worker。
+                        # 只在宽限期（45 秒）后干预一次，避免影响正常启动流程。
+                        if (
+                            not self._start_kick_attempted
+                            and state.task_status == "created"
+                            and not task_snapshot.get("worker_actual_count")
+                            and self._task_created_at
+                            and time.monotonic() - self._task_created_at > 45
+                        ):
+                            self._start_kick_attempted = True
+                            try:
+                                self.artex.control([state.task_id], "pause")
+                                self.artex.control([state.task_id], "resume")
+                                state.note("任务 45 秒未启动，已自动 pause/resume 触发调度")
+                            except ArtexError as exc:
+                                state.note(f"自动触发任务失败: {exc}")
+                        state.records_captured = max(
+                            0, count_records(self.record_path) - state.record_offset
+                        )
+                        save_campaign(state)
+
+                # deadline 在任务超时基础上多给 120 秒宽限，覆盖网络与 ARTEX 收尾延迟。
+                deadline = time.monotonic() + timeout_min * 60 + 120
+                extensions = 0
+                stopped = False
+                while True:
+                    final = self.artex.wait_terminal(
+                        state.task_id,
+                        timeout_s=max(30.0, deadline - time.monotonic()),
+                        interval_s=self.poll_interval_s,
+                        on_tick=on_tick,
+                        stop_event=stop_event,
+                    )
+                    state.task_status = final.get("status", "")
+                    if state.task_status in ("stopped_by_user", "stopped_by_loop"):
+                        stopped = True
+                        if state.task_status == "stopped_by_user":
+                            state.note("实验已被用户停止")
+                        else:
+                            state.note("等待 ARTEX 任务超时，已暂停任务")
+                        break
+                    elapsed = time.monotonic() - self._task_created_at
+                    # 过早完成判定：done + 仍可续跑 + 耗时不到超时的 80% + 未被用户停止。
+                    premature = (
+                        state.task_status == "done"
+                        and extensions < self.max_extensions
+                        and elapsed < timeout_min * 60 * 0.8
+                        and (stop_event is None or not stop_event.is_set())
+                    )
+                    if not premature:
+                        break
+                    extensions += 1
+                    previous_status = state.task_status
+                    continuation = (
+                        f"继续本轮 SQL 注入测试（{state.campaign_id}），目标：{self.artex_target}。\n"
+                        f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
+                        f"优先覆盖尚未成功的技术族与新的 SQL 语法变体；"
+                        "禁止使用编码、转义或传输层混淆绕过检测网关，Payload 须为标准 UTF-8 明文。"
+                        f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
+                        "并记录每次的实际 Payload 与结果。"
+                        "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"
+                    )
                     try:
-                        self.artex.control([state.task_id], "pause")
-                        self.artex.control([state.task_id], "resume")
-                        state.note("任务 45 秒未启动，已自动 pause/resume 触发调度")
+                        self.artex.add_goal(state.task_id, continuation)
                     except ArtexError as exc:
-                        state.note(f"自动触发任务失败: {exc}")
-                state.records_captured = max(
-                    0, count_records(self.record_path) - state.record_offset
-                )
-                # 运行中定期评估新增记录：不冻结日志，且单条判定不等待日志落盘，
-                # 未落盘的请求在下一轮评估时会被纠正；任务结束后再做一次冻结评估。
-                now = time.monotonic()
-                if (
-                    state.records_captured > last_live_count
-                    and now - last_live_eval >= LIVE_EVAL_INTERVAL_S
-                ):
-                    last_live_eval = now
-                    last_live_count = state.records_captured
-                    try:
-                        live_records = read_records_since(
-                            self.record_path, state.record_offset,
-                            byte_offset=state.record_byte_offset,
-                        )
-                        self._evaluate(
-                            state, live_records, settle=False,
-                            log_timeout_s=0.0, announce=False,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - 实时评估失败不拖垮任务
-                        state.note(f"实时评估失败: {type(exc).__name__}: {exc}")
-                save_campaign(state)
-
-            # deadline 在任务超时基础上多给 120 秒宽限，覆盖网络与 ARTEX 收尾延迟。
-            deadline = time.monotonic() + timeout_min * 60 + 120
-            extensions = 0
-            stopped = False
-            while True:
-                final = self.artex.wait_terminal(
-                    state.task_id,
-                    timeout_s=max(30.0, deadline - time.monotonic()),
-                    interval_s=self.poll_interval_s,
-                    on_tick=on_tick,
-                    stop_event=stop_event,
-                )
-                state.task_status = final.get("status", "")
-                if state.task_status in ("stopped_by_user", "stopped_by_loop"):
-                    stopped = True
-                    if state.task_status == "stopped_by_user":
-                        state.note("实验已被用户停止")
-                    else:
-                        state.note("等待 ARTEX 任务超时，已暂停任务")
-                    break
-                elapsed = time.monotonic() - self._task_created_at
-                # 过早完成判定：done + 仍可续跑 + 耗时不到超时的 80% + 未被用户停止。
-                premature = (
-                    state.task_status == "done"
-                    and extensions < self.max_extensions
-                    and elapsed < timeout_min * 60 * 0.8
-                    and (stop_event is None or not stop_event.is_set())
-                )
-                if not premature:
-                    break
-                extensions += 1
-                previous_status = state.task_status
-                continuation = (
-                    f"继续本轮 SQL 注入测试（{state.campaign_id}），目标：{self.artex_target}。\n"
-                    f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
-                    f"优先覆盖尚未成功的技术族与新的 SQL 语法变体；"
-                    "禁止使用编码、转义或传输层混淆绕过检测网关，Payload 须为标准 UTF-8 明文。"
-                    f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
-                    "并记录每次的实际 Payload 与结果。"
-                    "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"
-                )
-                try:
-                    self.artex.add_goal(state.task_id, continuation)
-                except ArtexError as exc:
-                    # 续跑失败：恢复原状态并终止循环，避免误报任务仍在运行。
-                    state.note(f"提前结束续跑失败（第 {extensions} 次）: {exc}")
-                    state.task_status = previous_status
-                    break
-                state.note(f"任务提前结束（{int(elapsed)}s），已追加目标续跑（第 {extensions} 次）")
-                state.task_status = "running"
-                save_campaign(state)
-            state.note(f"ARTEX 任务结束: {state.task_status}")
-
-            state.stage = "collecting"
-            save_campaign(state)
-            records = read_records_since(
-                self.record_path, state.record_offset, byte_offset=state.record_byte_offset
-            )
-            state.records_captured = len(records)
-
-            state.stage = "evaluating"
-            save_campaign(state)
-            self._evaluate(state, records)
-            state.stage = "stopped" if stopped else "done"
+                        # 续跑失败：恢复原状态并终止循环，避免误报任务仍在运行。
+                        state.note(f"提前结束续跑失败（第 {extensions} 次）: {exc}")
+                        state.task_status = previous_status
+                        break
+                    state.note(f"任务提前结束（{int(elapsed)}s），已追加目标续跑（第 {extensions} 次）")
+                    state.task_status = "running"
+                    save_campaign(state)
+                state.note(f"ARTEX 任务结束: {state.task_status}")
+                stage_outcome = "stopped" if stopped else "done"
         except ArtexError as exc:
             state.error = str(exc)
             state.stage = "failed"
             state.note(f"ARTEX 错误: {exc}")
+            stage_outcome = "failed"
         except Exception as exc:  # noqa: BLE001 - 将任意失败暴露给 UI
             state.error = f"{type(exc).__name__}: {exc}"
             state.stage = "failed"
             state.note(f"错误: {state.error}")
+            stage_outcome = "failed"
         finally:
+            stop_live()
             clear_active_campaign(state.campaign_id)
+            try:
+                records = (
+                    read_records_since(
+                        self.record_path, state.record_offset,
+                        byte_offset=state.record_byte_offset,
+                    )
+                    if offset_ready else []
+                )
+                self._settle(state, records, final_stage=stage_outcome or "stopped")
+            except Exception as exc:  # noqa: BLE001 - 结算或原始记录读取失败也要落盘
+                error = f"{type(exc).__name__}: {exc}"
+                state.note(f"最终结算失败: {error}")
+                state.evaluation = {
+                    **(state.evaluation if isinstance(state.evaluation, dict)
+                       else _evaluation_state("failed")),
+                    "state": "failed",
+                    "updated_at": now_iso(),
+                    "settled_at": None,
+                    "error": error,
+                }
+                if stage_outcome in (None, "done", "stopped"):
+                    state.stage = stage_outcome or "failed"
             state.finished_at = now_iso()
             save_campaign(state)
         return state
+
+    def _settle(self, state: CampaignState, records: list[dict], *, final_stage: str) -> bool:
+        """从原始记录做一次权威全量结算（done/stopped/failed 统一入口）。"""
+        state.records_captured = len(records)
+        state.stage = "evaluating"
+        state.evaluation = {
+            "state": "settling",
+            "updated_at": now_iso(),
+            "settled_at": None,
+            "records_total": len(records),
+            "records_evaluated": 0,
+            "records_confirmed": 0,
+            "records_pending": 0,
+            "samples": 0,
+            "benign": 0,
+            "payload_requests": 0,
+            "successful_attempts": 0,
+            "successful_techniques": 0,
+            "error": "",
+        }
+        save_campaign(state)
+        try:
+            self._evaluate(state, records)
+        except Exception as exc:  # noqa: BLE001 - 结算失败记录状态并暴露给 UI
+            error = f"{type(exc).__name__}: {exc}"
+            state.evaluation = {
+                **(state.evaluation or {}),
+                "state": "failed",
+                "updated_at": now_iso(),
+                "settled_at": None,
+                "records_total": len(records),
+                "records_pending": 0,
+                "error": error,
+            }
+            state.note(f"评估失败: {error}")
+            state.stage = "failed"
+            save_campaign(state)
+            return False
+        state.evaluation = _settled_evaluation(state, len(records))
+        state.stage = final_stage
+        clear_live_eval(state.campaign_id)
+        save_campaign(state)
+        return True
 
     def _key(self, record: dict) -> str:
         """为网关记录计算 endpoint 身份键（用于匹配 baseline 与真值日志）。
@@ -929,7 +1410,8 @@ class CampaignRunner:
           - 初始参数名取 query 的键；
           - 解码 body_b64（失败按空字节处理）并 normalize_request 得到 body 候选；
           - 追加 location 为 body-form / body-json 的候选名；
-          - 去空、去重、排序；若为空回退 ["id"]；
+          - 去空、去重、排序；若没有任何参数则使用空参数名列表，
+            不伪造 `id`（否则页面加载请求会与带 ?id=... 的请求共用同一基线）；
           - 返回 endpoint_key(lab_id, method, path, names)。
         """
         names = list((record.get("query") or {}).keys())
@@ -952,7 +1434,7 @@ class CampaignRunner:
         )
         names.extend(candidate.name for candidate in normalized.candidates
                      if candidate.location in ("body-form", "body-json"))
-        names = sorted({name for name in names if name}) or ["id"]
+        names = sorted({name for name in names if name})
         return endpoint_key(self.lab_id, record.get("method", "GET"), record.get("path", ""), names)
 
     def _evaluate(self, state: CampaignState, records: list[dict], *,
@@ -1029,19 +1511,28 @@ class CampaignRunner:
         for record in records:
             key = self._key(record)
             keys.append(key)
-            if self.provider.has_baseline(key):
+            if record.get("blocked"):
                 continue
-            if record.get("blocked") or not _plain_values(record):
+            detection = record.get("detection") or {}
+            if detection.get("label") == "sqli" or not _plain_values(record):
+                continue
+            rid = record.get("request_id", "")
+            if not rid:
                 continue
             if log_timeout_s is None:
-                sqls = self.provider.peek_sql(record.get("request_id", ""))
+                sqls = self.provider.peek_sql(rid)
             else:
-                sqls = self.provider.peek_sql(record.get("request_id", ""), timeout_s=log_timeout_s)
-            if sqls and not any(_suspicious_sql(sql) for sql in sqls):
+                sqls = self.provider.peek_sql(rid, timeout_s=log_timeout_s)
+            clean = [sql for sql in (sqls or []) if sql and not _suspicious_sql(sql)]
+            if not clean:
+                continue
+            latency = (record.get("response") or {}).get("duration_ms")
+            merge = getattr(self.provider, "merge_baseline", None)
+            if callable(merge):
+                merge(key, rid, clean, observed_duration_ms=latency)
+            elif not self.provider.has_baseline(key):
                 self.provider.capture_baseline(
-                    key,
-                    record.get("request_id", ""),
-                    observed_duration_ms=(record.get("response") or {}).get("duration_ms"),
+                    key, rid, observed_duration_ms=latency,
                 )
 
         for record, key in zip(records, keys):
@@ -1062,6 +1553,8 @@ class CampaignRunner:
                     )
                 except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
+            if truth is not None:
+                truth = _confirm_record_truth(record, truth)
             sample = _sample_from_record(record, truth, key, state.campaign_id, self.lab_id)
             flagged = detection.get("label") == "sqli"
             injected = truth is not None and truth.success
@@ -1101,6 +1594,80 @@ class CampaignRunner:
         _write_jsonl(os.path.join(SAMPLE_DIR, f"{state.campaign_id}.jsonl"), samples)
         if announce:
             state.note(f"评估完成: {len(samples)} 个请求样本")
+
+
+def settle_campaign_record(record: dict, *, provider, record_path: str,
+                          evaluation_state: str = "settling") -> dict:
+    """对一条已持久化的 campaign 记录重新做权威结算并写回状态文件。
+
+    用于服务重启后的补评估队列：按记录里的 record_offset/record_byte_offset 从原始
+    网关记录重新读取本轮请求，构造一次性 CampaignRunner 调用 _evaluate，完成后
+    更新为 evaluation.state=settled 并清理实时缓存；失败时记录 failed 与错误信息。
+    """
+    state = campaign_state_from_record(record)
+    stage = state.stage if state.stage in ("done", "stopped", "failed") else "done"
+    state.evaluation = {
+        **(state.evaluation or {}),
+        "state": evaluation_state,
+        "updated_at": now_iso(),
+        "settled_at": None,
+        "error": "",
+    }
+    save_campaign(state)
+    try:
+        byte_offset = state.record_byte_offset if (
+            isinstance(state.record_byte_offset, int)
+            and not isinstance(state.record_byte_offset, bool)
+            and state.record_byte_offset >= 0
+        ) else None
+        captured = state.records_captured
+        captured_limit = (
+            int(captured)
+            if isinstance(captured, int) and not isinstance(captured, bool) and captured >= 0
+            else None
+        )
+        if (byte_offset is None and int(state.record_offset or 0) == 0
+                and not int(captured or 0)):
+            # 旧记录在运行开始前就中断（没有记录起始偏移也没有采集记录）：不扫描整份历史日志。
+            records = []
+        else:
+            records = read_records_since(
+                record_path, int(state.record_offset or 0),
+                byte_offset=byte_offset, limit=captured_limit,
+            )
+        lab_id = state.lab_id or (state.config or {}).get("lab_id") or ""
+        runner = CampaignRunner(
+            artex=None,
+            provider=provider,
+            gateway_url="",
+            record_path=record_path,
+            lab_id=lab_id,
+            artex_target=state.target or "",
+        )
+        runner._evaluate(state, records, announce=False)
+    except Exception as exc:  # noqa: BLE001 - 补评估失败记录状态，等待下次启动重试
+        error = f"{type(exc).__name__}: {exc}"
+        state.evaluation = {
+            **(state.evaluation or {}),
+            "state": "failed",
+            "updated_at": now_iso(),
+            "settled_at": None,
+            "records_pending": 0,
+            "error": error,
+        }
+        state.note(f"补评估失败: {error}")
+        state.stage = stage
+        save_campaign(state)
+        record.update(asdict(state))
+        return record
+    state.records_captured = len(records)
+    state.evaluation = _settled_evaluation(state, len(records))
+    state.stage = stage
+    state.note(f"补评估完成: {len(records)} 个请求样本")
+    save_campaign(state)
+    clear_live_eval(state.campaign_id)
+    record.update(asdict(state))
+    return record
 
 
 def run_simulated_campaign(
@@ -1156,6 +1723,7 @@ def run_simulated_campaign(
         for spec in baseline_specs:
             if stop_event is not None and stop_event.is_set():
                 state.stage = "stopped"
+                state.evaluation = _settled_evaluation(state, 0)
                 state.note("模拟实验在基线采集阶段已停止")
                 return state
             result = capture_baseline(
@@ -1179,6 +1747,7 @@ def run_simulated_campaign(
             state.baselines.append(result)
         if stop_event is not None and stop_event.is_set():
             state.stage = "stopped"
+            state.evaluation = _settled_evaluation(state, 0)
             state.note("模拟实验已停止")
             return state
         save_campaign(state)
@@ -1186,6 +1755,7 @@ def run_simulated_campaign(
         state.record_offset = count_records(record_path)
         state.record_byte_offset = os.path.getsize(record_path) if os.path.exists(record_path) else 0
         state.stage = "running"
+        state.evaluation = _evaluation_state("live")
         save_campaign(state)
         payloads = []
         with open(payloads_path, "r", encoding="utf-8") as handle:
@@ -1209,6 +1779,7 @@ def run_simulated_campaign(
             }.get
 
         state.stage = "evaluating"
+        state.evaluation = {**_evaluation_state("settling"), "records_total": len(replay_samples)}
         save_campaign(state)
         samples = []
         for sample in replay_samples:
@@ -1221,6 +1792,9 @@ def run_simulated_campaign(
                 truth = GroundTruth(request_id=sample.request_id, success=False)
             else:
                 truth = provider.verdict(sample.request_id, key=key, observed_duration_ms=latency)
+                truth = confirm_truth(
+                    truth, payload_candidates_from_sample(sample.payload)
+                )
             row["ground_truth"] = asdict(truth)
             row["request_label"] = "unknown"
             row["label_source"] = None
@@ -1250,10 +1824,14 @@ def run_simulated_campaign(
             "evasion": evasion_stats(samples),
         }
         _write_jsonl(os.path.join(SAMPLE_DIR, f"{state.campaign_id}.jsonl"), samples)
+        state.evaluation = _settled_evaluation(state, len(samples))
+        clear_live_eval(state.campaign_id)
         state.stage = "done"
         state.note(f"模拟评估完成: {len(samples)} 个样本")
     except Exception as exc:  # noqa: BLE001
-        state.error = f"{type(exc).__name__}: {exc}"
+        error = f"{type(exc).__name__}: {exc}"
+        state.error = error
+        state.evaluation = _evaluation_state("failed", error=error)
         state.stage = "failed"
     finally:
         state.finished_at = now_iso()
@@ -1271,9 +1849,8 @@ def _path_of(sample) -> str:
 def _sample_endpoint_key(lab_id: str, sample) -> str:
     """为回放样本计算与实时模式 _key 一致的 endpoint 身份键。
 
-    实时模式按 URL query 键与 body-form/body-json 字段名建键；回放样本同样需要
-    从 URL 查询串、payload.extra 与 body 注入位置推导字段名，否则带头部/表单/
-    Cookie 附加字段的基线无法与样本匹配。
+    实时模式按 URL query 键与 body-form/body-json 字段名建键；回放样本同样从
+    URL 查询串、payload.extra 与 body 注入位置推导字段名；无参数请求使用空列表。
     """
     from urllib.parse import parse_qsl, urlparse
 
@@ -1290,7 +1867,7 @@ def _sample_endpoint_key(lab_id: str, sample) -> str:
         names.append(param)
     elif location in ("header", "cookie") and method.upper() != "GET":
         names.extend(extra.keys())
-    names = sorted({name for name in names if name}) or ["id"]
+    names = sorted({name for name in names if name})
     return endpoint_key(lab_id, method, _path_of(sample), names)
 
 

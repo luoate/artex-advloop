@@ -119,6 +119,8 @@ let pollTimer = null;
 let pollCampaign = "";
 /** 实验处于这些阶段时每 2 秒静默轮询一次接口；进入结束/失败阶段后停止轮询。 */
 const LIVE_STAGES = new Set(["created", "baseline", "running", "collecting", "evaluating"]);
+/** 评估尚未结算（实时/结算/补评估）时同样需要轮询，直到状态变为 settled/failed。 */
+const ACTIVE_EVAL_STATES = new Set(["live", "settling", "backfill_pending", "backfill_running"]);
 /** 实时轮询间隔（毫秒）。 */
 const LIVE_POLL_MS = 2000;
 
@@ -601,16 +603,33 @@ function renderPage() {
     showMessage("本轮尚无归档文件。", false, true);
     return;
   }
-  // 实时轮次显示“实时更新中”；归档轮次启用导出按钮，实时阶段先禁用导出。
+  // 运行中/补评估中展示评估状态并禁用导出；仅评估结算完成后的归档允许导出。
   const liveSource = result.source === "live" && result.available !== false;
+  const evaluation = result.evaluation || {};
+  const evalState = evaluation.state || "";
+  const unsettled = result.source === "live" || (Boolean(evalState) && evalState !== "settled");
   const exportButton = $("exportSamples");
-  exportButton.disabled = result.source === "live";
-  exportButton.title = result.source === "live"
-    ? "实验结束后生成归档，届时可导出当前筛选样本"
+  exportButton.disabled = unsettled;
+  exportButton.title = unsettled
+    ? "评估结算完成后才能导出当前筛选样本"
     : "导出当前筛选结果的样本（JSONL：请求报文、响应报文、攻击成功标志等）";
-  text("sampleLiveStatus", liveSource ? "实时更新中 · 约 2 秒刷新"
-    : result.source === "archive" ? "已读取本轮归档" : "等待网关记录…");
-  $("sampleLiveStatus").classList.toggle("is-live", liveSource);
+  let liveStatusText = "等待网关记录…";
+  if (evalState === "live") {
+    liveStatusText = "实时评估中 · 约 2 秒刷新" +
+      (Number.isFinite(evaluation.records_pending) && evaluation.records_pending > 0
+        ? " · 待确认 " + count(evaluation.records_pending) + " 条" : "");
+  } else if (evalState === "backfill_pending" || evalState === "backfill_running" || evalState === "settling") {
+    liveStatusText = "评估结算中 · 约 2 秒刷新";
+  } else if (evalState === "failed") {
+    liveStatusText = "评估失败 · 结果可能不完整";
+  } else if (liveSource) {
+    liveStatusText = "实时更新中 · 约 2 秒刷新";
+  } else if (result.source === "archive") {
+    liveStatusText = evalState === "settled" ? "已读取本轮归档 · 已结算" : "已读取本轮归档";
+  }
+  text("sampleLiveStatus", liveStatusText);
+  $("sampleLiveStatus").classList.toggle(
+    "is-live", liveSource || ["live", "settling", "backfill_pending", "backfill_running"].includes(evalState));
   selectOptions($("traceRoute"), [{ id: "", title: "全部路由" },
     ...routes.map(id => ({ id, title: id === "unavailable" ? "路由未记录" : id }))]);
   $("traceRoute").value = route;
@@ -671,8 +690,11 @@ function renderPage() {
       title.append(payloadNode);
     }
     const server = serverOutcome(row);
+    // 实时行尚未拿到确认真值时显示“待确认”，已确认后才展示成功/未成功。
+    const serverLabel = row.verdict_confirmed === false && server === "unknown"
+      ? "待确认" : (resultLabels[server] || "待核验");
     // 服务端结果为 success 时给单元格附加 result-success 类做高亮。
-    const serverCell = el("td", resultLabels[server] || "待核验", server === "success" ? "result-success" : "");
+    const serverCell = el("td", serverLabel, server === "success" ? "result-success" : "");
     tr.append(title);
     // 网关动作后若有上游状态码，则拼接 “· HTTP xxx” 一并显示。
     const actionText = actions[row.gateway_action] + (row.status ? " · HTTP " + row.status : "");
@@ -786,9 +808,9 @@ async function exportSamples() {
     toast("请先选择一轮实验。");
     return;
   }
-  // 实时阶段还没有样本归档，只有归档生成后才能导出带真值与标签的样本。
-  if (result?.source === "live") {
-    toast("实验结束后生成归档，才能导出样本。");
+  // 实时/补评估阶段结果仍可能变化，只有评估结算完成后才能导出带真值与标签的样本。
+  if (result?.source === "live" || (result?.evaluation?.state && result.evaluation.state !== "settled")) {
+    toast("评估结算完成后才能导出样本。");
     return;
   }
   const button = $("exportSamples");
@@ -929,7 +951,8 @@ function clearReviewPolling() {
  */
 function scheduleReviewPolling(campaign) {
   const campaignIdNow = campaign?.campaign_id || "";
-  if (!campaignIdNow || !LIVE_STAGES.has(campaign.stage)) {
+  const evalState = campaign?.evaluation?.state || "";
+  if (!campaignIdNow || (!LIVE_STAGES.has(campaign.stage) && !ACTIVE_EVAL_STATES.has(evalState))) {
     clearReviewPolling();
     return;
   }
@@ -976,8 +999,9 @@ export function mountReview(params = null) {
   const state = getState();
   const next = archiveChoice(state);
   const campaign = findCampaign(state, next);
-  // 缓存签名包含轮次 ID、复核版本号、结束时间与阶段：任一项变化都需要重新加载。
-  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage]);
+  // 缓存签名包含轮次 ID、复核版本号、结束时间、阶段与评估状态：任一项变化都需要重新加载。
+  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage,
+    campaign?.evaluation?.state, campaign?.evaluation?.settled_at]);
   const changedId = next !== campaignId;
   if (changedId) {
     // 切换轮次后所有筛选条件、搜索词、翻页偏移、选中行与下拉框选项都必须复位。

@@ -19,13 +19,14 @@ import json
 import os
 import uuid
 from dataclasses import asdict
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
 from artex_adapter.capture import extract_payloads, family_histogram, load_records
 from artex_adapter.replay import ReplayHarness, write_samples
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
+from groundtruth.criteria import confirm_truth, payload_candidates_from_sample
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 
 
@@ -87,12 +88,23 @@ def sample_key(sample: dict, lab_id: str) -> str:
     返回：
       endpoint_key(lab_id, method, path, 参数名列表) 字符串。
     逻辑：
-      参数名优先取 URL query 中的全部键；若 query 为空（如 POST 表单），
-      回退到 payload 记录的 param 字段，缺省为 "id"。
+      参数名取 URL query 的键，以及按 payload.location 实际发送的 body/附加字段名；
+      无参数请求不伪造参数名（避免与服务端页面加载请求产生键冲突）。
     """
     parsed = urlparse(sample["request"]["url"])
-    names = list(parse_qs(parsed.query).keys()) or [sample["payload"].get("param", "id")]
-    return endpoint_key(lab_id, sample["request"]["method"], parsed.path, names)
+    method = sample["request"]["method"]
+    names = [name for name, _ in parse_qsl(parsed.query, keep_blank_values=True)]
+    payload = sample.get("payload") or {}
+    location = payload.get("location") or "query"
+    extra = payload.get("extra") or {}
+    param = payload.get("param") or "id"
+    if location in ("body-form", "body-json", "xml"):
+        names.extend(extra.keys())
+        names.append(param)
+    elif location in ("header", "cookie") and method.upper() != "GET":
+        names.extend(extra.keys())
+    names = sorted({name for name in names if name})
+    return endpoint_key(lab_id, method, parsed.path, names)
 
 
 def capture_baseline(
@@ -215,7 +227,9 @@ def capture_baseline(
             follow_response = client.request(follow_method, follow_url, params=follow_params)
             follow_up_status = follow_response.status_code
             observed_ms += follow_response.elapsed.total_seconds() * 1000
-    key = endpoint_key(lab_id, method, path, [param, *(extra_params or {}).keys()])
+    names = [param] if send_param else []
+    names.extend((extra_params or {}).keys())
+    key = endpoint_key(lab_id, method, path, names)
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
     return {
         "key": key,
@@ -331,6 +345,9 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         else:
             latency = response.get("duration_ms")
             truth = provider.verdict(sample["request_id"], key=key, observed_duration_ms=latency)
+            truth = confirm_truth(
+                truth, payload_candidates_from_sample(sample.get("payload") or {})
+            )
         sample["ground_truth"] = asdict(truth)
         sample["request_label"] = "unknown"
         sample["label_source"] = None

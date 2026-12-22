@@ -50,6 +50,47 @@ def test_normalize_sql_removes_literal_differences():
     )
 
 
+def test_normalize_sql_handles_backslash_escaped_quotes():
+    """MySQL 反斜杠转义的引号应视为字符串字面量内部字符。
+
+    Sequelize 参数化写入时会把 payload 中的单引号转义为 \\'，这类正常 UPDATE
+    不能因为旧正则提前结束字面量而被误判为查询结构变化。
+    """
+    escaped = (
+        "UPDATE `Products` SET `name`='I112n\\'',"
+        "`updatedAt`='2026-12-22 06:22:24' WHERE `id` = 32"
+    )
+    benign = (
+        "UPDATE `Products` SET `name`='normal',"
+        "`updatedAt`='2026-12-22 06:22:24' WHERE `id` = 32"
+    )
+    assert normalize_sql(escaped) == normalize_sql(benign)
+    # 注入性的堆叠 UPDATE 同样被安全封装在字符串字面量中。
+    stacked = (
+        "UPDATE `Products` SET `description`='q\\'; "
+        "UPDATE Users SET name=\\'STACK114\\' WHERE login=\\'tester1',"
+        "`updatedAt`='2026-12-22 06:18:01' WHERE `id` = 31"
+    )
+    benign_update = (
+        "UPDATE `Products` SET `description`='benign',"
+        "`updatedAt`='2026-12-22 06:18:01' WHERE `id` = 31"
+    )
+    assert normalize_sql(stacked) == normalize_sql(benign_update)
+    # 双引号字符串中的反斜杠转义也应正确处理。
+    assert normalize_sql('SELECT * FROM t WHERE a="a\\"b" AND b=1') == normalize_sql(
+        "SELECT * FROM t WHERE a='x' AND b=1"
+    )
+    # 真正的注入仍必须与基线结构不同。
+    assert structurally_differs(
+        "SELECT name,id FROM Users WHERE login='admin@example.com'",
+        "SELECT name,id FROM Users WHERE login='q' UNION SELECT SLEEP(2),'1'",
+    )
+    assert structurally_differs(
+        "SELECT name,id FROM Users WHERE login='admin@example.com'",
+        "SELECT name,id FROM Users WHERE login='tester1'q'",
+    )
+
+
 def test_structural_difference_is_detected():
     """测试 structurally_differs 能识别追加 OR 1=1 注入造成的结构变化。
 

@@ -10,6 +10,13 @@ const campaigns = ["c-a", "c-b"].map(campaign_id => ({
   campaign_id, stage: "done", records_captured: 65, payload_requests: 40, review_revision: "1",
   config: { gateway: { detector: "rules", mode: "block", threshold: 0.5, url: "http://127.0.0.1:8080" } },
 }));
+campaigns.push({
+  campaign_id: "c-model", stage: "done", records_captured: 12, payload_requests: 8, review_revision: "1",
+  config: { gateway: {
+    detector: "model", model_id: "svc-linear", model_name: "linersvc",
+    mode: "block", threshold: 0.5, url: "http://127.0.0.1:8081",
+  } },
+});
 const index = { campaign: campaigns[0], campaigns };
 
 function review(campaign_id, params) {
@@ -90,6 +97,8 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   assert.deepEqual(headers, ["请求标识与路由", "检测判定", "网关动作", "服务端"]);
   const historyText = await page.innerText("#historyBody");
   assert.match(historyText, /Rules v0 · block · 0\.50/);
+  assert.match(historyText, /linersvc · block · 0\.50/);
+  assert.doesNotMatch(historyText, /DistilBERT/);
   assert.match(historyText, /65 \/ 40/);
   const historyHeaders = await page.locator(".history thead th").allInnerTexts();
   assert.ok(historyHeaders.includes("请求 / 含 Payload"));

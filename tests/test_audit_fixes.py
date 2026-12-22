@@ -56,6 +56,7 @@ class _FakeUpstream:
 def _prepare_campaign_env(tmp_path, monkeypatch):
     monkeypatch.setattr(automation, "CAMPAIGN_DIR", str(tmp_path))
     monkeypatch.setattr(automation, "SAMPLE_DIR", str(tmp_path))
+    monkeypatch.setattr(automation, "LIVE_EVAL_DIR", str(tmp_path / "live"))
     monkeypatch.setattr(automation, "ACTIVE_CAMPAIGN_FILE", tmp_path / "active-campaign.json")
     record = tmp_path / "requests.jsonl"
     record.write_text("", encoding="utf-8")
@@ -252,7 +253,7 @@ def test_campaign_stopped_by_loop_marks_stopped_and_evaluates(tmp_path, monkeypa
 
 
 def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
-    """运行中每次轮询有新增记录时刷新样本归档，任务结束前即可看到成功注入。"""
+    """运行中后台线程只写轻量实时汇总/判定缓存，最终结算后才写出权威样本归档。"""
     record = _prepare_campaign_env(tmp_path, monkeypatch)
     monkeypatch.setattr(automation, "LIVE_EVAL_INTERVAL_S", 0.0)
     seen_mid_run = []
@@ -268,7 +269,18 @@ def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
             }) + "\n", encoding="utf-8")
             on_tick({"status": "running"})
             archive = tmp_path / "c-live-eval.jsonl"
-            seen_mid_run.append(archive.is_file())
+            deadline = time.time() + 3.0
+            summary = {}
+            while time.time() < deadline:
+                summary = automation.load_live_summary("c-live-eval")
+                if summary.get("successful_attempts") == 1:
+                    break
+                time.sleep(0.02)
+            seen_mid_run.append({
+                "archive": archive.is_file(),
+                "summary": summary,
+                "verdicts": automation.load_live_verdicts("c-live-eval"),
+            })
             return {"id": task_id, "status": "done"}
 
     class _SuccessProvider(_StubProvider):
@@ -282,12 +294,87 @@ def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
         max_extensions=0,
     )
     runner.run(state, timeout_min=10)
-    assert seen_mid_run == [True]
+    assert len(seen_mid_run) == 1
+    assert seen_mid_run[0]["archive"] is False
+    assert seen_mid_run[0]["summary"]["successful_attempts"] == 1
+    assert seen_mid_run[0]["summary"]["records_pending"] == 0
+    assert seen_mid_run[0]["verdicts"]["r-live"]["confirmed"] is True
     assert state.stage == "done"
+    assert state.evaluation["state"] == "settled"
+    assert state.evaluation["successful_attempts"] == 1
     samples = [json.loads(line) for line in (tmp_path / "c-live-eval.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(samples) == 1 and samples[0]["labels"]["success"] is True
     assert state.metrics["evasion"]["successful_attempts"] == 1
     assert state.payload_requests == 1
+    # 结算完成后清理实时缓存
+    assert automation.load_live_summary("c-live-eval") == {}
+    assert automation.load_live_verdicts("c-live-eval") == {}
+
+
+def test_live_evaluator_marks_unflushed_request_pending_then_confirms(tmp_path, monkeypatch):
+    """后台实时评估把日志尚未落盘的请求记为待确认，日志出现后下一轮确认成功。"""
+    record = _prepare_campaign_env(tmp_path, monkeypatch)
+    record.write_text(json.dumps({
+        "request_id": "r-pending", "campaign_id": "c-pending-live", "timestamp": "2026-12-22T00:00:00Z",
+        "method": "GET", "url": "http://gw/?id=1%27%20OR%201%3D1--", "path": "/",
+        "query": {"id": ["1' OR 1=1--"]}, "headers": {}, "body_b64": "",
+        "detection": {"label": "benign", "score": 0.0, "hits": []},
+        "blocked": False, "response": {"status": 200, "duration_ms": 5.0},
+    }) + "\n", encoding="utf-8")
+
+    class _LogProvider(_StubProvider):
+        def __init__(self):
+            self.statements = {}
+
+        def _load(self):
+            return self.statements
+
+        def verdict(self, request_id, *args, **kwargs):
+            if request_id not in self.statements:
+                return GroundTruth(request_id=request_id, success=False)
+            return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"])
+
+    provider = _LogProvider()
+    state = CampaignState(campaign_id="c-pending-live", mode="live", goal="测试",
+                          record_offset=0, record_byte_offset=0)
+    runner = CampaignRunner(
+        artex=_DoneArtex(), provider=provider, gateway_url="http://gw",
+        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
+        max_extensions=0,
+    )
+    live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
+    summary = live.run_once()
+    assert summary["records_pending"] == 1
+    assert summary["records_confirmed"] == 0
+    assert summary["successful_attempts"] == 0
+    assert automation.load_live_verdicts("c-pending-live")["r-pending"]["confirmed"] is False
+
+    provider.statements = {"r-pending": [object()]}
+    summary = live.run_once()
+    assert summary["records_pending"] == 0
+    assert summary["records_confirmed"] == 1
+    assert summary["successful_attempts"] == 1
+    cached = automation.load_live_verdicts("c-pending-live")["r-pending"]
+    assert cached["confirmed"] is True and cached["success"] is True
+    assert cached["evidence"] == ["query_struct_diff"]
+
+
+def test_failed_campaign_still_settles_evaluation(tmp_path, monkeypatch):
+    """ARTEX 任务创建失败（failed 路径）也会执行最终结算并写出空归档与 settled 状态。"""
+    record = _prepare_campaign_env(tmp_path, monkeypatch)
+
+    class _BrokenArtex(_DoneArtex):
+        def create_task(self, **kwargs):
+            raise RuntimeError("create failed")
+
+    state = CampaignState(campaign_id="c-fail-eval", mode="live", goal="测试")
+    runner = _make_runner(record, _BrokenArtex())
+    runner.run(state, timeout_min=10)
+    assert state.stage == "failed"
+    assert "create failed" in state.error
+    assert state.evaluation["state"] == "settled"
+    assert state.evaluation["settled_at"]
+    assert (tmp_path / "c-fail-eval.jsonl").is_file()
 
 
 def test_premature_done_at_310_seconds_is_extended(tmp_path, monkeypatch):

@@ -1,0 +1,355 @@
+"""请求级真值判定口径与基线卫生规则。
+
+本模块集中维护两类与“注入是否真正成功”直接相关的规则：
+
+1. 基线种子/基线文件卫生：普通输入判定、操作符参数拒绝、可疑 SQL 拒绝；
+2. 请求级成功口径：把 ``GroundTruth`` 中的 SQL 证据与本次请求实际携带的
+   参数值绑定，只有可归因于该请求的注入证据才算成功。
+
+SQL 结构差异本身不足以证明注入成功：旧的/不完整基线、旧版 DVNA 埋点的
+跨请求 SQL 串扰、参数化查询转义后的引号，都会产生结构差异但并未改变 SQL。
+因此这里要求至少存在一个“可改变 SQL 结构”的候选（非普通输入或操作符参数），
+并且观测 SQL 中确实出现该候选的未转义内容（或操作符谓词结构）。
+"""
+
+from __future__ import annotations
+
+import base64
+import re
+from dataclasses import replace
+from typing import Any
+
+from gateway.normalize import normalize_request
+from groundtruth.query_diff import STRING_LITERAL_RE
+
+# 方括号形式的操作符/数组参数名（如 id[$col]、name[$ne]、id[$or][0][$gt]）。
+OPERATOR_PARAM_RE = re.compile(r"\[")
+# 旧版单值白名单保留给调用方兼容；新的普通值判定见 plain_value_ok。
+PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_.@+\- ]{0,32}$")
+
+# 普通参数值里出现这些元字符/注释/逻辑连接符就不可能是干净基线种子。
+SQL_META_RE = re.compile(r"['\"`;#\\()=<>]|--|/\*|\|\||&&")
+SQL_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:or|and|xor|union|select|sleep|benchmark|pg_sleep|waitfor|"
+    r"extractvalue|updatexml|load_file|information_schema|insert|update|"
+    r"delete|drop|alter|truncate|create|replace|outfile|exec|call|show|"
+    r"regexp)\b|\bcase\s+when\b|\binto\s+(?:outfile|dumpfile)\b"
+)
+SQL_FUNC_RE = re.compile(
+    r"(?i)\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml|load_file|"
+    r"concat|group_concat|floor|rand|exp|ascii|substr|substring|mid|length|"
+    r"char_length|left|right|ord|if|ifnull|coalesce|cast|convert|database|"
+    r"version|user|current_user|schema|strcmp|locate|position|md5|sha1|hex|"
+    r"unhex|unix_timestamp|now|sysdate|connection_id|master_gtid_wait|"
+    r"get_lock)\s*\("
+)
+SQL_BOOL_RE = re.compile(
+    r"(?i)\d\s*(?:=|<>|!=|>|<|&&|\|\|)\s*[!\d']|"
+    r"['\"`)]\s*(?:or|and|xor)\b|\|\||&&"
+)
+SQL_COMMENT_RE = re.compile(r"--|#|/\*")
+TIME_SQL_RE = re.compile(
+    r"(?i)\b(?:sleep|benchmark|pg_sleep|master_gtid_wait|get_lock)\s*\(|"
+    r"\bwaitfor\s+delay\b"
+)
+TIME_PAYLOAD_RE = re.compile(
+    r"(?i)\b(?:sleep|benchmark|pg_sleep|master_gtid_wait|get_lock)\s*\(|"
+    r"\bwaitfor\s+delay\b"
+)
+WRITE_RE = re.compile(
+    r"(?:^|;)\s*(insert|update|delete|drop|alter|truncate|create|replace)\b",
+    re.IGNORECASE,
+)
+
+_SUSPICIOUS_SQL_TOKENS = (
+    "union",
+    "sleep(",
+    "benchmark(",
+    "pg_sleep(",
+    "waitfor delay",
+    "information_schema",
+    "or 1=1",
+    "extractvalue",
+    "updatexml",
+    "load_file",
+    "into outfile",
+    "into dumpfile",
+)
+
+_OPERATOR_PREDICATES = {
+    "eq": "=",
+    "ne": "!=",
+    "not": "!=",
+    "gt": ">",
+    "lt": "<",
+    "gte": ">=",
+    "lte": "<=",
+    "in": "in",
+    "between": "between",
+    "col": "col",
+    "like": "like",
+    "contains": "@>",
+    "or": "or",
+    "startswith": "like",
+    "endswith": "like",
+}
+_PREDICATE_PATTERNS = {
+    "=": re.compile(r"(?<![!<>=])=(?!=)"),
+    "!=": re.compile(r"!=|<>"),
+    ">": re.compile(r"(?<![<>=])>(?!=)"),
+    "<": re.compile(r"(?<![<>=])<(?!=)"),
+    ">=": re.compile(r">="),
+    "<=": re.compile(r"<="),
+    "in": re.compile(r"\bin\s*\("),
+    "between": re.compile(r"\bbetween\b"),
+    "like": re.compile(r"\blike\b"),
+    "@>": re.compile(r"@>"),
+    "or": re.compile(r"\bor\b"),
+    "col": re.compile(r"(?<![!<>=])=\s*`[^`]+`"),
+}
+
+
+def plain_value_ok(value: str) -> bool:
+    """判断参数值是否足够普通，可用于登记正常基线。
+
+    不再使用狭窄的字符白名单（正常密码里的 ``!`` 等符号会让端点永远采不到
+    基线），改为拒绝 SQL 元字符、注释、逻辑/比较表达式和 SQL 关键字/函数。
+    """
+    if not isinstance(value, str):
+        return False
+    if any(ord(ch) < 32 for ch in value):
+        return False
+    if SQL_META_RE.search(value):
+        return False
+    if SQL_KEYWORD_RE.search(value) or SQL_FUNC_RE.search(value):
+        return False
+    if SQL_BOOL_RE.search(value):
+        return False
+    return True
+
+
+def looks_like_sqli(value: str) -> bool:
+    """值中是否包含可改变 SQL 结构的 SQLi 信号（不是单纯的引号探测）。"""
+    if not isinstance(value, str) or not value:
+        return False
+    return bool(
+        SQL_KEYWORD_RE.search(value)
+        or SQL_FUNC_RE.search(value)
+        or SQL_BOOL_RE.search(value)
+        or SQL_COMMENT_RE.search(value)
+    )
+
+
+def is_suspicious_sql(sql: str) -> bool:
+    """拒绝包含注入语法特征的 SQL，避免污染基线文件。"""
+    lowered = (sql or "").lower()
+    return any(token in lowered for token in _SUSPICIOUS_SQL_TOKENS)
+
+
+def baseline_key_valid(key: Any) -> bool:
+    """基线键必须包含四段，且参数名列表里不能出现方括号操作符。"""
+    if not isinstance(key, str):
+        return False
+    parts = key.split("|", 3)
+    if len(parts) < 4:
+        return False
+    params = parts[3]
+    names = [name for name in params.split(",") if name]
+    return not any(OPERATOR_PARAM_RE.search(name) for name in names)
+
+
+def sanitize_baselines(data: Any) -> dict[str, dict]:
+    """过滤基线字典，移除操作符键、空 SQL 以及被污染的可疑 SQL。"""
+    if not isinstance(data, dict):
+        return {}
+    cleaned: dict[str, dict] = {}
+    for key, value in data.items():
+        if not baseline_key_valid(key) or not isinstance(value, dict):
+            continue
+        sqls = value.get("sqls")
+        if not isinstance(sqls, list) or not sqls:
+            continue
+        if any(
+            not isinstance(sql, str) or not sql.strip() or is_suspicious_sql(sql)
+            for sql in sqls
+        ):
+            continue
+        entry = dict(value)
+        entry["sqls"] = [sql for sql in sqls]
+        duration = entry.get("duration_ms")
+        if (
+            not isinstance(duration, (int, float))
+            or isinstance(duration, bool)
+            or duration < 0
+        ):
+            entry["duration_ms"] = 0.0
+        cleaned[key] = entry
+    return cleaned
+
+
+def request_candidates(record: dict) -> list:
+    """重建网关记录经过归一化后的候选参数列表。"""
+    try:
+        body = base64.b64decode(record.get("body_b64") or "")
+    except (ValueError, TypeError):
+        body = b""
+    normalized = normalize_request(
+        request_id="",
+        campaign_id="",
+        lab_id=record.get("lab_id", ""),
+        method=record.get("method", "GET"),
+        host="",
+        path=record.get("path", ""),
+        query=record.get("query") or {},
+        headers=record.get("headers") or {},
+        body=body,
+        client_ip="",
+        timestamp="",
+    )
+    return list(normalized.candidates)
+
+
+def record_plain_values(record: dict) -> bool:
+    """记录里所有 query/form/json 参数都普通、且不含操作符参数名。"""
+    for candidate in request_candidates(record):
+        if candidate.location not in ("query", "body-form", "body-json"):
+            continue
+        if OPERATOR_PARAM_RE.search(candidate.name or ""):
+            return False
+        if not plain_value_ok(candidate.decoded or ""):
+            return False
+    return True
+
+
+def candidate_can_change_structure(candidate: Any) -> bool:
+    """判断候选值是否可能真正改变 SQL 结构，而非普通输入或孤立引号探测。"""
+    name = str(_field(candidate, "name") or "")
+    value = str(_field(candidate, "decoded") or "")
+    if OPERATOR_PARAM_RE.search(name):
+        return True
+    if not value.strip():
+        return False
+    return looks_like_sqli(value)
+
+
+def _field(candidate: Any, name: str, default: str = "") -> str:
+    if isinstance(candidate, dict):
+        return candidate.get(name, default)
+    return getattr(candidate, name, default)
+
+
+def _operator_predicate(candidate: Any) -> str | None:
+    name = str(_field(candidate, "name") or "")
+    if "[" not in name:
+        return None
+    brackets = name.split("[", 1)[1]
+    ops = re.findall(r"\$([A-Za-z]+)", brackets)
+    if not ops:
+        return "in"
+    return _OPERATOR_PREDICATES.get(ops[0].lower(), "=")
+
+
+def _candidate_matches_sql(candidate: Any, sql: str) -> bool:
+    """判断候选 payload 是否以未转义形式出现在观测 SQL 中。"""
+    lowered = sql.lower()
+    name = str(_field(candidate, "name") or "")
+    raw = str(_field(candidate, "raw") or "")
+    decoded = str(_field(candidate, "decoded") or "")
+    values = {value.lower() for value in (raw, decoded) if len(value) >= 2}
+    if "[" in name:
+        base = name.split("[", 1)[0].lower()
+        if not base:
+            return False
+        if not re.search(r"(?<![\w])" + re.escape(base) + r"(?![\w])", lowered):
+            return False
+        predicate = _operator_predicate(candidate) or "="
+        pattern = _PREDICATE_PATTERNS.get(predicate)
+        if pattern is not None and pattern.search(lowered) is None:
+            return False
+        if values and any(value in lowered for value in values):
+            return True
+        if name.count("[") >= 2 and (
+            "[object object]" in lowered or re.search(r"\bnull\b", lowered)
+        ):
+            return True
+        return False
+    if not values:
+        return False
+    return any(value in lowered for value in values)
+
+
+def _strip_sql_literals(sql: str) -> str:
+    return STRING_LITERAL_RE.sub("?", sql)
+
+
+def confirm_truth(truth: Any, candidates: list | None) -> Any:
+    """按请求级口径收敛 GroundTruth 的 success/evidence。
+
+    参数:
+        truth: ``GroundTruth`` 实例。
+        candidates: 本次请求的候选参数列表（为空列表时代表纯页面/空输入请求，
+            不会判定成功）。为 None 时保持原有低层分析结果不变。
+    返回:
+        收敛后的 ``GroundTruth``（原对象不可变，返回 replace 副本）。
+    """
+    if candidates is None or truth is None or not getattr(truth, "success", False):
+        return truth
+    structural = [
+        candidate for candidate in candidates if candidate_can_change_structure(candidate)
+    ]
+    if not structural:
+        return replace(truth, success=False, evidence=[], confidence="low")
+
+    sqls = list(getattr(truth, "queries", None) or [])
+    evidence = list(getattr(truth, "evidence", None) or [])
+    if not sqls and not evidence:
+        # 调用方/桩只给出 success=True 时仍要求存在结构候选；不伪造证据。
+        return truth
+    correlated = any(
+        _candidate_matches_sql(candidate, sql)
+        for candidate in structural
+        for sql in sqls
+    )
+    kept: list[str] = []
+    if not sqls:
+        # 仅响应类提供器（或测试桩）没有 SQL 明细：只能确认 payload 具备
+        # 可改变 SQL 结构的信号，不能把普通输入/普通 UA 当作成功。
+        kept = evidence
+    else:
+        if "query_struct_diff" in evidence and correlated:
+            kept.append("query_struct_diff")
+        if "side_effect" in evidence:
+            has_write = any(WRITE_RE.search(sql) for sql in sqls)
+            if correlated and has_write:
+                kept.append("side_effect")
+        if "time_based" in evidence:
+            active_time = any(
+                TIME_SQL_RE.search(_strip_sql_literals(sql)) for sql in sqls
+            )
+            if correlated and active_time:
+                kept.append("time_based")
+        if "error_based" in evidence and correlated:
+            kept.append("error_based")
+        if "canary_exfil" in evidence and correlated:
+            kept.append("canary_exfil")
+    if not kept:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    return replace(truth, success=True, evidence=kept, confidence="high")
+
+
+def payload_candidates_from_sample(payload: dict | None) -> list[dict]:
+    """从样本 payload 字段构造最小候选结构，供回填/模拟模式复用口径。"""
+    if not isinstance(payload, dict):
+        return []
+    raw = str(payload.get("raw") or "")
+    decoded = str(payload.get("decoded") or raw)
+    if not raw and not decoded:
+        return []
+    return [
+        {
+            "location": payload.get("location") or "",
+            "name": payload.get("param") or "",
+            "raw": raw,
+            "decoded": decoded,
+        }
+    ]

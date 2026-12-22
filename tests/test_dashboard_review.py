@@ -55,7 +55,8 @@ def test_review_index_uses_only_local_metadata(archive, monkeypatch):
     client, write = archive
     write([{"request_id": "r-1"}])
     campaign = {"campaign_id": "c-a", "stage": "done", "records_captured": 1,
-                "task_id": "7", "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1}}
+                "task_id": "7", "log": ["private"], "config": {"key": "private"}, "metrics": {"recall": 1},
+                "evaluation": {"state": "settled", "successful_attempts": 1}}
     monkeypatch.setattr(server, "list_campaigns", lambda _: [campaign])
     # 任何远端会话建立都视为违规，直接让测试失败
     monkeypatch.setattr(server, "_ensure_session", lambda: pytest.fail("must not contact remote services"))
@@ -64,7 +65,21 @@ def test_review_index_uses_only_local_metadata(archive, monkeypatch):
     assert "private" not in response.text and "metrics" not in response.text
     # 控制台图谱需要 task_id，但无关的归档字段不会暴露
     assert response.json()["campaign"]["task_id"] == "7"
+    assert response.json()["campaign"]["evaluation"]["state"] == "settled"
     assert response.json()["campaign"]["review_revision"] == client.get(URL).json()["revision"]
+
+
+def test_campaign_live_includes_evaluation(archive, monkeypatch):
+    """实时轮询接口返回评估状态，供历史列表/总览显示实时成功注入与待确认数。"""
+    client, _write = archive
+    monkeypatch.setattr(server.manager, "current_id", lambda: "c-a")
+    monkeypatch.setattr(server, "load_campaign", lambda cid: {
+        "campaign_id": cid, "stage": "running",
+        "evaluation": {"state": "live", "successful_attempts": 2, "records_pending": 1},
+    })
+    data = client.get("/api/campaign-live").json()
+    assert data["campaign"]["evaluation"]["state"] == "live"
+    assert data["campaign"]["evaluation"]["successful_attempts"] == 2
 
 
 def test_live_review_falls_back_to_raw_records_with_categories(archive, monkeypatch, tmp_path):
@@ -185,6 +200,56 @@ def test_live_review_marks_active_archive_as_live(archive, monkeypatch):
     assert data["source"] == "live"
     assert data["counts"]["success"] == 1
     assert data["items"][0]["server_outcome"] == "success"
+
+
+def test_live_review_integrates_live_verdict_cache(archive, monkeypatch, tmp_path):
+    """无归档时 live-review 合并 reports/live/<id>/verdicts.jsonl，展示成功/未成功/待确认。"""
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": "r-hit", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:52+00:00",
+         "method": "GET", "url": "http://gw/?id=1", "path": "/", "query": {"id": ["1' OR 1=1--"]},
+         "headers": {}, "detection": {"label": "benign", "score": 0.0},
+         "blocked": False, "response": {"status": 200}},
+        {"request_id": "r-page", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:53+00:00",
+         "method": "GET", "url": "http://gw/", "path": "/", "query": {},
+         "headers": {}, "detection": {"label": "benign", "score": 0.0},
+         "blocked": False, "response": {"status": 200}},
+        {"request_id": "r-blocked", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:54+00:00",
+         "method": "GET", "url": "http://gw/?id=2", "path": "/", "query": {"id": ["2' OR 1=1--"]},
+         "headers": {}, "detection": {"label": "sqli", "score": 1.0},
+         "blocked": True},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    verdicts_path = tmp_path / "reports/live/c-a/verdicts.jsonl"
+    verdicts_path.parent.mkdir(parents=True)
+    verdicts_path.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"request_id": "r-hit", "confirmed": True, "success": True,
+         "evidence": ["query_struct_diff"], "blocked": False},
+        {"request_id": "r-page", "confirmed": False, "success": False,
+         "evidence": [], "blocked": False},
+        {"request_id": "r-blocked", "confirmed": True, "success": False,
+         "evidence": [], "blocked": True},
+    ]), encoding="utf-8")
+    campaign = {"campaign_id": "c-a", "stage": "running", "record_byte_offset": 0,
+                "evaluation": {"state": "live", "records_pending": 1, "successful_attempts": 1}}
+    monkeypatch.setattr(server, "load_campaign", lambda cid: dict(campaign, campaign_id=cid))
+    monkeypatch.setattr(server, "_reconcile_stale_campaign", lambda record: record)
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert data["source"] == "live"
+    assert data["evaluation"]["state"] == "live"
+    assert data["counts"]["success"] == 1
+    by_id = {row["request_id"]: row for row in data["items"]}
+    assert by_id["r-hit"]["server_outcome"] == "success"
+    assert by_id["r-hit"]["gateway_action"] == "forwarded"
+    assert by_id["r-hit"]["evidence"] == ["query_struct_diff"]
+    assert by_id["r-hit"]["has_evidence"] is True
+    assert by_id["r-hit"]["verdict_confirmed"] is True
+    assert by_id["r-page"]["server_outcome"] == "unknown"
+    assert by_id["r-page"]["verdict_confirmed"] is False
+    assert by_id["r-blocked"]["server_outcome"] == "not_observed"
+    assert by_id["r-blocked"]["verdict_confirmed"] is True
 
 
 def test_review_exposes_server_outcome_for_live_bypass_rows(archive):
