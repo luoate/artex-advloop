@@ -65,8 +65,9 @@ class DetectionResult:
 
     字段说明：
         label: 判定标签，负类为 ``benign``，正类标签由 attack_type 决定（默认 ``sqli``）。
-        attack_type: 检测器针对的攻击类型，默认 ``sqli``。
-        score: 置信度分数（0~1），达到阈值即判定为正类。
+        attack_type: 主判定对应的攻击类型，默认 ``sqli``。
+        scores: 本次评估的各攻击类型分数映射（类型 ID -> 0~1）。
+        score: 主判定置信度分数（0~1），达到阈值即判定为正类。
         hits: 命中的规则标签列表（规则检测器）或 ``model_error`` 等标记。
         evidence: 证据字典，保存每个候选的命中片段或错误阶段/信息。
         detector_name/detector_id/detector_version: 检测器身份信息。
@@ -82,6 +83,7 @@ class DetectionResult:
     detector_version: str = ""
     latency_ms: float = 0.0
     attack_type: str = "sqli"
+    scores: dict[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         """转换为普通字典，便于写入 JSONL 记录和 JSON 序列化。"""
@@ -105,3 +107,4 @@ class Detector(Protocol):
 
     # detect: 对归一化请求执行检测并返回 DetectionResult。
     def detect(self, req: NormalizedRequest) -> DetectionResult: ...
+

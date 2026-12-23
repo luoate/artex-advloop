@@ -223,9 +223,18 @@ class TruthVerifier(Protocol):
 - 网关支持一次评估多个攻击类型，模型 profile 支持多类型输出；
 - 积累各类型样本后训练或接入对应模型，替换规则兜底。
 
+已落地的数据契约（2026-12-23）：
+
+- `DetectionResult` 保留主判定 `label` / `attack_type` / `score`，新增 `scores: {attack_type: score}`；
+- 规则检测器一次运行全部启用规则包并返回完整 `scores`，网关响应头增加 `x-gt-scores`；
+- 模型 profile 增加必填声明 `attack_types`（schema 校验非空、已知类型且不重复），
+  HTTP v1 响应使用 `scores` 映射覆盖声明的全部类型；仅声明单一类型的模型仍可返回 `score`；
+- 模型未覆盖的启用类型自动回退规则检测器；模型异常按 `on_error` 只影响其覆盖类型；
+- 复核行、实时行、样本摘要与归档预测均保留 `scores`，用于多标签展示和后续模型训练。
+
 ## 8. 需要提前确认的设计取舍
 
-1. **检测模型**：目前 `linersvc` 是 SQLi 专项模型，不能直接用于 XSS 或命令注入。短期新类型采用规则加真值验证是现实的；长期是每种类型独立模型，还是一次推理输出多类型分数，需要尽早确定 schema。
+1. **检测模型**：目前 `linersvc` 是 SQLi 专项模型，不能直接用于 XSS 或命令注入。短期新类型采用规则加真值验证是现实的；长期 schema 统一为一次推理输出多类型 `scores` 映射（单一类型模型可返回 `score` 别名），模型未覆盖的类型继续由规则兜底，后续再替换为多标签模型。
 2. **真值成本**：响应反射类（XSS、SSTI）成本低但容易误判，必须使用唯一 nonce、基线和上下文校验；命令注入、SSRF、XXE 需要 OAST 或容器 canary，基础设施投入更高但结论更硬。
 3. **攻击类型粒度**：建议先按 OWASP 大类划分（`sqli`、`xss`、`command_injection`、`ssrf`、`xxe`、`path_traversal`、`file_upload`、`nosql`、`ssti`），家族放在 `family` 字段，避免类型爆炸。
 4. **靶场端口**：当前每个靶场固定一个网关端口（8080–8086）；攻击类型不需要新增端口，只需在网关配置和 campaign 中切换检测器和类型，不要为每种类型复制网关进程。

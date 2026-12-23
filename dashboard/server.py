@@ -51,7 +51,7 @@ from dashboard.observations import campaign_overview, save_token_snapshot, task_
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision, journal
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
-from dashboard.read_views import evaluation_reports, recent_samples, sample_summary
+from dashboard.read_views import evaluation_reports, normalize_scores, recent_samples, sample_summary
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
     DEFAULT_ATTACK_TYPE,
@@ -170,6 +170,7 @@ class HttpServiceInput(BaseModel):
     timeout_s: float | None = Field(None, ge=0.1, le=60)
     expected_model_version: str | None = Field(None, max_length=120)
     on_error: Literal["allow", "block"] | None = None
+    attack_types: list[str] | None = None
 
     class Config:
         """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
@@ -1588,6 +1589,7 @@ def _live_request_view(record: dict) -> dict:
             ),
             "attack_type": detection_attack_type,
             "score": detection.get("score") if isinstance(detection.get("score"), (int, float)) else None,
+            "scores": normalize_scores(detection.get("scores")),
             "detector_name": str(detection.get("detector_name") or "")[:100],
             "detector_version": str(detection.get("detector_version") or "")[:100],
         },
@@ -1636,6 +1638,7 @@ def _live_row(record: dict, campaign_id: str) -> dict:
             "label": label,
             "attack_type": attack_type,
             "score": view["detection"]["score"],
+            "scores": view["detection"]["scores"],
         },
         "gateway_action": action,
         "status": view["server_status"],
@@ -2532,6 +2535,8 @@ def detector_service_save(payload: HttpServiceInput) -> dict:
                 profile["expected_model_version"] = payload.expected_model_version.strip()
             if payload.on_error is not None:
                 profile["on_error"] = payload.on_error
+            if payload.attack_types is not None:
+                profile["attack_types"] = list(payload.attack_types)
             updated = [profile if item["id"] == payload.id else item for item in profiles]
             saved_id = payload.id
         else:
@@ -2545,6 +2550,7 @@ def detector_service_save(payload: HttpServiceInput) -> dict:
                 "timeout_s": payload.timeout_s if payload.timeout_s is not None else 3.0,
                 "expected_model_version": payload.expected_model_version or "",
                 "on_error": payload.on_error or "allow",
+                "attack_types": list(payload.attack_types or ["sqli"]),
             }
             updated = [*profiles, profile]
         new_default = default_id or saved_id

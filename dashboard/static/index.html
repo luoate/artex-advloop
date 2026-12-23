@@ -437,10 +437,11 @@
                 <select id="detectorModelProfile"></select>
                 <button type="button" id="reloadDetectorProfiles">重读配置</button>
               </div>
-              <!-- 选中 HTTP 服务后可直接修改地址与名称。 -->
+              <!-- 选中 HTTP 服务后可直接修改地址、名称与模型覆盖的攻击类型。 -->
               <div class="detector-service-grid">
                 <div><label for="detectorServiceUrl">HTTP 服务地址</label><input id="detectorServiceUrl" type="url" placeholder="http://127.0.0.1:8091"></div>
                 <div><label for="detectorServiceName">名称</label><input id="detectorServiceName" type="text" placeholder="可选"></div>
+                <div><label for="detectorServiceAttackTypes">攻击类型（逗号分隔）</label><input id="detectorServiceAttackTypes" type="text" placeholder="sqli,xss"></div>
               </div>
               <div class="actions detector-model-actions">
                 <button type="button" id="saveDetectorService">保存服务</button>
@@ -450,6 +451,7 @@
               <div class="detector-new-service-row">
                 <input id="newDetectorServiceUrl" type="url" placeholder="http://192.168.1.10:8091">
                 <input id="newDetectorServiceName" type="text" placeholder="名称（可选）">
+                <input id="newDetectorServiceAttackTypes" type="text" placeholder="攻击类型（默认 sqli）">
                 <button type="button" id="addDetectorService">添加</button>
               </div>
               <!-- 模型健康状态摘要，role=status 在内容变化时由读屏播报。 -->

@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type, is_positive_label
 
 
 # 离线评估报告标识 → 展示标题（对应 dataset/samples/<key>/report.json）。
@@ -56,6 +56,20 @@ def _number(value) -> int | float | None:
     if type(value) is float and math.isfinite(value):
         return value
     return None
+
+
+def normalize_scores(value) -> dict[str, float]:
+    """规范化多攻击类型分数映射：仅保留已知类型且处于 0~1 的有限数字。"""
+    if not isinstance(value, dict):
+        return {}
+    scores = {}
+    for kind, raw in value.items():
+        if not is_known_attack_type(kind):
+            continue
+        score = _number(raw)
+        if score is not None and 0 <= score <= 1:
+            scores[kind] = float(score)
+    return scores
 
 
 def _identifier(value) -> str:
@@ -175,6 +189,7 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
             "label": label,
             "attack_type": attack_type,
             "score": _number(prediction.get("score")),
+            "scores": normalize_scores(prediction.get("scores")),
             "detector_name": _identifier(prediction.get("detector_name")),
             "detector_version": _identifier(prediction.get("detector_version")),
         },

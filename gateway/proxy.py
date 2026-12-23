@@ -31,8 +31,8 @@ from gateway.detector.hot import DetectorRuntime, build_detector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type, is_positive_label
 
-# block 模式下命中 SQL 注入规则时返回给客户端的固定响应体。
-BLOCK_BODY = b"Request blocked by ARTEX detection gateway (SQLi)."
+# block 模式下命中任一启用攻击类型时返回给客户端的固定响应体。
+BLOCK_BODY = b"Request blocked by ARTEX detection gateway."
 
 # FastAPI 应用实例；uvicorn 通过 "gateway.proxy:app" 加载。
 app = FastAPI(title="ARTEX detection gateway")
@@ -260,24 +260,58 @@ def _rewrite_location(location: str, upstream: str, request_host: str) -> str:
 def _detection_headers(request_id: str, detection) -> dict[str, str]:
     """把检测判定结果整理为响应头，回显给回放客户端。
 
-    这样客户端无需读取记录文件即可拿到 request_id、标签、分数、检测器信息与命中规则。
-
-    参数：
-        request_id: 本次请求的网关 ID。
-        detection: DetectionResult 对象，提供 label/score/detector_name/detector_version/hits。
-
-    返回：
-        以 ``x-gt-`` 为前缀的响应头字典；分数保留 4 位小数，命中项以逗号拼接。
+    除主判定的 label/attack_type/score 外，额外通过 ``x-gt-scores`` 返回本次
+    评估的全部攻击类型分数，格式为 ``sqli=0.9000,xss=0.0000``。
     """
+    attack_type = getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE
+    scores = dict(getattr(detection, "scores", {}) or {})
+    if not scores:
+        scores = {attack_type: detection.score}
     return {
         "x-gt-request-id": request_id,
         "x-gt-label": detection.label,
-        "x-gt-attack-type": getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE,
+        "x-gt-attack-type": attack_type,
         "x-gt-score": f"{detection.score:.4f}",
+        "x-gt-scores": ",".join(
+            f"{kind}={score:.4f}" for kind, score in scores.items()
+        ),
         "x-gt-detector": detection.detector_name,
         "x-gt-detector-version": detection.detector_version,
         "x-gt-hits": ",".join(detection.hits),
     }
+
+
+def _enabled_attack_types(config: GatewayConfig, marker: dict) -> tuple[str, ...]:
+    """合并网关配置与当前活动实验声明的攻击类型，保持去重与稳定顺序。
+
+    活动实验声明的类型优先，其余网关启用的类型追加在后，因此多类型网关
+    可以一次评估所有启用类型，同时单类型实验仍让当前类型作为主判定。
+    """
+    configured = tuple(
+        kind for kind in (getattr(config, "attack_types", ()) or (DEFAULT_ATTACK_TYPE,))
+        if is_known_attack_type(kind)
+    ) or (DEFAULT_ATTACK_TYPE,)
+    marker_type = marker.get("attack_type") or ""
+    if not is_known_attack_type(marker_type):
+        return configured
+    return (marker_type, *(kind for kind in configured if kind != marker_type))
+
+
+def _positive_attack_types(detection, attack_types: tuple[str, ...], threshold: float) -> list[str]:
+    """返回检测结果中超过阈值的启用攻击类型，按分数从高到低排序。"""
+    scores = getattr(detection, "scores", None)
+    positive: list[str] = []
+    if isinstance(scores, dict) and scores:
+        for index, kind in enumerate(attack_types):
+            value = scores.get(kind)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= threshold:
+                positive.append((value, -index, kind))
+    else:
+        kind = getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE
+        if kind in attack_types and is_positive_label(detection.label, kind):
+            positive.append((float(detection.score), 0, kind))
+    positive.sort(reverse=True)
+    return [kind for _score, _order, kind in positive]
 
 
 def _dynamic_upstream(config: GatewayConfig) -> str:
@@ -325,6 +359,7 @@ async def health() -> dict:
         "model_id": profile["id"] if profile else "",
         # 模型版本未知时统一显示 "unknown"。
         "model_version": (profile.get("expected_model_version") or "unknown") if profile else "unknown",
+        "model_attack_types": list(profile.get("attack_types") or []) if profile else [],
         "model_timeout_s": timeout,
         "model_error": state.get("model_error", ""),
         "hot_reload": state.get("runtime") is not None,
@@ -376,12 +411,9 @@ async def proxy(path: str, request: Request) -> Response:
         timestamp=record["timestamp"],
     )
 
-    # 仅拦截本轮启用的攻击类型：活动实验标记声明的攻击类型优先于网关静态配置。
-    attack_types = tuple(getattr(config, "attack_types", ()) or (DEFAULT_ATTACK_TYPE,))
+    # 一次评估网关配置与当前活动实验声明的全部攻击类型；活动类型仅调整优先级。
     marker = _marker_for_gateway(_active_marker(), config.lab_id)
-    marker_type = marker.get("attack_type") or ""
-    if is_known_attack_type(marker_type):
-        attack_types = (marker_type,)
+    attack_types = _enabled_attack_types(config, marker)
 
     # 检测器可能是远程模型服务调用或较重的规则匹配；放到工作线程执行，
     # 避免阻塞事件循环导致并发请求与健康检查串行化。
@@ -396,8 +428,15 @@ async def proxy(path: str, request: Request) -> Response:
         # 未被任何规则包命中时，把检测类型对齐到本轮攻击类型，避免样本/记录中误记为默认 SQLi。
         detection.attack_type = attack_types[0]
         detection_type = attack_types[0]
+    positive_types = _positive_attack_types(detection, attack_types, config.threshold)
+    positive = bool(positive_types)
+    if positive_types:
+        # 主判定对齐到得分最高的命中类型，供响应头与记录直接使用。
+        detection_type = positive_types[0]
+        detection.attack_type = detection_type
+        detection.label = detection_type
+        detection.score = round(float(detection.scores.get(detection_type, detection.score)), 4)
     record["detection"] = detection.as_dict()
-    positive = detection_type in attack_types and is_positive_label(detection.label, detection_type)
     if config.mode == "block" and positive:
         record["blocked"] = True
         _record(record)

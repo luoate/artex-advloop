@@ -32,6 +32,7 @@ def _write_models(tmp_path: Path, profiles=None, default="demo") -> Path:
             "base_url": "http://127.0.0.1:9000",
             "timeout_s": 2.0,
             "expected_model_version": "demo-v1",
+            "attack_types": ["sqli"],
         }],
     }), encoding="utf-8")
     return path
@@ -51,6 +52,7 @@ def test_load_catalog_validates_and_resolves_default(tmp_path):
         "base_url": "http://127.0.0.1:9000/",
         "timeout_s": 2.5,
         "expected_model_version": "demo-v1",
+        "attack_types": ["sqli"],
     }])
     profiles, default_id, source = load_catalog(path)
     assert source == path and default_id == "demo"
@@ -79,6 +81,7 @@ def test_load_catalog_rejects_invalid_profiles(tmp_path, patch):
     """
     profile = {
         "id": "demo", "name": "Demo", "base_url": "http://127.0.0.1:9000",
+        "attack_types": ["sqli"],
     }
     # 用 patch 覆盖默认字段，构造非法配置
     profile.update(patch)
@@ -223,7 +226,9 @@ def test_repository_models_config_is_valid():
     assert profiles and default_id in {profile["id"] for profile in profiles}
     assert set(profiles[0]) == {
         "id", "name", "description", "base_url", "timeout_s", "expected_model_version", "on_error",
+        "attack_types",
     }
+    assert profiles[0]["attack_types"] == ["sqli"]
     assert len({profile["id"] for profile in profiles}) == len(profiles)
     assert len({profile["base_url"] for profile in profiles}) == len(profiles)
 
@@ -250,8 +255,8 @@ def test_load_catalog_rejects_duplicate_base_url(tmp_path):
     预期：load_catalog 抛 ModelProfileError。
     """
     profiles = [
-        {"id": "a", "name": "A", "base_url": "http://127.0.0.1:9000"},
-        {"id": "b", "name": "B", "base_url": "http://127.0.0.1:9000/"},
+        {"id": "a", "name": "A", "base_url": "http://127.0.0.1:9000", "attack_types": ["sqli"]},
+        {"id": "b", "name": "B", "base_url": "http://127.0.0.1:9000/", "attack_types": ["sqli"]},
     ]
     with pytest.raises(ModelProfileError):
         load_catalog(_write_models(tmp_path, profiles, default="a"))
@@ -271,6 +276,7 @@ def test_config_view_lists_profiles_without_runtime_state(tmp_path, monkeypatch)
     """测试 /api/detector/config 返回服务清单，控制台不再托管/展示本地进程状态。"""
     client = _client_setup(tmp_path, monkeypatch, [{
         "id": "demo", "name": "Demo", "base_url": "http://127.0.0.1:9000",
+        "attack_types": ["sqli"],
     }])
     monkeypatch.setattr(server, "_all_gateway_states", lambda: {})
     monkeypatch.setattr(server, "_model_service_state", lambda profile: {"ready": True, "url": "http://127.0.0.1:9000"})

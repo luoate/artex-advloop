@@ -33,6 +33,7 @@ from pathlib import Path
 from dashboard.annotations import decisions, fingerprint, revision, source_fingerprint
 from dashboard.read_views import (
     EVIDENCE, METHODS, PAYLOAD_LOCATIONS, _identifier, _number, _object, _payload_text, _route,
+    normalize_scores,
 )
 from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, labels_for
 from loop.archive import LABEL_SOURCES, detection_report
@@ -117,7 +118,11 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "request_label": label,
         "label_source": source,
         "label_version": _identifier(version),
-        "prediction": {"label": answer, "score": _number(prediction.get("score"))},
+        "prediction": {
+            "label": answer,
+            "score": _number(prediction.get("score")),
+            "scores": normalize_scores(prediction.get("scores")),
+        },
         "gateway_action": action,
         # 仅转发成功时才展示后端状态码（被拦截时展示无意义）。
         "status": status if action == "forwarded" else None,

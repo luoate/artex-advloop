@@ -14,6 +14,7 @@ import time
 import httpx
 
 from gateway.detector.base import DetectionResult, NormalizedRequest
+from gateway.detector.profiles import profile_attack_types
 
 _PROBE_CLIENT: httpx.Client | None = None
 _PROBE_CLIENT_LOCK = threading.Lock()
@@ -156,8 +157,9 @@ class ModelDetector:
         self.expected_version = profile.get("expected_model_version", "") or ""
         self.version = self.expected_version or "unknown"
         self.threshold = float(threshold)
-        # on_error 决定模型异常时的默认标签：block -> sqli，否则 benign。
+        # on_error 决定模型异常时的默认标签：block -> 攻击类型，否则 benign。
         self.on_error = profile.get("on_error", "allow")
+        self.attack_types = profile_attack_types(profile)
         effective_timeout = float(timeout_s if timeout_s is not None else profile.get("timeout_s", 3.0))
         self.adapter = adapter_cls(profile, timeout_s=effective_timeout, threshold=self.threshold)
 
@@ -169,67 +171,101 @@ class ModelDetector:
         """释放底层适配器资源。"""
         self.adapter.close()
 
-    def detect(self, req: NormalizedRequest) -> DetectionResult:
-        """调用适配器推理并按阈值/版本校验生成检测结果。
+    def detect(self, req: NormalizedRequest, *,
+               attack_types: tuple[str, ...] | list[str] | None = None) -> DetectionResult:
+        """调用适配器推理并按阈值/版本校验生成多类型检测结果。
 
-        流程：
-            1. 调用 adapter.infer(req) 获取原始推理字典；
-            2. 校验 score 为 0~1 的有限数值，否则抛出 contract 阶段错误；
-            3. 若配置了 expected_model_version 且服务返回了版本，两者必须一致，
-               否则抛出 version 阶段错误；
-            4. 按阈值判定 label 并构造 DetectionResult；
-            5. 任意异常（模型不可用、超时、契约/版本错误等）均按 ``on_error``
-               降级返回：block -> 标为 sqli（score=1.0），allow -> 标为 benign（score=0.0），
-               hits 写入 ``model_error``，evidence 保存出错阶段与消息。
-
-        参数：
-            req: 归一化请求对象。
-
-        返回：
-            DetectionResult；并在 latency_ms 中记录本次检测耗时（毫秒，保留 3 位小数）。
+        模型 profile 声明的 attack_types 由远程服务一次推理返回；本轮启用但
+        未被该模型覆盖的类型（例如 SQLi 模型未覆盖的 XSS）自动回退到规则检测器，
+        形成按类型替换规则兜底的能力。模型异常时按 ``on_error`` 降级，只影响
+        模型覆盖的类型，不阻断其他类型的规则兜底。
         """
-        # 使用单调计时器测量本次调用耗时。
         started = time.perf_counter()
-        try:
-            raw = self.adapter.infer(req)
-            # 分数必须是范围内的有限数值。
-            score = float(raw.get("score"))
-            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
-                raise ModelAdapterError("推理服务返回的 score 超出 0 到 1 范围", stage="contract")
-            version = str(raw.get("model_version") or "")
-            # 仅当配置要求了版本且服务报告了版本时比较。
-            if self.expected_version and version and version != self.expected_version:
-                raise ModelAdapterError(
-                    f"模型版本不匹配；配置要求 {self.expected_version}，服务报告 {version}", stage="version"
-                )
-            label = "sqli" if score >= self.threshold else "benign"
-            return DetectionResult(
-                label=label,
-                score=round(score, 4),
-                hits=list(raw.get("hits") or []),
-                # 仅当 evidence 为字典时采用，否则置空字典。
-                evidence=raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {},
-                detector_name=self.name,
-                detector_id=self.model_id,
-                detector_version=version or self.version,
-                latency_ms=round((time.perf_counter() - started) * 1000, 3),
-                attack_type="sqli",
-            )
-        except Exception as exc:  # noqa: BLE001 - 模型服务异常时按配置返回结果，避免网关中断
-            # 按 on_error 策略降级：block 模式故障时保守拦截，allow 模式故障时放行。
-            label = "sqli" if self.on_error == "block" else "benign"
-            return DetectionResult(
-                label=label,
-                score=1.0 if label == "sqli" else 0.0,
-                hits=["model_error"],
-                evidence={"model_error": {
-                    # 非 ModelAdapterError 异常没有 stage 属性，统一归为 inference。
+        requested = tuple(attack_types) if attack_types else self.attack_types
+        model_kinds = tuple(kind for kind in requested if kind in self.attack_types)
+        fallback_kinds = tuple(kind for kind in requested if kind not in self.attack_types)
+        scores: dict[str, float] = {}
+        model_hits: list = []
+        model_evidence: dict = {}
+        model_version = self.version
+        model_error: dict | None = None
+        model_blocked = False
+
+        if model_kinds:
+            try:
+                raw = self.adapter.infer(req)
+                raw_scores = raw.get("scores")
+                if not isinstance(raw_scores, dict):
+                    raise ModelAdapterError("推理服务没有返回 scores 对象", stage="contract")
+                for kind in model_kinds:
+                    value = raw_scores.get(kind)
+                    try:
+                        score = float(value) if not isinstance(value, bool) else math.nan
+                    except (TypeError, ValueError, OverflowError):
+                        score = math.nan
+                    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                        raise ModelAdapterError(
+                            "推理服务返回的 score 超出 0 到 1 范围", stage="contract"
+                        )
+                    scores[kind] = score
+                version = str(raw.get("model_version") or "")
+                if self.expected_version and version and version != self.expected_version:
+                    raise ModelAdapterError(
+                        f"模型版本不匹配；配置要求 {self.expected_version}，服务报告 {version}",
+                        stage="version",
+                    )
+                model_version = version or self.version
+                model_hits = list(raw.get("hits") or [])
+                model_evidence = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+            except Exception as exc:  # noqa: BLE001 - 模型服务异常时按配置返回结果，避免网关中断
+                model_error = {
                     "stage": getattr(exc, "stage", "inference"),
                     "message": str(exc),
-                }},
-                detector_name=self.name,
-                detector_id=self.model_id,
-                detector_version=self.version,
-                latency_ms=round((time.perf_counter() - started) * 1000, 3),
-                attack_type="sqli",
-            )
+                }
+                model_blocked = self.on_error == "block"
+                fallback_score = 1.0 if model_blocked else 0.0
+                scores.update({kind: fallback_score for kind in model_kinds})
+                if model_blocked:
+                    model_hits = ["model_error"]
+                    model_evidence = {"model_error": model_error}
+
+        rule_result = None
+        if fallback_kinds:
+            # 延迟导入避免 gateway.detector 包初始化时的循环依赖。
+            from gateway.detector.rules import RulesDetector
+
+            rule_result = RulesDetector(
+                threshold=self.threshold, attack_types=fallback_kinds,
+            ).detect(req, attack_types=fallback_kinds)
+            for kind in fallback_kinds:
+                if kind in rule_result.scores:
+                    scores[kind] = rule_result.scores[kind]
+
+        ordered = [kind for kind in requested if kind in scores]
+        if not ordered:
+            ordered = list(self.attack_types)
+        positive = [kind for kind in ordered if scores.get(kind, 0.0) >= self.threshold]
+        primary = max(positive or ordered, key=lambda kind: scores.get(kind, 0.0))
+        primary_score = scores.get(primary, 0.0)
+        if primary in fallback_kinds and rule_result is not None:
+            hits = rule_result.hits
+            evidence = dict(rule_result.evidence)
+            if model_error is not None:
+                evidence["model_error"] = model_error
+        else:
+            hits = model_hits
+            evidence = model_evidence
+        if model_error is not None and primary in model_kinds and not model_evidence:
+            evidence = {"model_error": model_error}
+        return DetectionResult(
+            label=primary if primary_score >= self.threshold else "benign",
+            score=round(primary_score, 4),
+            hits=hits,
+            evidence=evidence,
+            detector_name=self.name,
+            detector_id=self.model_id,
+            detector_version=model_version,
+            latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            attack_type=primary,
+            scores={kind: round(scores[kind], 4) for kind in ordered},
+        )

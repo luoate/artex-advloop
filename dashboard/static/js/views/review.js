@@ -544,6 +544,12 @@ function renderDetail(row) {
   text("traceRequest", row.request_id || "缺少有效请求 ID");
   // 仅当检测判定存在且分数为有限数字时才格式化为两位小数，否则显示破折号。
   const score = row.prediction.label && Number.isFinite(row.prediction.score) ? row.prediction.score.toFixed(2) : "—";
+  const typeScores = row.prediction.scores && typeof row.prediction.scores === "object"
+    ? Object.entries(row.prediction.scores)
+      .filter(([, value]) => Number.isFinite(value))
+      .map(([kind, value]) => `${kind} ${Number(value).toFixed(2)}`)
+      .join(" / ")
+    : "";
   // 检测链路三步：模型判定 → 网关动作 → 服务端结果；服务端结果通过 serverOutcome 合并真值。
   const stages = [
     ["检测判定", verdict(row)],
@@ -560,6 +566,7 @@ function renderDetail(row) {
     ...pair("所属轮次", campaignId),
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
     ...pair("检测分数", score),
+    ...(typeScores ? pair("类型分数", typeScores) : []),
     ...pair("上游状态", row.status ? "HTTP " + row.status : row.gateway_action === "blocked" ? "未到达" : "未记录"),
   ];
   // Payload 优先取原始值，原始值缺失时退回解码后的值。

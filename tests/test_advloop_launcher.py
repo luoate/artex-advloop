@@ -198,6 +198,7 @@ def test_cli_preflight_json(tmp_path, monkeypatch, capsys):
         "default_profile": "demo",
         "profiles": [{
             "id": "demo", "name": "Demo", "base_url": "http://127.0.0.1:9000",
+            "attack_types": ["sqli"],
         }],
     }), encoding="utf-8")
     monkeypatch.setattr(services, "detect_docker", lambda: DockerRunner("native", docker="docker"))

@@ -1,7 +1,7 @@
 # 模型配置清单加载与校验模块。
 # 负责读取版本化的 config/models.json，校验并规范化每个检测服务配置（profile）。
-# 所有检测服务统一使用 advloop-detect-v1 协议；本模块只描述服务地址、超时、
-# 期望版本与失败策略，服务进程由外部独立部署和启停。
+# 所有检测服务统一使用 advloop-detect-v1 协议；本模块描述服务地址、超时、
+# 期望版本、失败策略以及服务支持评估的攻击类型，服务进程由外部独立部署和启停。
 from __future__ import annotations
 
 import json
@@ -9,12 +9,14 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type
+
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_RELATIVE = Path("config") / "models.json"
 PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 PROFILE_KEYS = {
     "id", "name", "description", "base_url", "timeout_s",
-    "expected_model_version", "on_error",
+    "expected_model_version", "on_error", "attack_types",
 }
 
 
@@ -121,6 +123,15 @@ def _validate_profile(item, label: str) -> dict:
     on_error = item.get("on_error", "allow")
     if on_error not in ("allow", "block"):
         raise ModelProfileError(f"{label}.on_error 必须是 allow 或 block")
+    if "attack_types" not in item:
+        raise ModelProfileError(f"{label}.attack_types 不能为空")
+    attack_types = item["attack_types"]
+    if not isinstance(attack_types, list) or not attack_types:
+        raise ModelProfileError(f"{label}.attack_types 必须是非空攻击类型数组")
+    if any(not is_known_attack_type(kind) for kind in attack_types):
+        raise ModelProfileError(f"{label}.attack_types 包含未知攻击类型")
+    if len(set(attack_types)) != len(attack_types):
+        raise ModelProfileError(f"{label}.attack_types 不能包含重复攻击类型")
     return {
         "id": profile_id,
         "name": name,
@@ -129,6 +140,7 @@ def _validate_profile(item, label: str) -> dict:
         "timeout_s": float(timeout),
         "expected_model_version": expected_version,
         "on_error": on_error,
+        "attack_types": list(attack_types),
     }
 
 
@@ -152,6 +164,12 @@ def load_model_profiles(path: Path | None = None) -> tuple[list[dict], Path]:
     """仅加载模型配置列表（忽略默认模型 id）的便捷封装。"""
     profiles, _default, source = load_catalog(path)
     return profiles, source
+
+
+def profile_attack_types(profile: dict) -> tuple[str, ...]:
+    """返回 profile 声明的攻击类型；缺省为 SQLi。"""
+    values = profile.get("attack_types") or [DEFAULT_ATTACK_TYPE]
+    return tuple(values)
 
 
 def select_profile(profiles: list[dict], profile_id: str = "", default_id: str = "") -> dict:

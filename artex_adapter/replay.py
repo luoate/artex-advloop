@@ -360,8 +360,23 @@ class ReplayHarness:
                 "detector_name": response.headers.get("x-gt-detector", ""),
                 "detector_version": response.headers.get("x-gt-detector-version", ""),
                 "attack_type": response.headers.get("x-gt-attack-type", ""),
+                "scores": _parse_scores_header(response.headers.get("x-gt-scores", "")),
             },
         )
+
+
+def _parse_scores_header(raw: str) -> dict[str, float]:
+    """解析 x-gt-scores 响应头（``sqli=0.9000,xss=0.0000``）。"""
+    scores = {}
+    for item in (raw or "").split(","):
+        kind, sep, value = item.strip().partition("=")
+        if not sep or not kind:
+            continue
+        try:
+            scores[kind] = float(value)
+        except ValueError:
+            continue
+    return scores
 
 
 def write_samples(path: str, samples: list[ReplaySample], mode: str = "a") -> int:

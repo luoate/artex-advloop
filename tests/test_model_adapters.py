@@ -133,6 +133,7 @@ def _profile(base_url: str, **extra) -> dict:
         "id": "demo", "name": "Demo", "base_url": base_url,
         "timeout_s": 2.0, "expected_model_version": extra.pop("expected_model_version", "demo-v1"),
         "on_error": extra.pop("on_error", "allow"),
+        "attack_types": extra.pop("attack_types", ["sqli"]),
         # 把剩余扩展字段覆盖到 profile 顶层
         **extra,
     }

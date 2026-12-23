@@ -68,11 +68,11 @@ class RulesDetector:
 
     def detect(self, req: NormalizedRequest, *,
                attack_types: tuple[str, ...] | list[str] | None = None) -> DetectionResult:
-        """对启用的攻击类型规则包分别评分并返回最优结果。
+        """对启用的攻击类型规则包分别评分，返回主判定与全部类型分数。
 
         任一规则包判为正类时优先返回其中得分最高者；全部未达阈值时返回
-        得分最高的结果（labal 为 benign）。得分与证据格式与单包一致。
-        传入 ``attack_types`` 时仅运行这些攻击类型的规则包。
+        得分最高的结果（label 为 benign）。``scores`` 始终包含本次运行的全部
+        攻击类型分数。传入 ``attack_types`` 时仅运行这些攻击类型。
         """
         started = time.perf_counter()
         if attack_types:
@@ -102,6 +102,7 @@ class RulesDetector:
             detector_version=self.version,
             latency_ms=round(latency_ms, 3),
             attack_type=best.attack_type,
+            scores={result.attack_type: result.score for result in results},
         )
 
     def close(self) -> None:

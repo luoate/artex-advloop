@@ -87,6 +87,7 @@ def test_check_config_reports_ok_and_errors(tmp_path, monkeypatch):
         "default_profile": "demo",
         "profiles": [{
             "id": "demo", "name": "Demo", "base_url": "http://127.0.0.1:9000",
+            "attack_types": ["sqli"],
         }],
     }), encoding="utf-8")
     items = project_config.check_config(tmp_path, check_wsl=False, check_ports=False)

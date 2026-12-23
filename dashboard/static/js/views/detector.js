@@ -250,6 +250,16 @@ function renderSelectedService() {
   const profile = selectedProfile();
   $("detectorServiceUrl").value = profile?.base_url || "";
   $("detectorServiceName").value = profile?.name || "";
+  $("detectorServiceAttackTypes").value = (profile?.attack_types || []).join(",");
+}
+
+/**
+ * 解析逗号分隔的攻击类型输入。
+ * @param {string} raw 输入框文本。
+ * @returns {string[]} 去空白与空项后的攻击类型列表。
+ */
+function parseAttackTypes(raw) {
+  return String(raw || "").split(",").map(item => item.trim()).filter(Boolean);
 }
 
 /**
@@ -271,10 +281,12 @@ function updateControls() {
   $("testDetectorModel").disabled = blocked || !profile;
   $("detectorServiceUrl").disabled = blocked || !profile;
   $("detectorServiceName").disabled = blocked || !profile;
+  $("detectorServiceAttackTypes").disabled = blocked || !profile;
   $("saveDetectorService").disabled = blocked || !profile;
   $("deleteDetectorService").disabled = blocked || !profile;
   $("newDetectorServiceUrl").disabled = blocked;
   $("newDetectorServiceName").disabled = blocked;
+  $("newDetectorServiceAttackTypes").disabled = blocked;
   $("addDetectorService").disabled = blocked;
   $("detectorType").disabled = blocked;
   $("detectorMode").disabled = blocked;
@@ -310,10 +322,16 @@ function renderModelCheck() {
     el("span", modelCheck.message || "未收到检查结果。"),
   );
   if (modelCheck.inference) {
-    const { label, score, model_version, latency_ms } = modelCheck.inference;
+    const { label, score, scores, model_version, latency_ms } = modelCheck.inference;
     // 攻击类型标签展示攻击名，benign 展示“正常”；未知标签原样展示。
     const verdict = label === "sqli" ? "SQLi" : label && label !== "benign" ? label : "正常";
-    host.append(el("span", [model_version, `探测判定 ${verdict} · ${Number(score).toFixed(3)}`, `${latency_ms} ms`].filter(Boolean).join(" · ")));
+    const scoreText = Object.entries(scores || {})
+      .map(([kind, value]) => `${kind} ${Number(value).toFixed(3)}`).join(" / ");
+    host.append(el("span", [
+      model_version,
+      `探测判定 ${verdict} · ${Number(score).toFixed(3)}${scoreText ? `（${scoreText}）` : ""}`,
+      `${latency_ms} ms`,
+    ].filter(Boolean).join(" · ")));
   }
   if (modelCheck.health) {
     const extra = modelCheck.health.metadata || {};
@@ -505,6 +523,7 @@ async function saveService() {
   if (!profile) return;
   const baseUrl = $("detectorServiceUrl").value.trim();
   const name = $("detectorServiceName").value.trim();
+  const attackTypes = parseAttackTypes($("detectorServiceAttackTypes").value);
   if (!baseUrl) {
     text("detectorConfigMessage", "请填写 HTTP 服务地址。");
     $("detectorServiceUrl").focus();
@@ -516,7 +535,7 @@ async function saveService() {
   try {
     const result = await api("/api/detector/services", {
       method: "POST",
-      body: JSON.stringify({ id: profile.id, base_url: baseUrl, name }),
+      body: JSON.stringify({ id: profile.id, base_url: baseUrl, name, attack_types: attackTypes }),
       signal: AbortSignal.timeout(15000),
     });
     serviceEditing = false;
@@ -541,6 +560,7 @@ async function addService() {
   if (serviceBusy || loading || applying) return;
   const baseUrl = $("newDetectorServiceUrl").value.trim();
   const name = $("newDetectorServiceName").value.trim();
+  const attackTypes = parseAttackTypes($("newDetectorServiceAttackTypes").value);
   if (!baseUrl) {
     text("detectorConfigMessage", "请填写 HTTP 服务地址。");
     $("newDetectorServiceUrl").focus();
@@ -552,11 +572,15 @@ async function addService() {
   try {
     const result = await api("/api/detector/services", {
       method: "POST",
-      body: JSON.stringify({ base_url: baseUrl, name }),
+      body: JSON.stringify({
+        base_url: baseUrl, name,
+        ...(attackTypes.length ? { attack_types: attackTypes } : {}),
+      }),
       signal: AbortSignal.timeout(15000),
     });
     $("newDetectorServiceUrl").value = "";
     $("newDetectorServiceName").value = "";
+    $("newDetectorServiceAttackTypes").value = "";
     serviceEditing = false;
     await reloadAfterService(result.profile?.id || "", "HTTP 服务已添加；选择后点击应用即可切换。");
     // 新增服务后默认将检测器切到模型检测器，方便直接应用。
@@ -670,7 +694,7 @@ export function init() {
     $(id).addEventListener("input", markDirty);
     $(id).addEventListener("change", markDirty);
   }
-  for (const id of ["detectorServiceUrl", "detectorServiceName"]) {
+  for (const id of ["detectorServiceUrl", "detectorServiceName", "detectorServiceAttackTypes"]) {
     // 服务地址/名称编辑状态独立于检测器配置，避免状态刷新覆盖正在输入的内容。
     $(id).addEventListener("input", () => { serviceEditing = true; });
     $(id).addEventListener("change", () => { serviceEditing = true; });

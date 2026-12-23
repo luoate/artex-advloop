@@ -87,6 +87,7 @@ def _profile(profile_id: str, name: str, base_url: str) -> dict:
     return {
         "id": profile_id, "name": name, "base_url": base_url,
         "timeout_s": 2.0, "expected_model_version": "demo-v1", "on_error": "allow",
+        "attack_types": ["sqli"],
     }
 
 
@@ -202,7 +203,9 @@ def test_service_crud_endpoints_update_catalog(tmp_path, monkeypatch):
     assert profile["base_url"] == "http://10.0.0.5:8091"
     assert set(profile) == {
         "id", "name", "description", "base_url", "timeout_s", "expected_model_version", "on_error",
+        "attack_types",
     }
+    assert profile["attack_types"] == ["sqli"]
 
     # 名称留空时按地址生成展示名
     second = client.post("/api/detector/services", json={"base_url": "http://10.0.0.6:8091"})

@@ -26,7 +26,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, labels_for, normalize_attack_type
+from groundtruth.attack_types import (
+    DEFAULT_ATTACK_TYPE, is_known_attack_type, labels_for, normalize_attack_type,
+)
 
 # 档案格式版本：读取时要求 manifest.schema_version 严格等于该值。
 SCHEMA_VERSION = 1
@@ -211,6 +213,18 @@ def _prediction(data: dict, detector: dict, attack_type: str = DEFAULT_ATTACK_TY
         if type(value) not in (int, float) or not 0 <= value <= upper_bound or value == float("inf"):
             raise ValueError(f"prediction.{field} is outside its valid range")
         result[field] = value
+    if "scores" in data:
+        scores = data["scores"]
+        if not isinstance(scores, dict):
+            raise ValueError("prediction.scores must be an object")
+        normalized = {}
+        for kind, value in scores.items():
+            if not is_known_attack_type(kind):
+                raise ValueError("prediction.scores contains an unknown attack type")
+            if type(value) not in (int, float) or not 0 <= value <= 1 or value == float("inf"):
+                raise ValueError("prediction.scores is outside its valid range")
+            normalized[kind] = value
+        result["scores"] = normalized
     return result
 
 

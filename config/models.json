@@ -9,7 +9,8 @@
       "base_url": "http://127.0.0.1:8092",
       "timeout_s": 3.0,
       "expected_model_version": "",
-      "on_error": "allow"
+      "on_error": "allow",
+      "attack_types": ["sqli"]
     }
   ]
 }
