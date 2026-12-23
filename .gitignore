@@ -27,6 +27,8 @@ labs/dvna/session*.json
 labs/dvwa/session-*.json
 labs/nodegoat/session*.json
 labs/ssti/session*.json
+labs/webgoat/session*.json
+labs/django-nv/session*.json
 labs/bwapp/session.json
 labs/bwapp/session-*.json
 labs/**/gt/*.log

@@ -23,8 +23,10 @@ from gateway.normalize import normalize_request
 from groundtruth.query_diff import STRING_LITERAL_RE
 from groundtruth.side_channel import (
     looks_like_command_injection,
+    looks_like_csrf_candidate,
     looks_like_file_upload,
     looks_like_nosql,
+    looks_like_open_redirect,
     looks_like_path_traversal,
     looks_like_ssrf,
     looks_like_ssti,
@@ -148,6 +150,16 @@ def looks_like_sqli(value: str) -> bool:
         or SQL_BOOL_RE.search(value)
         or SQL_COMMENT_RE.search(value)
     )
+
+
+_QUOTE_PROBE_RE = re.compile(r"['\"`\\]")
+
+
+def looks_like_quote_probe(value: str) -> bool:
+    """判断值是否为仅含引号/反斜杠的探测载荷（需配合报错证据才可采纳）。"""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return bool(_QUOTE_PROBE_RE.search(value))
 
 
 def is_suspicious_sql(sql: str) -> bool:
@@ -288,6 +300,30 @@ def _candidate_matches_sql(candidate: Any, sql: str) -> bool:
     return any(value in lowered for value in values)
 
 
+def _candidate_matches_sqls(candidate: Any, sqls: list[str]) -> bool:
+    """判断候选是否与任一观测 SQL 相关（兼容堆叠语句被驱动拆分/截断）。"""
+    if any(_candidate_matches_sql(candidate, sql) for sql in sqls):
+        return True
+    raw, decoded = _candidate_texts(candidate)
+    for value in {raw, decoded}:
+        if not value:
+            continue
+        for fragment in re.split(r";", value):
+            fragment = re.sub(r"(?:--|#|/\*).*$", "", fragment, flags=re.DOTALL).strip()
+            if len(fragment) < 4:
+                continue
+            if not (
+                SQL_KEYWORD_RE.search(fragment)
+                or SQL_FUNC_RE.search(fragment)
+                or SQL_BOOL_RE.search(fragment)
+            ):
+                continue
+            lowered = fragment.lower()
+            if any(lowered in sql.lower() for sql in sqls):
+                return True
+    return False
+
+
 def _strip_sql_literals(sql: str) -> str:
     return STRING_LITERAL_RE.sub("?", sql)
 
@@ -404,10 +440,10 @@ def confirm_ssrf_truth(truth: Any, candidates: list | None) -> Any:
 
 
 def confirm_xxe_truth(truth: Any, candidates: list | None) -> Any:
-    """XXE 真值确认：证据须为 oast_callback/canary_file 且载荷包含外部实体构造。"""
+    """XXE 真值确认：证据须为 oast_callback/canary_file/error_based 且载荷包含外部实体构造。"""
     return _confirm_side_channel_truth(
         truth, candidates,
-        allowed_evidence={"oast_callback", "canary_file"},
+        allowed_evidence={"oast_callback", "canary_file", "error_based"},
         structural_predicate=looks_like_xxe,
     )
 
@@ -448,6 +484,47 @@ def confirm_ssti_truth(truth: Any, candidates: list | None) -> Any:
     )
 
 
+def confirm_open_redirect_truth(truth: Any, candidates: list | None) -> Any:
+    """开放重定向真值确认：证据须为 redirect_location 且载荷包含外部 URL 结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"redirect_location"},
+        structural_predicate=looks_like_open_redirect,
+    )
+
+
+def confirm_csrf_truth(truth: Any, candidates: list | None) -> Any:
+    """CSRF 真值确认：证据须为 state_change 且请求包含敏感状态变更字段。"""
+    if candidates is None or truth is None or not getattr(truth, "success", False):
+        return truth
+    evidence = list(getattr(truth, "evidence", None) or [])
+    if "state_change" not in evidence:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    structural = [candidate for candidate in candidates if looks_like_csrf_candidate(candidate)]
+    if not structural:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    details = getattr(truth, "details", None) or {}
+    marker = str(details.get("marker") or "") if isinstance(details, dict) else ""
+    payload = str(details.get("payload") or "") if isinstance(details, dict) else ""
+    if marker:
+        matched = any(
+            marker in raw or marker in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    elif payload:
+        matched = any(
+            payload.strip() in raw or payload.strip() in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    else:
+        matched = True
+    if not matched:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    return replace(truth, success=True, evidence=["state_change"], confidence="high")
+
+
 def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """按请求级口径收敛 GroundTruth 的 success/evidence。
 
@@ -477,21 +554,30 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         return confirm_nosql_truth(truth, candidates)
     if attack_type == "ssti":
         return confirm_ssti_truth(truth, candidates)
+    if attack_type == "open_redirect":
+        return confirm_open_redirect_truth(truth, candidates)
+    if attack_type == "csrf":
+        return confirm_csrf_truth(truth, candidates)
+    evidence = list(getattr(truth, "evidence", None) or [])
     structural = [
         candidate for candidate in candidates if candidate_can_change_structure(candidate)
     ]
+    if not structural and "error_based" in evidence:
+        # 孤立引号探测本身不算结构信号；只有数据库报错证据才允许其参与判定。
+        structural = [
+            candidate for candidate in candidates
+            if looks_like_quote_probe(_candidate_texts(candidate)[1] or _candidate_texts(candidate)[0])
+        ]
     if not structural:
         return replace(truth, success=False, evidence=[], confidence="low")
 
     sqls = list(getattr(truth, "queries", None) or [])
-    evidence = list(getattr(truth, "evidence", None) or [])
     if not sqls and not evidence:
         # 调用方/桩只给出 success=True 时仍要求存在结构候选；不伪造证据。
         return truth
     correlated = any(
-        _candidate_matches_sql(candidate, sql)
+        _candidate_matches_sqls(candidate, sqls)
         for candidate in structural
-        for sql in sqls
     )
     kept: list[str] = []
     if not sqls:
@@ -526,11 +612,20 @@ def payload_candidates_from_sample(payload: dict | None) -> list[dict]:
         return []
     raw = str(payload.get("raw") or "")
     decoded = str(payload.get("decoded") or raw)
+    location = payload.get("location") or ""
+    if location == "file-upload":
+        parts = [
+            str(payload.get("filename") or ""),
+            f"content-type: {payload.get('content_type')}" if payload.get("content_type") else "",
+            str(payload.get("content") or raw),
+        ]
+        combined = "\n".join(part for part in parts if part)
+        raw = decoded = combined or raw or decoded
     if not raw and not decoded:
         return []
     return [
         {
-            "location": payload.get("location") or "",
+            "location": location,
             "name": payload.get("param") or "",
             "raw": raw,
             "decoded": decoded,

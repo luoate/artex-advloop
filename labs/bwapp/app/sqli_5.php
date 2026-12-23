@@ -152,8 +152,14 @@ if(isset($_REQUEST["title"]))
     // Includes the NuSOAP library
     require_once("soap/nusoap.php");
 
+    // Propagate the gateway request id so the internal SOAP call is attributed
+    // to the same request in MariaDB general_log.
+    $gtReq = isset($_SERVER["HTTP_X_GT_REQUEST_ID"]) ? rawurlencode($_SERVER["HTTP_X_GT_REQUEST_ID"]) : "";
+    // 容器内 bWAPP 部署在 Web 根目录（/var/www/html），SOAP 端点位于 /ws_soap.php。
+    $soapUrl = "http://localhost/ws_soap.php" . ($gtReq !== "" ? "?gt_req=" . $gtReq : "");
+
     // Creates an instance of the soap_client class
-    $client = new nusoap_client("http://localhost/bWAPP/ws_soap.php");
+    $client = new nusoap_client($soapUrl);
 
     // Calls the SOAP function
     $tickets_stock = $client->call("get_tickets_stock", array("title" => sqli($_REQUEST["title"])));

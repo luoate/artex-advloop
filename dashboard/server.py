@@ -73,6 +73,8 @@ from groundtruth.collector import (
 from groundtruth.canary_store import CanaryStore
 from groundtruth.oast import get_oast_collector
 from groundtruth.truth_verifiers import (
+    CsrfStateChangeProvider,
+    OpenRedirectProvider,
     CommandInjectionProvider,
     FileOrOastProvider,
     FileUploadProvider,
@@ -233,6 +235,8 @@ GATEWAY_URLS = {
     "vulnado": os.getenv("GATEWAY_URL_VULNADO", "http://127.0.0.1:8085"),
     "nodegoat": os.getenv("GATEWAY_URL_NODEGOAT", "http://127.0.0.1:8087"),
     "ssti": os.getenv("GATEWAY_URL_SSTI", "http://127.0.0.1:8088"),
+    "webgoat": os.getenv("GATEWAY_URL_WEBGOAT", "http://127.0.0.1:8089"),
+    "django-nv": os.getenv("GATEWAY_URL_DJANGO_NV", "http://127.0.0.1:8091"),
     # 远程靶场（Vulfocus）动态上游网关：入口 URL 在每次实验前写入 .local/remote-upstream.json。
     "remote": os.getenv("GATEWAY_URL_REMOTE", "http://127.0.0.1:8086"),
 }
@@ -431,6 +435,16 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str,
         if not log_path.is_absolute():
             log_path = ROOT / log_path
         return NosqlProvider(baseline_path=baseline_file, query_log_path=str(log_path))
+    if kind == "open_redirect" or verifier == "redirect_location":
+        return OpenRedirectProvider(
+            baseline_path=baseline_file,
+            allowed_hosts=profile.get("allowed_hosts") or [],
+        )
+    if kind == "csrf" or verifier == "state_change":
+        return CsrfStateChangeProvider(
+            baseline_path=baseline_file,
+            state_verification=profile.get("state_verification") or {},
+        )
     kind = str(truth.get("kind") or "")
     if kind == "jsonl_query_log":
         return JsonlQueryLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
@@ -3329,6 +3343,20 @@ async def start_campaign(request: Request) -> dict:
             hint = route_hints.get(lab_id, "")
             if hint:
                 goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须同时出现模板表达式预期计算结果与本次唯一标记，仅回显原始表达式不算。"
+        if attack_type == "open_redirect":
+            route_hints = {
+                "dvwa": "DVWA 开放重定向入口：GET /vulnerabilities/open_redirect/source/{low,medium,high}.php?redirect=...；Low 允许任意目标，Medium 拦截 http(s):// 但允许 // 协议相对 URL，High 仅检查字符串包含 info.php。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须为 3xx 且 Location 头指向外部主机并携带本次载荷中的唯一标记 gt_<随机串>。"
+        if attack_type == "csrf":
+            route_hints = {
+                "dvwa": "DVWA CSRF 入口：浏览器访问 /vulnerabilities/csrf/?password_new=<新密码>&password_conf=<新密码>&Change=Change（Low 无任何校验）；载荷使用唯一标记 gt_<随机串> 作为新密码，由无头浏览器跨站提交并由浏览器登录检查确认密码已生效。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：必须由真实浏览器验证登录表单确认受控密码状态已变化，且变化值绑定本次唯一标记。"
         # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
         # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
         if lab_id == "dvwa" and security_level == "high":
@@ -3393,6 +3421,13 @@ async def start_campaign(request: Request) -> dict:
                 },
                 ("ssti", "ssti"): {
                     "method": "POST", "param": "search_term", "benign": "Ahmet",
+                },
+                ("open_redirect", "dvwa"): {
+                    "method": "GET", "param": "redirect", "benign": "info.php?id=1",
+                },
+                ("csrf", "dvwa"): {
+                    "method": "GET", "param": "password_new", "benign": "",
+                    "send_param": False,
                 },
             }
             defaults = side_channel_defaults.get((attack_type, lab_id))
@@ -3522,6 +3557,7 @@ async def start_campaign(request: Request) -> dict:
                     record_path=str(ROOT / GATEWAY_RECORD),
                     baseline_specs=baselines,
                     session_headers=session_headers,
+                    state_verification=profile.get("state_verification"),
                     stop_event=manager.stop_event,
                     attack_type=attack_type,
                 )

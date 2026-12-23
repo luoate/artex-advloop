@@ -32,6 +32,12 @@ if($link->connect_error)
    
 }
 
+// Ground-truth attribution: tag this direct mysqli connection so MariaDB
+// general_log entries are associated with the gateway request id.
+if (function_exists('gt_tag_connection')) {
+    gt_tag_connection($link);
+}
+
 // $link->close();
 
 ?>

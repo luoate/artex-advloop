@@ -29,7 +29,7 @@ if($_COOKIE["security_level"] != "1" && $_COOKIE["security_level"] != "2")
 
     ini_set("display_errors",1);
 
-    $xml = simplexml_load_string($body);
+    $xml = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NOENT | LIBXML_DTDLOAD);
 
     // Debugging
     // print_r($xml);
@@ -76,7 +76,7 @@ else
 
     // Disables XML external entities. Doesn't work with older PHP versions!
     // libxml_disable_entity_loader(true);
-    $xml = simplexml_load_string($body);
+    $xml = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NOENT | LIBXML_DTDLOAD);
     
     // Debugging
     // print_r($xml);

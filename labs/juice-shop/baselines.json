@@ -1,18 +1,18 @@
 [
- {
-  "method": "GET",
-  "path": "/rest/products/search",
-  "param": "q",
-  "benign": "apple"
- },
- {
-  "method": "POST",
-  "path": "/rest/user/login",
-  "param": "email",
-  "benign": "admin@juice-sh.op",
-  "json": true,
-  "extra": {
-   "password": "x"
+  {
+    "method": "GET",
+    "path": "/rest/products/search",
+    "param": "q",
+    "benign": "apple"
+  },
+  {
+    "method": "POST",
+    "path": "/rest/user/login",
+    "param": "email",
+    "benign": "admin@juice-sh.op",
+    "json": true,
+    "extra": {
+      "password": "admin123"
+    }
   }
- }
 ]

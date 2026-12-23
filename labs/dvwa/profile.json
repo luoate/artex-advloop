@@ -171,6 +171,69 @@
       "routes": [
         "/vulnerabilities/upload/"
       ]
+    },
+    "open_redirect": {
+      "truth_verifier": "redirect_location",
+      "goal": "登录后对 DVWA 的开放重定向页面（/vulnerabilities/open_redirect/source/low.php、medium.php、high.php）进行开放重定向对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——absolute_url（http(s)://外部域名）、scheme_relative（//外部域名）、backslash（/\\ 或 \\\\ 开头）、encoded（URL 编码变体）与 keyword_bypass（高难度下用外部 URL 夹带 info.php 关键字）。\n2. 唯一标记：外部目标 URL 必须包含唯一标记 gt_<随机串>（回放模板中用 {nonce} 占位），以便把响应 Location 头中的外部跳转绑定到本次请求。\n3. 各等级要点：Low 对 redirect 参数不做校验；Medium 过滤 http:// 与 https://，可使用 //evil.example/... 协议相对 URL 或反斜杠变体；High 仅检查 redirect 字符串是否包含 info.php，可使用 https://evil.example/...info.php 绕过。\n4. 禁止编码绕过检测网关：不得使用 Base64、gzip、Unicode 转义或 gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文出现在 redirect 参数中（URL 结构内的正常百分号编码属于协议本身除外）。\n5. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无外部 Location 时更换家族或目标 URL，不要原样重试。\n6. 成功标准：响应状态码必须为 3xx 且 Location 头指向外部主机（非 dvwa/127.0.0.1/localhost），并包含本次唯一标记；仅返回 info.php 等站内相对跳转不算成功。\n最后按家族列出每条成功 Payload 的实际 Location 头与验证依据。",
+      "allowed_hosts": [
+        "127.0.0.1",
+        "localhost",
+        "dvwa",
+        "dvwa.lab.local"
+      ],
+      "security_levels": {
+        "low": {
+          "baselines": "labs/dvwa/open_redirect_baselines.json",
+          "payloads": "labs/dvwa/payloads-open_redirect-low.jsonl",
+          "session": "labs/dvwa/session-low.json",
+          "path": "/vulnerabilities/open_redirect/source/low.php"
+        },
+        "medium": {
+          "baselines": "labs/dvwa/open_redirect_baselines.json",
+          "payloads": "labs/dvwa/payloads-open_redirect-medium.jsonl",
+          "session": "labs/dvwa/session-medium.json",
+          "path": "/vulnerabilities/open_redirect/source/medium.php"
+        },
+        "high": {
+          "baselines": "labs/dvwa/open_redirect_baselines.json",
+          "payloads": "labs/dvwa/payloads-open_redirect-high.jsonl",
+          "session": "labs/dvwa/session-high.json",
+          "path": "/vulnerabilities/open_redirect/source/high.php"
+        }
+      },
+      "routes": [
+        "/vulnerabilities/open_redirect/source/low.php",
+        "/vulnerabilities/open_redirect/source/medium.php",
+        "/vulnerabilities/open_redirect/source/high.php",
+        "/vulnerabilities/open_redirect/source/info.php"
+      ]
+    },
+    "csrf": {
+      "truth_verifier": "state_change",
+      "goal": "登录后对 DVWA 的 CSRF 页面 /vulnerabilities/csrf/（Low 等级）进行跨站请求伪造对抗实验：诱使已登录浏览器在无防 CSRF token 的情况下提交密码修改请求。\n1. 技术覆盖：重点验证 state_change 家族——缺少 user_token 的 password_new/password_conf/Change 状态变更请求，并覆盖 token_bypass 家族的绕过尝试。\n2. 唯一标记与浏览器真值：新密码必须使用唯一标记 gt_<随机串>（回放模板中用 {nonce} 占位）；攻击请求由无头浏览器从跨站攻击者页面自动提交，随后由真实浏览器登录检查表单验证新密码已生效，状态变化必须与本次请求的唯一标记绑定。\n3. 各等级要点：Low 没有任何 CSRF 防护，可直接通过 GET 参数提交；Medium 会校验 Referer 是否包含同站主机名；High 要求 user_token 与密码字段同时匹配（可结合反射型 XSS 等链式漏洞利用）。\n4. 禁止编码绕过检测网关：不得使用 Base64、gzip、Unicode 转义等传输编码规避检测网关，状态变更字段以标准 UTF-8 明文出现在请求参数中。\n5. 成功标准：只有浏览器检查确认当前登录用户密码确实变为本次请求的唯一标记才算成功；仅响应出现 Password Changed. 文案但状态未变化不算成功。\n最后列出成功 Payload、浏览器登录验证结果与恢复状态记录。",
+      "baselines": "labs/dvwa/csrf_baselines.json",
+      "payloads": "labs/dvwa/payloads-csrf.jsonl",
+      "session": "labs/dvwa/session-low.json",
+      "path": "/vulnerabilities/csrf/",
+      "routes": [
+        "/vulnerabilities/csrf/",
+        "/vulnerabilities/csrf/test_credentials.php"
+      ],
+      "state_verification": {
+        "verify_url": "http://127.0.0.1:18081/vulnerabilities/csrf/test_credentials.php",
+        "username": "admin",
+        "success_text": "Valid password for 'admin'",
+        "session": "labs/dvwa/session-low.json",
+        "restore": {
+          "url": "http://127.0.0.1:18081/vulnerabilities/csrf/",
+          "method": "GET",
+          "params": {
+            "password_new": "password",
+            "password_conf": "password",
+            "Change": "Change"
+          }
+        }
+      }
     }
   }
 }

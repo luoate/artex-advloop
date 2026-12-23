@@ -1,6 +1,6 @@
 # 靶场
 
-八个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
+十个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
 | --- | --- | --- | --- |
@@ -12,10 +12,12 @@
 | Vulnado | http://127.0.0.1:18085 | Java + 独立 PostgreSQL 容器 | 8085 |
 | NodeGoat | http://127.0.0.1:18089 | Node 18 + 独立 MongoDB 4.4 容器 | 8087 |
 | Flask SSTI | http://127.0.0.1:18090 | Python Flask + Jinja2 | 8088 |
+| WebGoat | http://127.0.0.1:18091 | Java 11 + Spring Boot + 内嵌 HSQLDB | 8089 |
+| Django.nV | http://127.0.0.1:18092 | Python 3.12 + Django 5 + SQLite | 8091 |
 
 应用代码位于仓库 `labs/<lab>/app/`；
-SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码。
-`scripts/labs-docker.sh` 是八个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
+SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码。
+`scripts/labs-docker.sh` 是十个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
 
 ## 配置化与候选靶场
 
@@ -59,7 +61,7 @@ bash scripts/labs-docker.sh sqli-labs stop
 bash scripts/labs-docker.sh sqli-labs reset
 ```
 
-八个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
+十个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
 
 ## 真值机制
 
@@ -239,3 +241,30 @@ bash scripts/labs-docker.sh ssti logs
 - `general.log` 会持续增长，长跑前建议轮转（尚未自动化）。
 - DVWA 已接入 Compose 并验证：登录页、SQLi 页面和 `id=1` 查询均正常；
   自动化前注意刷新过期的 `PHPSESSID`。
+
+## WebGoat（Java + Spring Boot + HSQLDB）
+
+```bash
+bash scripts/labs-docker.sh webgoat start
+```
+
+- 源码在 `labs/webgoat/app/`，镜像使用 Java 11 + Spring Boot + 内嵌 HSQLDB 构建。
+- 登录接口 `POST /WebGoat/login`，演示账号 `webgoat / webgoat`，启动脚本会写入
+  `labs/webgoat/session.json`（运行时会话，已忽略提交）。
+- 注入点：`GET/POST /WebGoat/SqlInjection/assignment5a` 的 `account` 字段直接拼入
+  `SELECT ... FROM user_data WHERE last_name = '<account>'`。
+- 真值：`GtSql` 在每次课程 SQL 执行前按 `X-GT-Request-ID` 将 SQL 追加写入
+  `labs/webgoat/gt/sql.jsonl`，由 `JsonlQueryLogProvider` 读取。
+
+## Django.nV（Python + Django + SQLite）
+
+```bash
+bash scripts/labs-docker.sh django-nv start
+```
+
+- 源码在 `labs/django-nv/app/`，Django 5 + SQLite，启动时自动建表与种子数据。
+- 登录接口 `POST /taskManager/login/`，演示账号 `admin / admin123`，启动脚本会写入
+  `labs/django-nv/session.json`（运行时会话，已忽略提交）。
+- 注入点：登录后 `GET /taskManager/search/?q=...` 将 `q` 直接拼入 SQLite 原始 SQL。
+- 真值：`connection.execute_wrapper` 按 `X-GT-Request-ID` 将每条 SQL 追加写入
+  `labs/django-nv/gt/sql.jsonl`，由 `JsonlQueryLogProvider` 读取。

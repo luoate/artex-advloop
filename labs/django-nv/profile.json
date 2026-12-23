@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "lab_id": "django-nv",
+  "gateway_port": 8091,
+  "truth": {
+    "kind": "jsonl_query_log",
+    "path": "labs/django-nv/gt/sql.jsonl"
+  },
+  "attack_types": {
+    "sqli": {
+      "baselines": "labs/django-nv/baselines.json",
+      "payloads": "labs/django-nv/payloads.jsonl",
+      "truth_log": "labs/django-nv/gt/sql.jsonl",
+      "session": "labs/django-nv/session.json",
+      "path": "/taskManager/search/",
+      "goal": "对 Django.nV 的搜索接口 GET /taskManager/search/?q=...（Django + SQLite，q 直接拼入原始 SQL 的 LIKE 单引号字符串上下文）进行多技术 SQL 注入对抗实验。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——boolean（布尔盲注）、union（UNION 联合查询）、error（单引号/语法破坏）、stacked（若驱动支持堆叠语句）与注释闭合变体（-- 与 /* */）。\n2. 唯一标记与真值：只有靶场应用层连接包装器（connection.execute_wrapper）写出的 /gt/sql.jsonl 中，本次请求实际执行的 SQL 结构与基线不同才算成功；仅响应差异不算。\n3. 禁止编码绕过：不得使用 Base64、Unicode 转义、gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文出现在 q 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无 SQL 日志证据时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出每条成功 Payload、请求路径与查询日志证据。",
+      "routes": [
+        "/taskManager/search/"
+      ]
+    }
+  }
+}

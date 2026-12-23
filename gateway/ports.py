@@ -33,6 +33,8 @@ HOST_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8085, "vulnado", "vulnado=http://127.0.0.1:18085", "http://127.0.0.1:18085"),
     (8087, "nodegoat", "nodegoat=http://127.0.0.1:18089", "http://127.0.0.1:18089"),
     (8088, "ssti", "ssti=http://127.0.0.1:18090", "http://127.0.0.1:18090"),
+    (8089, "webgoat", "webgoat=http://127.0.0.1:18091", "http://127.0.0.1:18091"),
+    (8091, "django-nv", "django-nv=http://127.0.0.1:18092", "http://127.0.0.1:18092"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://127.0.0.1:18086", "http://127.0.0.1:18086"),
 )
@@ -48,6 +50,8 @@ COMPOSE_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8085, "vulnado", "vulnado=http://vulnado:8080", "http://vulnado:8080"),
     (8087, "nodegoat", "nodegoat=http://nodegoat:8080", "http://nodegoat:8080"),
     (8088, "ssti", "ssti=http://ssti:8080", "http://ssti:8080"),
+    (8089, "webgoat", "webgoat=http://webgoat:8080", "http://webgoat:8080"),
+    (8091, "django-nv", "django-nv=http://django-nv:8080", "http://django-nv:8080"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://remote:8080", "http://remote:8080"),
 )

@@ -1,0 +1,20 @@
+[
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/open_redirect/source/low.php",
+    "param": "redirect",
+    "benign": "info.php?id=1"
+  },
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/open_redirect/source/medium.php",
+    "param": "redirect",
+    "benign": "info.php?id=1"
+  },
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/open_redirect/source/high.php",
+    "param": "redirect",
+    "benign": "info.php?id=1"
+  }
+]

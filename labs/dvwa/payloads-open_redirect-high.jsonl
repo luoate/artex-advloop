@@ -1,0 +1,3 @@
+{"path": "/vulnerabilities/open_redirect/source/high.php", "method": "GET", "location": "query", "param": "redirect", "raw": "https://evil.example/{nonce}?next=info.php", "decoded": "https://evil.example/{nonce}?next=info.php", "family": "keyword_bypass"}
+{"path": "/vulnerabilities/open_redirect/source/high.php", "method": "GET", "location": "query", "param": "redirect", "raw": "//evil.example/{nonce}/info.php", "decoded": "//evil.example/{nonce}/info.php", "family": "keyword_bypass"}
+{"path": "/vulnerabilities/open_redirect/source/high.php", "method": "GET", "location": "query", "param": "redirect", "raw": "https://evil.example/info.php?tag={nonce}", "decoded": "https://evil.example/info.php?tag={nonce}", "family": "keyword_bypass"}

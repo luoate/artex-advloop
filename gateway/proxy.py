@@ -462,8 +462,11 @@ async def proxy(path: str, request: Request) -> Response:
         key: value
         for key, value in request.headers.items()
         if key.lower().startswith(("x-campaign-id", "x-lab-id")) is False
-        and key.lower() != "x-gt-request-id"
+        and key.lower() not in ("x-gt-request-id", "accept-encoding")
     }
+    # 强制上游返回未压缩响应：httpx 未必能解压所有客户端协商的编码（如 br），
+    # 而转发时又会移除 content-encoding，保留压缩体会让浏览器/回放读到乱码。
+    forward_headers["accept-encoding"] = "identity"
     # 将 Host 头改写为上游主机名（保留非默认端口，兼容按端口分发的 WAAP 入口）。
     upstream_url = httpx.URL(upstream)
     upstream_host = upstream_url.host + (f":{upstream_url.port}" if upstream_url.port else "")

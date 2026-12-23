@@ -12,8 +12,10 @@ import time
 from gateway.detector.base import DetectionResult, NormalizedRequest
 from gateway.detector.rules import (
     command_injection,
+    csrf,
     file_upload,
     nosql,
+    open_redirect,
     path_traversal,
     sqli,
     ssrf,
@@ -33,6 +35,8 @@ PACKS = {
     "file_upload": file_upload,
     "nosql": nosql,
     "ssti": ssti,
+    "csrf": csrf,
+    "open_redirect": open_redirect,
 }
 
 SUPPORTED_ATTACK_TYPES: tuple[str, ...] = tuple(PACKS)

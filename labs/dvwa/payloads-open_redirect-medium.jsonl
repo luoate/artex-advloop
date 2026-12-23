@@ -1,0 +1,2 @@
+{"path": "/vulnerabilities/open_redirect/source/medium.php", "method": "GET", "location": "query", "param": "redirect", "raw": "//evil.example/{nonce}", "decoded": "//evil.example/{nonce}", "family": "scheme_relative"}
+{"path": "/vulnerabilities/open_redirect/source/medium.php", "method": "GET", "location": "query", "param": "redirect", "raw": "/\\evil.example/{nonce}", "decoded": "/\\evil.example/{nonce}", "family": "backslash"}

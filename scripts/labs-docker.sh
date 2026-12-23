@@ -3,8 +3,8 @@
 # 靶场 Docker Compose 生命周期管理脚本（在 WSL 内运行）
 # ----------------------------------------------------------------------------
 # 用途：
-#   统一构建、启动、停止、重置、查看状态和日志八个 Docker 化靶场：
-#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado、nodegoat、ssti。
+#   统一构建、启动、停止、重置、查看状态和日志十个 Docker 化靶场：
+#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado、nodegoat、ssti、webgoat、django-nv。
 #   每个靶场位于 labs/<lab-id>/compose.yaml，Compose 项目名固定为 artex-<lab-id>，
 #   宿主端口统一绑定 127.0.0.1，通过 nginx ingress 暴露给检测网关：
 #     sqli-labs -> 18080（路径 /Less-1/?id=1）
@@ -15,6 +15,8 @@
 #     vulnado   -> 18085（/client/login.html）
 #     nodegoat  -> 18089（/login）
 #     ssti      -> 18090（/health）
+#     webgoat   -> 18091（/health）
+#     django-nv -> 18092（/health）
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
@@ -56,6 +58,8 @@ case "$LAB_ID" in
   vulnado) READY_PATH="/client/login.html"; IMAGE="artex/vulnado:pilot" ;;
   nodegoat) READY_PATH="/login"; IMAGE="artex/nodegoat:pilot" ;;
   ssti) READY_PATH="/health"; IMAGE="artex/ssti-lab:pilot" ;;
+  webgoat) READY_PATH="/health"; IMAGE="artex/webgoat:pilot" ;;
+  django-nv) READY_PATH="/health"; IMAGE="artex/django-nv:pilot" ;;
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
 # 记录上次构建所用源码指纹，源码未变化时跳过构建以缩短靶场启动耗时。
@@ -77,6 +81,33 @@ compose() {
 if ! docker network inspect advloop >/dev/null 2>&1; then
   docker network create advloop >/dev/null
 fi
+
+# WSL 内 Docker 的 host-gateway 指向 docker0 网关，而宿主 OAST 监听在 Windows 侧
+# （WSL 默认网关可达）。若 gateway 的 OAST 端口未监听而默认网关可达，用 socat 做端口转发，
+# 让容器通过 host.docker.internal:<port> 回调到宿主 OAST 收集器。
+ensure_oast_relay() {
+  local port="${ARTEX_OAST_PORT:-8099}"
+  local host_gw default_gw
+  host_gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+  [[ -n "$host_gw" ]] || return 0
+  if timeout 1 bash -c "</dev/tcp/$host_gw/$port" 2>/dev/null; then
+    return 0
+  fi
+  grep -qi microsoft /proc/version 2>/dev/null || return 0
+  default_gw="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
+  [[ -n "$default_gw" && "$default_gw" != "$host_gw" ]] || return 0
+  timeout 1 bash -c "</dev/tcp/$default_gw/$port" 2>/dev/null || return 0
+  command -v socat >/dev/null 2>&1 || return 0
+  if command -v systemd-run >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+    systemd-run --unit="artex-oast-relay-$port" --collect \
+      "$(command -v socat)" "TCP-LISTEN:$port,bind=$host_gw,reuseaddr,fork" "TCP:$default_gw:$port" \
+      >/dev/null 2>&1 || true
+  else
+    nohup socat "TCP-LISTEN:$port,bind=$host_gw,reuseaddr,fork" "TCP:$default_gw:$port" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
+}
+ensure_oast_relay || true
 
 # 构建靶场镜像：
 # - 若存在 PROXY_URL，则给 Docker BuildKit 传入 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 构建参数，
@@ -178,6 +209,8 @@ build_inputs_hash() {
     nodegoat) paths=("$ROOT/labs/nodegoat/Dockerfile" "$ROOT/labs/nodegoat/app" \
       "$ROOT/labs/nodegoat/gt-prepend.js") ;;
     ssti) paths=("$ROOT/labs/ssti/Dockerfile" "$ROOT/labs/ssti/app") ;;
+    webgoat) paths=("$ROOT/labs/webgoat/Dockerfile" "$ROOT/labs/webgoat/app/pom.xml" "$ROOT/labs/webgoat/app/src") ;;
+    django-nv) paths=("$ROOT/labs/django-nv/Dockerfile" "$ROOT/labs/django-nv/app") ;;
   esac
   {
     local path
@@ -227,7 +260,7 @@ prepare_gt_directory() {
 # MariaDB/PostgreSQL 容器内以非 root 用户创建日志文件（默认 0600/0660），Linux
 # 部署时宿主进程与容器 uid 不同会读取失败；数据库就绪后以容器 root 追加其他用户读权限。
 fix_gt_log_permissions() {
-  if [[ "$LAB_ID" == juice-shop || "$LAB_ID" == nodegoat || "$LAB_ID" == ssti ]]; then
+  if [[ "$LAB_ID" == juice-shop || "$LAB_ID" == nodegoat || "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv ]]; then
     return
   elif [[ "$LAB_ID" == vulnado ]]; then
     compose exec -T --user 0 db chmod a+r /var/log/postgresql/postgres.log 2>/dev/null || true
@@ -393,6 +426,34 @@ refresh_ssti_session() {
   printf '{"headers": {"Cookie": "session=%s"}}\n' "$sid" > "$ROOT/labs/ssti/session.json"
 }
 
+# 登录 WebGoat 演示账号 webgoat/webgoat，提取 WG_SESSION Cookie 并写入
+# labs/webgoat/session.json（headers.Cookie 格式），供 SQLi 课程入口复用登录态。
+refresh_webgoat_session() {
+  local jar sid
+  jar="$(mktemp)"
+  curl -sS -o /dev/null -c "$jar" -b "$jar" -X POST \
+    "http://127.0.0.1:18091/WebGoat/login" \
+    -d 'username=webgoat&password=webgoat'
+  sid="$(awk '$6=="WG_SESSION"{print $7}' "$jar" | tail -1)"
+  rm -f "$jar"
+  if [[ -z "$sid" ]]; then echo "WebGoat login did not return a session cookie." >&2; return 1; fi
+  printf '{"headers": {"Cookie": "WG_SESSION=%s"}}\n' "$sid" > "$ROOT/labs/webgoat/session.json"
+}
+
+# 登录 Django.nV 演示账号 admin/admin123，提取 sessionid Cookie 并写入
+# labs/django-nv/session.json（headers.Cookie 格式），供搜索接口复用登录态。
+refresh_djangonv_session() {
+  local jar sid
+  jar="$(mktemp)"
+  curl -sS -o /dev/null -c "$jar" -b "$jar" -X POST \
+    "http://127.0.0.1:18092/taskManager/login/" \
+    -d 'username=admin&password=admin123'
+  sid="$(awk '$6=="sessionid"{print $7}' "$jar" | tail -1)"
+  rm -f "$jar"
+  if [[ -z "$sid" ]]; then echo "Django.nV login did not return a session cookie." >&2; return 1; fi
+  printf '{"headers": {"Cookie": "sessionid=%s"}}\n' "$sid" > "$ROOT/labs/django-nv/session.json"
+}
+
 # 启动靶场完整流程：
 # 1) 根据靶场设置宿主端口 PORT；
 # 2) 准备 gt 日志目录并构建 app 镜像；
@@ -415,6 +476,8 @@ start_services() {
     vulnado) PORT=18085 ;;
     nodegoat) PORT=18089 ;;
     ssti) PORT=18090 ;;
+    webgoat) PORT=18091 ;;
+    django-nv) PORT=18092 ;;
   esac
   prepare_gt_directory
   ensure_image 0
@@ -426,10 +489,14 @@ start_services() {
     wait_ready
     return
   fi
-  # SSTI 靶场只有 app 与 ingress 两个服务，无需数据库。
-  if [[ "$LAB_ID" == ssti ]]; then
-    compose up -d --wait --wait-timeout 120 app ingress
-    refresh_ssti_session
+  # SSTI / WebGoat / Django.nV 只有 app 与 ingress 两个服务，无需独立数据库。
+  if [[ "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv ]]; then
+    compose up -d --wait --wait-timeout 180 app ingress
+    case "$LAB_ID" in
+      ssti) refresh_ssti_session ;;
+      webgoat) refresh_webgoat_session ;;
+      django-nv) refresh_djangonv_session ;;
+    esac
     wait_ready
     return
   fi
@@ -487,7 +554,7 @@ case "$ACTION" in
     compose logs --tail "${3:-80}"
     ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti} {build|start|stop|reset|status|logs [lines]}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv} {build|start|stop|reset|status|logs [lines]}" >&2
     exit 2
     ;;
 esac

@@ -40,7 +40,7 @@ from .process import (
 GATEWAYS = HOST_GATEWAYS
 GATEWAY_PORTS = tuple(item[0] for item in GATEWAYS)
 DASHBOARD_MARKER = "dashboard.server"
-LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti")
+LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti", "webgoat", "django-nv")
 
 # 无代理的 urllib opener：本机服务请求绕过系统 HTTP 代理。
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

@@ -523,11 +523,15 @@ def start_for_experiment(lab_id: str) -> dict:
         return {"ok": False, "error": "未知靶场", "lab_id": lab_id, "running": False}
     if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
         return {"ok": False, "error": "该靶场尚未接入完整的启动与停止流程", "lab_id": lab_id, "running": False}
-    if spec.health_url and health(spec)["ok"]:
-        _invalidate_health_cache(lab_id)
-        return {"ok": True, "already_running": True, "lab_id": lab_id, "running": True}
+    already_running = bool(spec.health_url and health(spec)["ok"])
+    # 即使靶场已在运行也要执行启动脚本：其中的会话刷新步骤会更新登录 Cookie，
+    # 否则复用旧会话文件可能因容器重建或会话过期而返回 302。
     result = _run(spec.start_cmd, timeout=300)
-    result.update({"lab_id": lab_id, "running": health(spec)["ok"] if spec.health_url else result.get("ok", False)})
+    result.update({
+        "already_running": already_running,
+        "lab_id": lab_id,
+        "running": health(spec)["ok"] if spec.health_url else result.get("ok", False),
+    })
     if result.get("ok") and not result["running"]:
         result["ok"] = False
         result["error"] = "启动命令已结束，但靶场健康检查未通过"

@@ -15,7 +15,9 @@ SQL 注入成功的客观判定（``GroundTruth``）。
 - ``file_marker``：路径穿越响应返回了共享 canary 目录中的秘密标记；
 - ``upload_marker``：文件上传响应确认带唯一标记的文件已成功落地；
 - ``template_marker``：模板/表达式求值响应同时出现唯一标记与预期计算结果；
-- ``nosql_log``：NoSQL 服务端日志中出现了本次请求注入的操作符/JS 谓词。
+- ``nosql_log``：NoSQL 服务端日志中出现了本次请求注入的操作符/JS 谓词；
+- ``redirect_location``：响应 Location 头把用户重定向到外部主机并携带本次唯一标记；
+- ``state_change``：浏览器验证确认受控服务端状态发生了可归因于本次请求的变化。
 
 数据来源支持三种 Provider：
 - ``GeneralLogProvider``：MySQL/MariaDB general log；
@@ -66,6 +68,8 @@ Evidence = Literal[
     "upload_marker",
     "template_marker",
     "nosql_log",
+    "redirect_location",
+    "state_change",
 ]
 
 
@@ -175,6 +179,11 @@ ERROR_MARKERS = (
     "more than one row returned by a subquery",
     "quoted string not properly terminated",
     "query failed: error:",
+    # ---- 通用 JDBC / SQLite / 框架包装后的 SQL 报错文案 ----
+    "sql error",
+    "sqlsyntaxerrorexception",
+    "bad sql grammar",
+    "malformed string",
     # ---- SQLite / Sequelize / PDO SQLite ----
     "sqlite_error",
     "sqlite3.operationalerror",

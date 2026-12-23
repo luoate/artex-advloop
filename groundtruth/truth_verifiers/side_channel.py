@@ -364,6 +364,29 @@ class XxeProvider(_SideChannelProvider):
                             },
                         )
                         return confirm_truth(truth, candidates)
+        if text:
+            lowered = text.lower()
+            if any(marker in lowered for marker in (
+                "failed to load external entity",
+                "unable to load external entity",
+            )):
+                baseline = self._baselines.get(key or "", "")
+                if "load external entity" not in baseline.lower():
+                    for value, name in xxe_candidates:
+                        truth = GroundTruth(
+                            request_id=request_id,
+                            success=True,
+                            evidence=["error_based"],
+                            confidence="high",
+                            attack_type=self.attack_type,
+                            details={
+                                "payload": value,
+                                "marker": tokens[0] if tokens else "",
+                                "param": name,
+                                "artifact": "libxml_external_entity_error",
+                            },
+                        )
+                        return confirm_truth(truth, candidates)
         return GroundTruth(
             request_id=request_id, success=False, evidence=[], confidence="low",
             attack_type=self.attack_type, details={"reason": "no_callback_or_canary"},

@@ -6,13 +6,24 @@ import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 import java.util.ArrayList;
 import java.util.List;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.*;
 
 
 public class LinkLister {
   public static List<String> getLinks(String url) throws IOException {
     List<String> result = new ArrayList<String>();
+    if (url.startsWith("file:")) {
+      try (BufferedReader reader = new BufferedReader(new InputStreamReader(new URL(url).openStream()))) {
+        String line;
+        while ((line = reader.readLine()) != null) {
+          result.add(line);
+        }
+      }
+      return result;
+    }
     Document doc = Jsoup.connect(url).get();
     Elements links = doc.select("a");
     for (Element link : links) {

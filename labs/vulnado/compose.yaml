@@ -120,6 +120,8 @@ services:
         # 因此为后端服务提供专属别名供 ingress 内部转发使用。
         aliases:
           - vulnado-app
+      # 非 internal 网络提供宿主网关路由，供 SSRF/OAST 回调与元数据探测出站。
+      host-ingress: {}
 
   # 入口反向代理：仅绑定宿主回环 127.0.0.1:18085，转发到 vulnado-app:8080。
   vulnado-ingress:

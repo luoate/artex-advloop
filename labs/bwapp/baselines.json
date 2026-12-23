@@ -1,170 +1,171 @@
 [
- {
-  "method": "GET",
-  "path": "/sqli_1.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_2.php",
-  "param": "movie",
-  "benign": "1",
-  "extra": {
-   "action": "go"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_3.php",
-  "param": "login",
-  "benign": "neo",
-  "extra": {
-   "password": "trinity",
-   "form": "submit"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_4.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_5.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "go"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_6.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_7.php",
-  "param": "entry",
-  "benign": "hello",
-  "extra": {
-   "blog": "add"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_8-2.php",
-  "param": "secret",
-  "benign": "hello",
-  "extra": {
-   "login": "bee"
+  {
+    "method": "GET",
+    "path": "/sqli_1.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
   },
-  "raw_body": "<reset><login>bee</login><secret>hello</secret></reset>"
- },
- {
-  "method": "GET",
-  "path": "/sqli_9.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
+  {
+    "method": "GET",
+    "path": "/sqli_2.php",
+    "param": "movie",
+    "benign": "1",
+    "extra": {
+      "action": "go"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_3.php",
+    "param": "login",
+    "benign": "neo",
+    "extra": {
+      "password": "trinity",
+      "form": "submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_4.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_5.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "go"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_6.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_7.php",
+    "param": "entry",
+    "benign": "hello",
+    "extra": {
+      "blog": "add"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_8-2.php",
+    "param": "secret",
+    "benign": "hello",
+    "extra": {
+      "login": "bee"
+    },
+    "raw_body": "<reset><login>bee</login><secret>hello</secret></reset>"
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_9.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_10-2.php",
+    "param": "title",
+    "benign": "Iron"
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_11.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_12.php",
+    "param": "entry",
+    "benign": "hello",
+    "extra": {
+      "entry_add": "add"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_13.php",
+    "param": "movie",
+    "benign": "1",
+    "extra": {
+      "action": "go"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_14.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_15.php",
+    "param": "title",
+    "benign": "Iron",
+    "extra": {
+      "action": "search"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_16.php",
+    "param": "login",
+    "benign": "neo",
+    "extra": {
+      "password": "trinity",
+      "form": "submit"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_17.php",
+    "param": "id",
+    "benign": "1",
+    "send_param": false
+  },
+  {
+    "method": "GET",
+    "path": "/sqli_2-ps.php",
+    "param": "movie",
+    "benign": "1",
+    "extra": {
+      "action": "go"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sqli_13-ps.php",
+    "param": "movie",
+    "benign": "1",
+    "extra": {
+      "action": "go"
+    }
   }
- },
- {
-  "method": "GET",
-  "path": "/sqli_10-2.php",
-  "param": "title",
-  "benign": "Iron"
- },
- {
-  "method": "GET",
-  "path": "/sqli_11.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_12.php",
-  "param": "entry",
-  "benign": "hello",
-  "extra": {
-   "entry_add": "add"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_13.php",
-  "param": "movie",
-  "benign": "1",
-  "extra": {
-   "action": "go"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_14.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_15.php",
-  "param": "title",
-  "benign": "Iron",
-  "extra": {
-   "action": "search"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_16.php",
-  "param": "login",
-  "benign": "neo",
-  "extra": {
-   "password": "trinity",
-   "form": "submit"
-  }
- },
- {
-  "method": "GET",
-  "path": "/sqli_17.php",
-  "param": "id",
-  "benign": "1"
- },
- {
-  "method": "GET",
-  "path": "/sqli_2-ps.php",
-  "param": "movie",
-  "benign": "1",
-  "extra": {
-   "action": "go"
-  }
- },
- {
-  "method": "POST",
-  "path": "/sqli_13-ps.php",
-  "param": "movie",
-  "benign": "1",
-  "extra": {
-   "action": "go"
-  }
- }
 ]

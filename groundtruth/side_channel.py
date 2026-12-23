@@ -163,3 +163,89 @@ def looks_like_ssti(value: str) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
     return bool(_SSTI_TEMPLATE_RE.search(value))
+
+
+_REDIRECT_ABSOLUTE_RE = re.compile(r"(?i)^https?://[^/\s?#]+")
+_REDIRECT_SCHEME_RELATIVE_RE = re.compile(r"^(?://|\\\\|/\\|\\/)[^/\\\s]+")
+_REDIRECT_ENCODED_RE = re.compile(r"(?i)^(?:https?%3a%2f%2f|%2f%2f|%5c%5c|%2f%5c|%5c%2f)")
+_REDIRECT_LOCAL_HOSTS = {
+    "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]",
+}
+
+
+def looks_like_open_redirect(value: str) -> bool:
+    """判断参数值是否具备开放重定向目标 URL 的结构。"""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    if _REDIRECT_ENCODED_RE.search(text):
+        return True
+    if _REDIRECT_SCHEME_RELATIVE_RE.match(text):
+        return True
+    match = _REDIRECT_ABSOLUTE_RE.match(text)
+    if match:
+        return True
+    return False
+
+
+_CSRF_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)^(?:password_new|new_password|pass_new|password_conf|password_confirm|"
+    r"confirm_password|password2|new_email|email_new|role|is_admin|isadmin|"
+    r"user_role|transfer_to|recipient|amount|balance|delete|remove|activate|"
+    r"deactivate|change_password|update_password)$"
+)
+_CSRF_TOKEN_PARAM_RE = re.compile(
+    r"(?i)^(?:user_token|csrf_token|csrftoken|csrfmiddlewaretoken|_token|_csrf|"
+    r"xsrf_token|xsrf-token|x-xsrf-token|authenticity_token|"
+    r"__requestverificationtoken)$"
+)
+_CSRF_TOKEN_HEADER_RE = re.compile(
+    r"(?i)^(?:x-csrf-token|x-xsrf-token|user-token|x-user-token|x-csrftoken)$"
+)
+_CSRF_VALUE_OK_RE = re.compile(r"^[\w.@+\-]{1,128}$")
+
+
+def _csrf_candidate_parts(candidate) -> tuple[str, str, str]:
+    if isinstance(candidate, dict):
+        name = str(candidate.get("name") or candidate.get("param") or "")
+        raw = str(candidate.get("raw") or "")
+        decoded = str(candidate.get("decoded") or "")
+    else:
+        name = str(getattr(candidate, "name", "") or "")
+        raw = str(getattr(candidate, "raw", "") or "")
+        decoded = str(getattr(candidate, "decoded", "") or "")
+    return name, raw, decoded
+
+
+def looks_like_csrf_candidate(candidate) -> bool:
+    """判断候选是否为缺少 CSRF token 的敏感状态变更字段。"""
+    name, raw, decoded = _csrf_candidate_parts(candidate)
+    value = (decoded or raw).strip()
+    if not name or not value or len(value) > 256:
+        return False
+    if _CSRF_TOKEN_PARAM_RE.match(name):
+        return False
+    if not _CSRF_SENSITIVE_PARAM_RE.match(name):
+        return False
+    return bool(value)
+
+
+def looks_like_csrf(value: str) -> bool:
+    """判断文本是否包含常见 CSRF 状态变更字段形式（用于通用结构判断）。"""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    lowered = value.lower()
+    if any(token in lowered for token in (
+        "password_new=", "password_conf=", "confirm_password=", "user_token=",
+        "<form", "csrf",
+    )):
+        return True
+    return bool(_CSRF_SENSITIVE_PARAM_RE.match(value.strip()))
+
+
+def candidate_has_csrf_token(candidate) -> bool:
+    """判断候选是否为非空防 CSRF token 参数。"""
+    name, raw, decoded = _csrf_candidate_parts(candidate)
+    return bool(_CSRF_TOKEN_PARAM_RE.match(name) and (decoded or raw).strip())

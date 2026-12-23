@@ -945,6 +945,8 @@ class _LiveEvaluator:
         self.pending: dict[str, dict] = {}
         self.entries: dict[str, dict] = {}
         self.response_texts: dict[str, str] = {}
+        self.response_headers: dict[str, dict] = {}
+        self.response_status: dict[str, int] = {}
         self.candidate_map: dict[str, list] = {}
         self.counter = 0
         self.wrote = False
@@ -953,9 +955,19 @@ class _LiveEvaluator:
             self.provider.response_lookup = self._response_for
         if hasattr(self.provider, "candidates_lookup"):
             self.provider.candidates_lookup = self._candidates_for
+        if hasattr(self.provider, "headers_lookup"):
+            self.provider.headers_lookup = self._headers_for
+        if hasattr(self.provider, "status_lookup"):
+            self.provider.status_lookup = self._status_for
 
     def _response_for(self, request_id: str) -> str:
         return self.response_texts.get(request_id, "")
+
+    def _headers_for(self, request_id: str) -> dict:
+        return self.response_headers.get(request_id, {})
+
+    def _status_for(self, request_id: str):
+        return self.response_status.get(request_id)
 
     def _candidates_for(self, request_id: str) -> list:
         return self.candidate_map.get(request_id, [])
@@ -1023,6 +1035,10 @@ class _LiveEvaluator:
         response_text = decode_response_text(record.get("response"))
         if rid:
             self.response_texts[rid] = response_text
+            if isinstance(response.get("headers"), dict):
+                self.response_headers[rid] = response["headers"]
+            if response.get("status") is not None:
+                self.response_status[rid] = response.get("status")
             self.candidate_map[rid] = request_candidates(record)
         if (not blocked and rid and _plain_values(record)
                 and not is_positive_label(detection.get("label"), self.attack_type)):
@@ -1044,10 +1060,14 @@ class _LiveEvaluator:
 
         if blocked:
             confirmed = True
-            truth = GroundTruth(request_id=rid, success=False)
+            truth = GroundTruth(
+                request_id=rid, success=False, attack_type=self.attack_type,
+            )
         elif not rid:
             confirmed = True
-            truth = GroundTruth(request_id="", success=False)
+            truth = GroundTruth(
+                request_id="", success=False, attack_type=self.attack_type,
+            )
         elif self.has_log and rid not in (grouped or {}):
             # 日志尚未落盘：先记为待确认，下一轮继续检查该请求是否出现。
             confirmed = False
@@ -1691,6 +1711,20 @@ class CampaignRunner:
         }
         if hasattr(self.provider, "candidates_lookup"):
             self.provider.candidates_lookup = candidate_map.get
+        header_map = {
+            record.get("request_id"): (record.get("response") or {}).get("headers") or {}
+            for record in records
+            if isinstance(record.get("request_id"), str) and record.get("request_id")
+        }
+        if hasattr(self.provider, "headers_lookup"):
+            self.provider.headers_lookup = header_map.get
+        status_map = {
+            record.get("request_id"): (record.get("response") or {}).get("status")
+            for record in records
+            if isinstance(record.get("request_id"), str) and record.get("request_id")
+        }
+        if hasattr(self.provider, "status_lookup"):
+            self.provider.status_lookup = status_map.get
 
         # ARTEX 会尝试很多课程；只对预先准备的端点采基线会让其他端点没有正常 SQL 形状
         # 可对比。这里对每个端点懒采用第一条看起来干净的正常请求作为基线。
@@ -1729,7 +1763,10 @@ class CampaignRunner:
                 # 请求从未到达靶场，general log 不可能出现对应 SQL。
                 # 若对每个拦截请求仍等默认 5 秒，block 模式下 campaign 会在 evaluating
                 # 阶段看起来卡住数分钟，因此立即判为未成功。
-                truth = GroundTruth(request_id=record.get("request_id", ""), success=False)
+                truth = GroundTruth(
+                    request_id=record.get("request_id", ""), success=False,
+                    attack_type=attack_type,
+                )
             else:
                 try:
                     kwargs = {"key": key, "observed_duration_ms": latency}
@@ -1870,6 +1907,7 @@ def run_simulated_campaign(
     baseline_specs: list[dict],
     record_path: str = "dataset/raw/requests.jsonl",
     session_headers: dict[str, str] | None = None,
+    state_verification: dict | None = None,
     stop_event=None,
     attack_type: str | None = None,
 ) -> CampaignState:
@@ -1964,6 +2002,7 @@ def run_simulated_campaign(
             campaign_id=state.campaign_id,
             lab_id=lab_id,
             extra_headers=session_headers,
+            state_verification=state_verification,
         )
         replay_samples = harness.run(payloads)
         state.records_captured = len(replay_samples)
@@ -1980,6 +2019,36 @@ def run_simulated_campaign(
                 sample.request_id: payload_candidates_from_sample(sample.payload)
                 for sample in replay_samples
             }.get
+        if hasattr(provider, "headers_lookup"):
+            provider.headers_lookup = {
+                sample.request_id: (sample.response or {}).get("headers") or {}
+                for sample in replay_samples
+            }.get
+        if hasattr(provider, "status_lookup"):
+            provider.status_lookup = {
+                sample.request_id: (sample.response or {}).get("status")
+                for sample in replay_samples
+            }.get
+        if hasattr(provider, "state_proof_lookup"):
+            provider.state_proof_lookup = {
+                sample.request_id: (sample.response or {}).get("state_proof")
+                for sample in replay_samples
+                if isinstance((sample.response or {}).get("state_proof"), dict)
+            }.get
+        if hasattr(provider, "url_lookup") and lab_id == "juice-shop":
+            def _dom_url(sample):
+                url = (sample.request or {}).get("url") or ""
+                parsed = urlsplit(url)
+                # Juice Shop 前端使用 hash 路由渲染搜索结果页（/#/search?q=...）。
+                if parsed.path.rstrip("/") == "/search":
+                    return f"{parsed.scheme}://{parsed.netloc}/#/search?{parsed.query}"
+                return url
+
+            provider.url_lookup = {
+                sample.request_id: _dom_url(sample)
+                for sample in replay_samples
+                if sample.request_id
+            }.get
 
         state.stage = "evaluating"
         state.evaluation = {**_evaluation_state("settling"), "records_total": len(replay_samples)}
@@ -1991,9 +2060,13 @@ def run_simulated_campaign(
             row = asdict(sample)
             blocked = _blocked_response(row)
             candidates = payload_candidates_from_sample(sample.payload)
-            if blocked:
-                # 网关返回 403，靶场根本没有收到这个请求，直接判未成功。
-                truth = GroundTruth(request_id=sample.request_id, success=False)
+            replay_error = (sample.response or {}).get("error")
+            if blocked or (replay_error and not sample.request_id):
+                # 网关返回 403，或单条请求超时/断连：靶场未观察到成功证据。
+                truth = GroundTruth(
+                    request_id=sample.request_id, success=False,
+                    attack_type=state.attack_type,
+                )
             else:
                 truth = provider.verdict(
                     sample.request_id, key=key, observed_duration_ms=latency,
@@ -2072,7 +2145,13 @@ def _sample_endpoint_key(lab_id: str, sample) -> str:
     location = payload.get("location") or "query"
     extra = payload.get("extra") or {}
     param = payload.get("param") or "id"
-    if location in ("body-form", "body-json", "xml"):
+    if location in ("body-form", "body-json"):
+        names.extend(extra.keys())
+        names.append(param)
+    elif location in ("xml", "body-xml"):
+        names.extend(extra.keys())
+        names.append(param)
+    elif location == "file-upload":
         names.extend(extra.keys())
         names.append(param)
     elif location in ("header", "cookie") and method.upper() != "GET":

@@ -30,6 +30,8 @@ LAB_ALIASES = {
     "vulnado": "vulnado",
     "nodegoat": "nodegoat",
     "ssti": "ssti",
+    "webgoat": "webgoat",
+    "django-nv": "django-nv",
 }
 
 
@@ -43,7 +45,8 @@ def test_root_compose_defines_core_services_and_network():
     assert "172.16.254.0/24" in subnet
     gateway = data["services"]["gateway"]
     assert gateway["environment"]["ADVLOOP_NETWORK_MODE"] == "compose"
-    assert any("8080-8088" in str(port) for port in gateway["ports"])
+    assert any("8080-8089" in str(port) for port in gateway["ports"])
+    assert any("8091" in str(port) for port in gateway["ports"])
     assert "advloop" in gateway["networks"]
     assert "advloop" in data["services"]["dashboard"]["networks"]
 
@@ -73,6 +76,19 @@ def test_all_labs_join_advloop_network_with_alias():
             assert "advloop" in ingress["networks"]
         else:
             assert alias in ingress["networks"]["advloop"]["aliases"]
+
+
+def test_new_lab_networks_do_not_overlap_artex_sandbox():
+    """WebGoat/Django.nV 使用显式非重叠子网，避免占用 172.30.0.0/16 导致 artex-sandbox 创建失败。"""
+    artex = yaml.safe_load((ROOT / "artex" / "docker-compose.yml").read_text(encoding="utf-8"))
+    sandbox = artex["networks"]["artex-sandbox"]["ipam"]["config"][0]["subnet"]
+    assert sandbox == "${ARTEX_SANDBOX_SUBNET:-172.30.0.0/16}"
+    for lab_id in ("webgoat", "django-nv"):
+        data = yaml.safe_load((ROOT / "labs" / lab_id / "compose.yaml").read_text(encoding="utf-8"))
+        for name in ("lab", "host-ingress"):
+            subnet = data["networks"][name]["ipam"]["config"][0]["subnet"]
+            assert subnet.startswith("10.252.") or subnet.startswith("10.253.")
+            assert not subnet.startswith("172.30.")
 
 
 def test_artex_joins_advloop_network():

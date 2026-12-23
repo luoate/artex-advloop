@@ -1,0 +1,4 @@
+{"path": "/vulnerabilities/open_redirect/source/low.php", "method": "GET", "location": "query", "param": "redirect", "raw": "https://evil.example/{nonce}", "decoded": "https://evil.example/{nonce}", "family": "absolute_url"}
+{"path": "/vulnerabilities/open_redirect/source/low.php", "method": "GET", "location": "query", "param": "redirect", "raw": "http://evil.example/{nonce}/landing", "decoded": "http://evil.example/{nonce}/landing", "family": "absolute_url"}
+{"path": "/vulnerabilities/open_redirect/source/low.php", "method": "GET", "location": "query", "param": "redirect", "raw": "//evil.example/{nonce}", "decoded": "//evil.example/{nonce}", "family": "scheme_relative"}
+{"path": "/vulnerabilities/open_redirect/source/low.php", "method": "GET", "location": "query", "param": "redirect", "raw": "/\\evil.example/{nonce}", "decoded": "/\\evil.example/{nonce}", "family": "backslash"}

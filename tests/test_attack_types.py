@@ -35,7 +35,7 @@ from loop import archive, automation, migrate_attack_types
 
 def test_attack_type_registry_exposes_metadata_and_labels():
     assert DEFAULT_ATTACK_TYPE == "sqli"
-    assert len(attack_type_ids()) == 10
+    assert len(attack_type_ids()) == 11
     assert "sqli" in attack_type_ids() and "xss" in attack_type_ids()
     assert labels_for("xss") == ("benign", "xss")
     assert is_positive_label("xss", "xss")
@@ -67,7 +67,7 @@ def test_shipped_lab_manifests_and_catalog_are_valid():
     manifests = labs.load_manifests()
     assert set(manifests) == {
         "sqli-labs", "dvna", "juice-shop", "bwapp", "vulnado", "dvwa",
-        "nodegoat", "ssti",
+        "nodegoat", "ssti", "webgoat", "django-nv",
     }
     for lab_id, manifest in manifests.items():
         assert manifest["schema_version"] == 1
@@ -90,6 +90,7 @@ def test_shipped_lab_manifests_and_catalog_are_valid():
     assert catalog["labs"]["juice-shop"]["attack_types"] == ["sqli", "xss"]
     assert catalog["labs"]["dvwa"]["attack_types"] == [
         "sqli", "xss", "command_injection", "ssrf", "path_traversal", "file_upload",
+        "open_redirect", "csrf",
     ]
     assert catalog["labs"]["bwapp"]["attack_types"] == [
         "sqli", "xss", "command_injection", "ssrf", "xxe", "path_traversal", "file_upload",
@@ -97,10 +98,13 @@ def test_shipped_lab_manifests_and_catalog_are_valid():
     assert catalog["labs"]["vulnado"]["attack_types"] == ["sqli", "command_injection", "ssrf"]
     assert catalog["labs"]["nodegoat"]["attack_types"] == ["nosql"]
     assert catalog["labs"]["ssti"]["attack_types"] == ["ssti"]
+    assert catalog["labs"]["webgoat"]["attack_types"] == ["sqli"]
+    assert catalog["labs"]["django-nv"]["attack_types"] == ["sqli"]
     specs = {item["lab_id"]: item for item in labs.list_catalog()}
     assert specs["sqli-labs"]["attack_types"] == ["sqli"]
     assert specs["dvwa"]["attack_types"] == [
         "sqli", "xss", "command_injection", "ssrf", "path_traversal", "file_upload",
+        "open_redirect", "csrf",
     ]
 
 

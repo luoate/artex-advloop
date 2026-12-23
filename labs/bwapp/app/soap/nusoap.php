@@ -222,6 +222,9 @@ class nusoap_base {
 	*
 	* @access	public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_base'), func_get_args());
+	}
 	function nusoap_base() {
 		$this->debugLevel = $GLOBALS['_transient']['static']['nusoap_base']['globalDebugLevel'];
 	}
@@ -1038,6 +1041,9 @@ class nusoap_fault extends nusoap_base {
     * @param string $faultstring human readable error message
     * @param mixed $faultdetail detail, typically a string or array of string
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_fault'), func_get_args());
+	}
 	function nusoap_fault($faultcode,$faultactor='',$faultstring='',$faultdetail=''){
 		parent::nusoap_base();
 		$this->faultcode = $faultcode;
@@ -1131,6 +1137,9 @@ class nusoap_xmlschema extends nusoap_base  {
 	* @param	string $namespaces namespaces defined in enclosing XML
 	* @access   public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_xmlschema'), func_get_args());
+	}
 	function nusoap_xmlschema($schema='',$xml='',$namespaces=array()){
 		parent::nusoap_base();
 		$this->debug('nusoap_xmlschema class instantiated, inside constructor');
@@ -2211,6 +2220,9 @@ class soap_transport_http extends nusoap_base {
 	* @param boolean $use_curl Whether to try to force cURL use
 	* @access public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'soap_transport_http'), func_get_args());
+	}
 	function soap_transport_http($url, $curl_options = NULL, $use_curl = false){
 		parent::nusoap_base();
 		$this->debug("ctor url=$url use_curl=$use_curl curl_options:");
@@ -3628,6 +3640,9 @@ class nusoap_server extends nusoap_base {
     * @param mixed $wsdl file path or URL (string), or wsdl instance (object)
 	* @access   public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_server'), func_get_args());
+	}
 	function nusoap_server($wsdl=false){
 		parent::nusoap_base();
 		// turn on debugging?
@@ -4651,6 +4666,9 @@ class wsdl extends nusoap_base {
 	 * @param boolean $use_curl try to use cURL
      * @access public 
      */
+    function __construct() {
+        call_user_func_array(array($this, 'wsdl'), func_get_args());
+    }
     function wsdl($wsdl = '',$proxyhost=false,$proxyport=false,$proxyusername=false,$proxypassword=false,$timeout=0,$response_timeout=30,$curl_options=null,$use_curl=false){
 		parent::nusoap_base();
 		$this->debug("ctor wsdl=$wsdl timeout=$timeout response_timeout=$response_timeout");
@@ -6574,6 +6592,9 @@ class nusoap_parser extends nusoap_base {
 	* @param    string $decode_utf8 whether to decode UTF-8 to ISO-8859-1
 	* @access   public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_parser'), func_get_args());
+	}
 	function nusoap_parser($xml,$encoding='UTF-8',$method='',$decode_utf8=true){
 		parent::nusoap_base();
 		$this->xml = $xml;
@@ -7252,6 +7273,9 @@ class nusoap_client extends nusoap_base  {
 	* @param	string $portName optional portName in WSDL document
 	* @access   public
 	*/
+	function __construct() {
+		call_user_func_array(array($this, 'nusoap_client'), func_get_args());
+	}
 	function nusoap_client($endpoint,$wsdl = false,$proxyhost = false,$proxyport = false,$proxyusername = false, $proxypassword = false, $timeout = 0, $response_timeout = 30, $portName = ''){
 		parent::nusoap_base();
 		$this->endpoint = $endpoint;

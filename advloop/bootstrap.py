@@ -22,7 +22,7 @@ from project_config import ROOT, check_config, load_dotenv, venv_python, wsl_dis
 from .process import run_wsl_bash, wsl_path
 
 # 八个 Docker 靶场 ID，与 scripts/labs-docker.sh 保持一致。
-LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti")
+LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti", "webgoat", "django-nv")
 
 
 def random_secret(length: int = 32) -> str:

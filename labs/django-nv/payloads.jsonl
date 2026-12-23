@@ -1,0 +1,5 @@
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha' OR '1'='1", "decoded": "Alpha' OR '1'='1", "family": "boolean"}
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha' AND '1'='2", "decoded": "Alpha' AND '1'='2", "family": "boolean"}
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "x' UNION SELECT 1,2,3-- ", "decoded": "x' UNION SELECT 1,2,3-- ", "family": "union"}
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha'", "decoded": "Alpha'", "family": "error"}
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha'/*", "decoded": "Alpha'/*", "family": "comment"}

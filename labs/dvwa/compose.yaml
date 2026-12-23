@@ -87,6 +87,8 @@ services:
       - no-new-privileges:true
     networks:
       - lab
+      # 非 internal 网络提供宿主网关路由，供 SSRF/OAST 回调与元数据探测出站。
+      - host-ingress
 
   # 入口反向代理：将宿主 127.0.0.1:18081 映射到容器 8080，并转发给 app。
   ingress:

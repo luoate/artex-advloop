@@ -75,6 +75,13 @@ services:
       - ./app/sqli_11.php:/var/www/html/sqli_11.php:ro
       - ./app/sqli_12.php:/var/www/html/sqli_12.php:ro
       - ./app/sqli_14.php:/var/www/html/sqli_14.php:ro
+      # 挂载带真值埋点/修复的页面，避免依赖旧镜像内容。
+      - ./app/connect_i.php:/var/www/html/connect_i.php:ro
+      - ./app/sqli_5.php:/var/www/html/sqli_5.php:ro
+      - ./app/ws_soap.php:/var/www/html/ws_soap.php:ro
+      - ./app/sqli_9.php:/var/www/html/sqli_9.php:ro
+      - ./app/soap/nusoap.php:/var/www/html/soap/nusoap.php:ro
+      - ./app/xxe-2.php:/var/www/html/xxe-2.php:ro
       - ./gt:/var/log/bwapp-gt
       # 共享 canary 目录：命令注入写入标记文件，XXE/SSRF 读取 secret.txt。
       - ./gt/canary:/gt-canary:rw
@@ -97,6 +104,8 @@ services:
       - no-new-privileges:true
     networks:
       - lab
+      # 非 internal 网络提供宿主网关路由，供 XXE/SSRF OAST 回调出站。
+      - host-ingress
 
   # 入口反向代理：nginx 1.27-alpine，仅在宿主回环 127.0.0.1:18084 暴露 bWAPP。
   ingress:

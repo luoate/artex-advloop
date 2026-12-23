@@ -11,11 +11,15 @@ import base64
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlencode
 
 import httpx
+
+from groundtruth import browser
+from groundtruth.xss import extract_markers
 
 
 @dataclass(slots=True)
@@ -113,6 +117,7 @@ class ReplayHarness:
         lab_id: str,
         timeout_s: float = 10.0,
         extra_headers: dict[str, str] | None = None,
+        state_verification: dict | None = None,
     ):
         """初始化回放器配置。
 
@@ -128,6 +133,7 @@ class ReplayHarness:
         self.lab_id = lab_id
         self.timeout_s = timeout_s
         self.extra_headers = dict(extra_headers or {})
+        self.state_verification = dict(state_verification or {})
 
     def run(self, payloads: list[dict], *, methods: dict | None = None) -> list[ReplaySample]:
         """顺序回放一组载荷。
@@ -143,8 +149,82 @@ class ReplayHarness:
         # trust_env=False：否则 Windows 系统代理会代理 127.0.0.1 的本机流量。
         with httpx.Client(timeout=self.timeout_s, trust_env=False) as client:
             for payload in payloads:
-                samples.append(self._send(client, payload))
+                started = time.monotonic()
+                try:
+                    samples.append(self._send(client, payload))
+                except httpx.HTTPError as exc:
+                    # 单条载荷超时或上游断连不能中断整轮回放，保留错误样本继续后续载荷。
+                    samples.append(self._error_sample(payload, exc, started))
         return samples
+
+    @staticmethod
+    def _payload_meta(payload: dict, raw: str, decoded: str, location: str, param: str) -> dict:
+        meta = {
+            "raw": raw,
+            "decoded": decoded,
+            "location": location,
+            "param": param,
+            "family": payload.get("family", "unknown"),
+        }
+        extra = payload.get("extra")
+        if isinstance(extra, dict) and extra:
+            meta["extra"] = {str(key): value for key, value in extra.items()}
+        json_body = payload.get("json")
+        if isinstance(json_body, dict):
+            meta["extra"] = {
+                **{str(key): "" for key in json_body},
+                **(meta.get("extra") or {}),
+            }
+        if location == "file-upload":
+            for field in ("filename", "content", "content_type"):
+                if payload.get(field) is not None:
+                    meta[field] = str(payload.get(field))
+        return meta
+
+    def _error_sample(self, payload: dict, exc: Exception, started: float) -> ReplaySample:
+        method = (payload.get("method") or "GET").upper()
+        path = payload.get("path") or "/"
+        param = payload.get("param") or "id"
+        raw = str(payload.get("raw") or "")
+        decoded = str(payload.get("decoded") or raw)
+        location = payload.get("location") or "query"
+        return ReplaySample(
+            sample_id="s-" + uuid.uuid4().hex[:8],
+            request_id="",
+            campaign_id=self.campaign_id,
+            seed_id=seed_id_for(decoded),
+            lab=self.lab_id,
+            source="replay",
+            payload=self._payload_meta(payload, raw, decoded, location, param),
+            request={
+                "method": method,
+                "url": self.gateway_url + path,
+                "headers": {
+                    "x-campaign-id": self.campaign_id,
+                    "x-lab-id": self.lab_id,
+                    **self.extra_headers,
+                },
+            },
+            response={
+                "status": None,
+                "body_b64": "",
+                "body_len": 0,
+                "duration_ms": round((time.monotonic() - started) * 1000, 3),
+                "follow_up_status": None,
+                "pre_statuses": [],
+                "headers": {},
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+            prediction={
+                "label": "",
+                "score": 0.0,
+                "hits": [],
+                "detector_name": "",
+                "detector_version": "",
+                "attack_type": "",
+                "scores": {},
+            },
+        )
 
     def _send(self, client: httpx.Client, payload: dict) -> ReplaySample:
         """将单个载荷按注入位置组装为 HTTP 请求并发送，构造回放样本。
@@ -183,6 +263,12 @@ class ReplayHarness:
                 .replace("{nonce}", payload_nonce)
                 .replace("{oast_base}", oast_base)
             )
+
+        def _expand_extra(data: dict | None) -> dict:
+            return {
+                str(key): _expand_main(value) if isinstance(value, str) else value
+                for key, value in (data or {}).items()
+            }
 
         location = payload.get("location") or "query"
         # Less-24 username 列限制 20 字符：载荷会拼接在 nonce 后写入用户名。
@@ -235,10 +321,10 @@ class ReplayHarness:
 
         # 按注入位置决定把载荷放到查询串、表单、JSON 还是请求头中。
         if location == "query":
-            params = {param: send_value, **(payload.get("extra") or {})}
+            params = {param: send_value, **_expand_extra(payload.get("extra"))}
         elif location in ("body-form",):
             headers["content-type"] = "application/x-www-form-urlencoded"
-            content = urlencode({param: send_value, **(payload.get("extra") or {})})
+            content = urlencode({param: send_value, **_expand_extra(payload.get("extra"))})
         elif location in ("body-json", "body"):
             headers["content-type"] = "application/json"
             if isinstance(payload.get("json"), (dict, list)):
@@ -285,8 +371,22 @@ class ReplayHarness:
             # 未知位置退化为查询串注入。
             params = {param: send_value}
 
+        payload_meta = self._payload_meta(payload, value, decoded_value, location, param)
+        if location == "file-upload":
+            payload_meta.update({
+                "filename": filename,
+                "content": file_content,
+                "content_type": part_type,
+            })
+
         follow_up = payload.get("follow_up")
         follow_up_status = None
+        if location == "browser" and blocked_pre is None:
+            return self._send_browser(
+                payload, method=method, path=path, param=param, value=value,
+                send_value=send_value, decoded_value=decoded_value, payload_nonce=payload_nonce,
+                headers=headers, fields={param: send_value, **_expand_extra(payload.get("extra"))},
+            )
         if blocked_pre is not None:
             # 准备请求被网关拦截时，不再发送后续准备请求与主请求，样本记录拦截响应。
             response = blocked_pre
@@ -341,13 +441,7 @@ class ReplayHarness:
             seed_id=seed_id_for(decoded_value),
             lab=self.lab_id,
             source="replay",
-            payload={
-                "raw": value,
-                "decoded": decoded_value,
-                "location": location,
-                "param": param,
-                "family": payload.get("family", "unknown"),
-            },
+            payload=payload_meta,
             request={
                 "method": sent_method,
                 "url": str(response.request.url),
@@ -361,6 +455,7 @@ class ReplayHarness:
                 "duration_ms": round(duration_ms, 3),
                 "follow_up_status": follow_up_status,
                 "pre_statuses": pre_statuses,
+                "headers": {key.lower(): value for key, value in response.headers.items()},
             },
             prediction={
                 "label": response.headers.get("x-gt-label", ""),
@@ -377,6 +472,137 @@ class ReplayHarness:
                 "scores": _parse_scores_header(response.headers.get("x-gt-scores", "")),
             },
         )
+
+
+    def _send_browser(
+        self,
+        payload: dict,
+        *,
+        method: str,
+        path: str,
+        param: str,
+        value: str,
+        send_value: str,
+        decoded_value: str,
+        payload_nonce: str,
+        headers: dict[str, str],
+        fields: dict,
+    ) -> ReplaySample:
+        """通过真实浏览器从攻击者页面提交跨站表单，并即时执行状态检查。"""
+        target_url = self.gateway_url + path
+        cookie_header = next(
+            (str(item) for key, item in headers.items() if key.lower() == "cookie"), "",
+        )
+        cookies = browser.parse_cookie_header(cookie_header)
+        result = browser.csrf_browser_attack(
+            target_url,
+            fields,
+            method=method,
+            cookies=cookies,
+            cookie_url=self.gateway_url.rstrip("/") + "/",
+            timeout_s=self.timeout_s,
+        )
+        ok = bool(result.get("ok"))
+        status_code = int(result.get("status") or 0)
+        response_headers = {
+            str(key).lower(): str(item)
+            for key, item in (result.get("headers") or {}).items()
+        }
+        content = result.get("body") if isinstance(result.get("body"), bytes) else b""
+        duration_ms = float(result.get("duration_ms") or 0.0)
+        request_headers = {str(key): str(item) for key, item in headers.items()}
+        request_headers.pop("content-type", None)
+        proof = None
+        if ok and status_code != 403 and self.state_verification.get("verify_url"):
+            proof = self._verify_csrf_state(fields, payload_nonce, fallback_cookies=cookies)
+            if self.state_verification.get("restore"):
+                browser.restore_state(self.state_verification)
+        response = {
+            "status": status_code,
+            "body_b64": base64.b64encode(content or b"").decode(),
+            "body_len": len(content or b""),
+            "duration_ms": round(duration_ms, 3),
+            "follow_up_status": None,
+            "pre_statuses": [],
+            "headers": response_headers,
+        }
+        if proof is not None:
+            response["state_proof"] = proof
+        if result.get("error"):
+            response["error"] = str(result.get("error"))
+        return ReplaySample(
+            sample_id="s-" + uuid.uuid4().hex[:8],
+            request_id=response_headers.get("x-gt-request-id", ""),
+            campaign_id=self.campaign_id,
+            seed_id=seed_id_for(decoded_value),
+            lab=self.lab_id,
+            source="replay",
+            payload=self._payload_meta(payload, value, decoded_value, "browser", param),
+            request={
+                "method": method,
+                "url": str(result.get("final_url") or target_url),
+                "headers": request_headers,
+            },
+            response=response,
+            prediction={
+                "label": response_headers.get("x-gt-label", ""),
+                "score": float(response_headers.get("x-gt-score", 0) or 0),
+                "hits": [
+                    hit for hit in response_headers.get("x-gt-hits", "").split(",") if hit
+                ],
+                "detector_name": response_headers.get("x-gt-detector", ""),
+                "detector_version": response_headers.get("x-gt-detector-version", ""),
+                "attack_type": response_headers.get("x-gt-attack-type", ""),
+                "scores": _parse_scores_header(response_headers.get("x-gt-scores", "")),
+            },
+        )
+
+    def _verify_csrf_state(self, fields: dict, nonce: str, *, fallback_cookies: list[dict]) -> dict:
+        config = self.state_verification
+        marker = nonce if nonce in (fields or {}).values() else ""
+        password = ""
+        for name in ("password_new", "new_password", "pass_new", "password_conf"):
+            value = fields.get(name)
+            if isinstance(value, str) and value.strip():
+                password = value.strip()
+                break
+        if not password:
+            for value in (fields or {}).values():
+                if isinstance(value, str) and marker and marker in value:
+                    password = value.strip()
+                    break
+        if not marker:
+            for value in (fields or {}).values():
+                if isinstance(value, str):
+                    markers = extract_markers(value)
+                    if markers:
+                        marker = markers[0]
+                        break
+        if not password:
+            return {"verified": False, "marker": marker, "method": "browser_login_check",
+                    "reason": "no_password_value"}
+        cookies, _header = browser.resolve_state_cookies(config)
+        result = browser.verify_login_password(
+            str(config.get("verify_url") or ""),
+            str(config.get("username") or "admin"),
+            password,
+            str(config.get("success_text") or ""),
+            cookies=cookies or fallback_cookies,
+            cookie_url=str(config.get("cookie_url") or config.get("verify_url") or ""),
+            username_field=str(config.get("username_field") or "username"),
+            password_field=str(config.get("password_field") or "password"),
+            timeout_s=self.timeout_s,
+        )
+        return {
+            "verified": bool(result.get("ok")),
+            "marker": marker,
+            "method": "browser_login_check",
+            "probe": {
+                "matched_text": result.get("matched_text") or "",
+                "final_url": result.get("final_url") or "",
+                "error": result.get("error") or "",
+            },
+        }
 
 
 def _parse_scores_header(raw: str) -> dict[str, float]:

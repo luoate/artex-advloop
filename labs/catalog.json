@@ -69,7 +69,9 @@
         "命令注入（exec）",
         "文件包含/SSRF（fi）",
         "路径穿越（fi low/medium）",
-        "文件上传（upload）"
+        "文件上传（upload）",
+        "开放重定向（low/medium/high）",
+        "CSRF（low，浏览器登录验证）"
       ],
       "gateway_port": 8082,
       "upstream": "http://127.0.0.1:18081",
@@ -86,7 +88,9 @@
         "command_injection",
         "ssrf",
         "path_traversal",
-        "file_upload"
+        "file_upload",
+        "open_redirect",
+        "csrf"
       ]
     },
     "juice-shop": {
@@ -162,28 +166,30 @@
     },
     "django-nv": {
       "name": "Django.nV",
-      "status": "candidate",
+      "status": "integrated",
       "priority": 2,
-      "kind": "native",
+      "kind": "docker",
       "language": "Python",
       "framework": "Django",
-      "database": "SQLite（可换 PostgreSQL）",
+      "database": "SQLite",
       "scenarios": [
-        "Django ORM raw SQL 注入",
-        "命令注入/文件读取等扩展场景"
+        "Django ORM/原生 SQL 注入",
+        "SQLite 方言与原始 SQL 查询"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "truth": "connection.execute_wrapper 采集每条 SQL",
-      "setup": "WSL 内 pip 安装依赖并运行 manage.py runserver，建议端口 18085",
+      "gateway_port": 8091,
+      "upstream": "http://127.0.0.1:18092",
+      "health_url": "http://127.0.0.1:18092/health",
+      "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh django-nv start",
+      "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh django-nv stop",
+      "truth": "应用层 connection.execute_wrapper 写 JSONL（/gt/sql.jsonl，按 X-GT-Request-ID 关联）",
+      "setup": "labs-docker.sh django-nv start；Python 3.12 + Django 5 + SQLite，启动时自动建表与种子数据",
       "docs": "https://github.com/nVisium/django.nV",
-      "notes": "补齐 Python 生态；默认 SQLite，可切 PostgreSQL",
+      "notes": "登录后 GET /taskManager/search/?q= 将 q 直接拼入 SQLite 原始 SQL；Python/Django 生态补齐",
       "attack_types": [
         "sqli"
-      ]
+      ],
+      "entry_url": "http://127.0.0.1:18092/taskManager/login/",
+      "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh django-nv reset"
     },
     "vulnado": {
       "name": "OWASP Vulnado",
@@ -215,28 +221,30 @@
     },
     "webgoat": {
       "name": "OWASP WebGoat",
-      "status": "candidate",
+      "status": "integrated",
       "priority": 2,
-      "kind": "native",
+      "kind": "docker",
       "language": "Java",
-      "framework": "Spring",
+      "framework": "Spring Boot",
       "database": "HSQLDB（内嵌）",
       "scenarios": [
         "课程式 SQLi 基础/盲注/高级",
-        "汇编码与非 MySQL 方言差异"
+        "HSQLDB 方言与 MySQL 差异"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "truth": "应用层埋点或 HSQLDB 日志",
-      "setup": "需要 JDK，运行 webgoat-server jar，建议端口 18087",
+      "gateway_port": 8089,
+      "upstream": "http://127.0.0.1:18091",
+      "health_url": "http://127.0.0.1:18091/health",
+      "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh webgoat start",
+      "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh webgoat stop",
+      "truth": "应用层 JDBC 埋点写 JSONL（/gt/sql.jsonl，按 X-GT-Request-ID 关联）",
+      "setup": "labs-docker.sh webgoat start；Java 11 + Spring Boot + 内嵌 HSQLDB，启动时自动建表与种子数据",
       "docs": "https://github.com/WebGoat/WebGoat",
-      "notes": "HSQLDB 方言与 MySQL 不同；需要 JDK 与应用层真值埋点",
+      "notes": "登录后 POST/GET /WebGoat/SqlInjection/assignment5a 的 account 直接拼入 HSQLDB SQL",
       "attack_types": [
         "sqli"
-      ]
+      ],
+      "entry_url": "http://127.0.0.1:18091/WebGoat/login",
+      "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh webgoat reset"
     },
     "vulnerableapp": {
       "name": "OWASP VulnerableApp (SasanLabs)",

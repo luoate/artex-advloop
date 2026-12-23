@@ -16,8 +16,10 @@ from collections import Counter
 from dataclasses import replace
 
 from gateway.detector.rules.command_injection import classify_command_injection_family
+from gateway.detector.rules.csrf import classify_csrf_family
 from gateway.detector.rules.file_upload import classify_file_upload_family
 from gateway.detector.rules.nosql import classify_nosql_family
+from gateway.detector.rules.open_redirect import classify_open_redirect_family
 from gateway.detector.rules.path_traversal import classify_path_traversal_family
 from gateway.detector.rules.ssrf import classify_ssrf_family
 from gateway.detector.rules.ssti import classify_ssti_family
@@ -80,6 +82,10 @@ def classify_family(hits: list[str], attack_type: str = DEFAULT_ATTACK_TYPE,
         return classify_nosql_family(hits or [], value)
     if attack_type == "ssti":
         return classify_ssti_family(hits or [], value)
+    if attack_type == "csrf":
+        return classify_csrf_family(hits or [], value)
+    if attack_type == "open_redirect":
+        return classify_open_redirect_family(hits or [], value)
     # 元组顺序即优先级：同时命中多类标签时取靠前的家族。
     for family, tags in (
         ("union", {"union_select"}),

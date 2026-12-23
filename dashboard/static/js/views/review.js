@@ -119,7 +119,7 @@ let currentLabId = "";
 /** 当前样本的 Payload 信息（raw/decoded/param/location/family），用于全屏预览顶部展示。 */
 let currentPayload = null;
 /** 控制台可代理本地静态资源的靶场 ID 集合。 */
-const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti"]);
+const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti", "webgoat", "django-nv"]);
 /** 最近一次成功渲染的响应 JSON 签名；后台轮询结果未变化时跳过整页 DOM 重建。 */
 let resultSignature = "";
 /** 当前详情区已渲染的行签名；轮询刷新列表但选中行内容未变时不重复加载报文。 */

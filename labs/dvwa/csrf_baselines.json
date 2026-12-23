@@ -1,0 +1,9 @@
+[
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/csrf/",
+    "param": "password_new",
+    "benign": "",
+    "send_param": false
+  }
+]

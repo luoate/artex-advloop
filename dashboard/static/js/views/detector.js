@@ -67,7 +67,7 @@ let modelCheckId = "";
 /**
  * 已知靶场 ID 到显示名的兜底映射；store 中的 lab.name 优先级更高，仍未命中则直接显示 ID。
  */
-const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP", vulnado: "OWASP Vulnado", nodegoat: "OWASP NodeGoat", ssti: "Flask SSTI" };
+const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP", vulnado: "OWASP Vulnado", nodegoat: "OWASP NodeGoat", ssti: "Flask SSTI", webgoat: "OWASP WebGoat", "django-nv": "Django.nV" };
 
 /**
  * 按模型配置 ID 从快照中解析配置名称；未匹配时返回空串。

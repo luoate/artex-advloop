@@ -660,13 +660,14 @@ function durationText(start, end) {
 const LAB_LABELS = {
   "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA",
   "juice-shop": "Juice Shop", bwapp: "bWAPP", vulnado: "Vulnado",
-  nodegoat: "NodeGoat", ssti: "Flask SSTI",
+  nodegoat: "NodeGoat", ssti: "Flask SSTI", webgoat: "WebGoat", "django-nv": "Django.nV",
 };
 /** 攻击类型 ID 到展示名称的兜底映射；后端 /api/state 返回的名称优先。 */
 const ATTACK_TYPE_LABELS = {
   sqli: "SQL 注入", xss: "跨站脚本", command_injection: "命令注入", ssrf: "服务端请求伪造",
   xxe: "XML 外部实体注入", path_traversal: "路径穿越", file_upload: "文件上传",
   nosql: "NoSQL 注入", ssti: "服务端模板注入", csrf: "跨站请求伪造",
+  open_redirect: "开放重定向",
 };
 
 /**

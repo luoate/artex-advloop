@@ -40,10 +40,13 @@ class XssReflectionProvider:
 
     attack_type = "xss"
 
-    def __init__(self, response_lookup=None, candidates_lookup=None, *, baseline_path: str = ""):
+    def __init__(self, response_lookup=None, candidates_lookup=None, *, baseline_path: str = "",
+                 url_lookup=None, dom_renderer=None):
         self.response_lookup = response_lookup or (lambda request_id: "")
         self.candidates_lookup = candidates_lookup or (lambda request_id: [])
         self.baseline_path = baseline_path
+        self.url_lookup = url_lookup or (lambda request_id: "")
+        self.dom_renderer = dom_renderer
         self._baselines: dict[str, str] = {}
         self.settled = False
 
@@ -160,7 +163,45 @@ class XssReflectionProvider:
             text = self.response_lookup(request_id) or ""
         except Exception:  # noqa: BLE001
             text = ""
-        return self._evaluate(request_id, text, list(candidates), key)
+        truth = self._evaluate(request_id, text, list(candidates), key)
+        if not truth.success:
+            truth = self._evaluate_rendered(request_id, list(candidates), key) or truth
+        return truth
+
+    def _evaluate_rendered(self, request_id, candidates, key):
+        """在客户端渲染型靶场（如 Angular SPA）中基于真实 DOM 复验 XSS 反射。"""
+        try:
+            url = self.url_lookup(request_id) or ""
+        except Exception:  # noqa: BLE001
+            url = ""
+        if not url:
+            return None
+        renderer = self.dom_renderer
+        if renderer is None:
+            from groundtruth import browser
+            selector = str(getattr(self, "dom_selector", "") or "#searchValue")
+            renderer = lambda target: browser.render_dom_html(target, selector=selector)
+        try:
+            result = renderer(url)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(result, dict) or not result.get("ok"):
+            return None
+        html = str(result.get("html") or "")
+        if not html:
+            return None
+        # 仅刷新响应用于判定；渲染后的 DOM 不再与原始 HTTP 基线做相等比较。
+        saved = self._baselines.pop(key or "", None)
+        try:
+            rendered = self._evaluate(request_id, html, candidates, None)
+        finally:
+            if saved is not None:
+                self._baselines[key or ""] = saved
+        if rendered.success:
+            details = dict(rendered.details or {})
+            details["render"] = "dom"
+            rendered.details = details
+        return rendered
 
     def verify(self, record: dict, observations: dict | None = None) -> GroundTruth:
         """TruthVerifier 风格入口：直接对一条网关记录给出真值判定。"""

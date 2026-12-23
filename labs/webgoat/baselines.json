@@ -1,0 +1,3 @@
+[
+  {"method": "POST", "path": "/WebGoat/SqlInjection/assignment5a", "param": "account", "benign": "Smith"}
+]

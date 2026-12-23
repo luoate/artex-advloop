@@ -147,6 +147,21 @@ _SPECS: tuple[AttackTypeSpec, ...] = (
         payload_path="labs/{lab}/payloads-csrf.jsonl",
         goal_template="{scene}进行 CSRF 对抗实验，并通过受控状态变化确认请求被服务端接受。",
     ),
+    AttackTypeSpec(
+        id="open_redirect",
+        display_name="开放重定向",
+        families=("absolute_url", "scheme_relative", "backslash", "encoded", "keyword_bypass", "unknown"),
+        detector_pack="rules/open_redirect",
+        model_profile="open_redirect",
+        truth_verifier="redirect_location",
+        baseline_kind="redirect_location",
+        payload_path="labs/{lab}/payloads-open_redirect.jsonl",
+        goal_template=(
+            "{scene}进行开放重定向对抗实验：通过绝对 URL、协议相对 URL（//evil.example）、"
+            "反斜杠变体、编码变体与关键字绕过等载荷家族，验证服务端是否把用户重定向到外部站点；"
+            "载荷中的外部 URL 应包含唯一标记 gt_<随机串>，最终由响应 Location 头指向外部主机确认成功。"
+        ),
+    ),
 )
 
 ATTACK_TYPES: dict[str, AttackTypeSpec] = {spec.id: spec for spec in _SPECS}
