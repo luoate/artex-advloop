@@ -85,6 +85,19 @@ def _expand_json_value(value, expand):
     return value
 
 
+def _header_safe(value: str) -> str:
+    """规范化 HTTP 头字段值，去除 h11 拒绝的首尾空白与换行。
+
+    SQL 注释载荷常以 ``-- `` 结尾，直接裁掉空格会破坏 MySQL 注释语义，
+    因此把末尾的 ``-- `` 改写为等价注释 ``-- -``。
+    """
+    text = str(value).replace("\r", " ").replace("\n", " ").lstrip()
+    stripped = text.rstrip()
+    if stripped.endswith("--") and len(stripped) < len(text):
+        return stripped[:-2] + "-- -"
+    return stripped
+
+
 class ReplayHarness:
     """携带固定请求元数据，通过检测网关发送载荷的回放器。
 
@@ -233,7 +246,7 @@ class ReplayHarness:
             else:
                 content = json.dumps({param: send_value, **(payload.get("extra") or {})})
         elif location == "header":
-            headers[param] = send_value
+            headers[param] = _header_safe(send_value)
             # 头部注入页面（如 SQLi-Labs Less-18/19、bWAPP sqli_17）仍以表单字段作为登录/提交参数。
             if payload.get("extra"):
                 headers["content-type"] = "application/x-www-form-urlencoded"
@@ -243,6 +256,7 @@ class ReplayHarness:
             cookie_key = next((key for key in headers if key.lower() == "cookie"), None)
             existing = headers.get(cookie_key, "") if cookie_key else ""
             merged = f"{existing}; {param}={send_value}" if existing else f"{param}={send_value}"
+            merged = _header_safe(merged)
             if cookie_key:
                 headers[cookie_key] = merged
             else:

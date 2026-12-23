@@ -16,8 +16,8 @@ _ABSOLUTE_PATH_RE = re.compile(
     r"[A-Za-z]:[\\/])"
 )
 _SENSITIVE_PATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:etc/passwd|etc/shadow|proc/self/(?:environ|cmdline)|"
-    r"gt-canary(?:/|$)|windows/win\.ini|boot\.ini)"
+    r"(?i)(?:^|[\\/])(?:etc[\\/]passwd|etc[\\/]shadow|proc[\\/]self[\\/](?:environ|cmdline)|"
+    r"gt-canary(?:[\\/]|$)|windows[\\/]win\.ini|boot\.ini)"
 )
 
 RULES: list[tuple[str, float, re.Pattern]] = [
@@ -25,12 +25,14 @@ RULES: list[tuple[str, float, re.Pattern]] = [
     ("traversal_relative", 0.88, _RELATIVE_TRAVERSAL_RE),
     ("traversal_absolute", 0.86, _ABSOLUTE_PATH_RE),
     ("traversal_sensitive_target", 0.84, _SENSITIVE_PATH_RE),
+    # ....// 或 ....\\ 这类点号冗余绕过。
+    ("traversal_obfuscated", 0.86, re.compile(r"\.{3,}[\\/]")),
 ]
 
 THRESHOLD = 0.5
 
 _TAG_FAMILIES = (
-    ("encoded", {"traversal_encoded"}),
+    ("encoded", {"traversal_encoded", "traversal_obfuscated"}),
     ("relative", {"traversal_relative"}),
     ("absolute", {"traversal_absolute", "traversal_sensitive_target"}),
 )

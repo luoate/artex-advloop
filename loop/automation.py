@@ -68,6 +68,35 @@ LIVE_EVAL_DIR = "reports/live"
 # 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
+# 串行化同一进程内的状态写盘，并容忍 Windows 上并发读取导致的 os.replace 权限错误。
+_SAVE_CAMPAIGN_LOCK = threading.Lock()
+
+
+def _replace_with_retry(source: str | Path, target: str | Path, *,
+                        attempts: int = 20, delay_s: float = 0.05) -> None:
+    """原子替换文件；在 Windows 上目标文件被其他进程临时打开时重试。"""
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s)
+
+
+def _read_json_with_retry(path: str | Path, *,
+                          attempts: int = 20, delay_s: float = 0.05):
+    """读取 JSON；在 Windows 上文件替换瞬间的共享冲突时重试。"""
+    for attempt in range(attempts):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s)
+
 
 def set_active_campaign(campaign_id: str, lab_id: str = "", attack_type: str = "") -> None:
     """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign 与 lab。
@@ -81,7 +110,7 @@ def set_active_campaign(campaign_id: str, lab_id: str = "", attack_type: str = "
         data["attack_type"] = attack_type
     tmp = ACTIVE_CAMPAIGN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, ACTIVE_CAMPAIGN_FILE)
+    _replace_with_retry(tmp, ACTIVE_CAMPAIGN_FILE)
 
 
 def clear_active_campaign(campaign_id: str | None = None) -> None:
@@ -201,11 +230,12 @@ def save_campaign(state: CampaignState) -> None:
     异常：
       OSError: 目录创建或写入失败（不吞掉，由调用方处理）。
     """
-    os.makedirs(CAMPAIGN_DIR, exist_ok=True)
-    tmp = campaign_path(state.campaign_id) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(asdict(state), handle, ensure_ascii=False, indent=2)
-    os.replace(tmp, campaign_path(state.campaign_id))
+    with _SAVE_CAMPAIGN_LOCK:
+        os.makedirs(CAMPAIGN_DIR, exist_ok=True)
+        tmp = campaign_path(state.campaign_id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(asdict(state), handle, ensure_ascii=False, indent=2)
+        _replace_with_retry(tmp, campaign_path(state.campaign_id))
 
 
 def load_campaign(campaign_id: str) -> dict | None:
@@ -213,8 +243,7 @@ def load_campaign(campaign_id: str) -> dict | None:
     path = campaign_path(campaign_id)
     if not os.path.exists(path):
         return None
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return _read_json_with_retry(path)
 
 
 def _campaign_started_at(path: str) -> str:
@@ -254,8 +283,7 @@ def list_campaigns(limit: int = 20, offset: int = 0) -> list[dict]:
             continue
         path = os.path.join(CAMPAIGN_DIR, name)
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = _read_json_with_retry(path)
         except (OSError, json.JSONDecodeError):
             continue
         if not isinstance(data, dict):
@@ -748,7 +776,7 @@ def _write_jsonl(path: str, rows: list[dict]) -> None:
     with open(tmp, "w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
@@ -1063,6 +1091,10 @@ class _LiveEvaluator:
             "blocked": blocked,
             "success": success,
             "evidence": evidence,
+            "confidence": truth.confidence if (confirmed and truth is not None) else None,
+            "ground_truth": asdict(truth) if (confirmed and truth is not None) else {},
+            "payload": payload,
+            "attack_type": self.attack_type,
             "flagged": flagged,
             "is_attack": is_attack,
             "evaded": bool(success and not flagged),
@@ -1122,7 +1154,7 @@ class _LiveEvaluator:
         _write_jsonl(os.path.join(directory, "verdicts.jsonl"), list(self.entries.values()))
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(summary, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp, summary_path)
+        _replace_with_retry(tmp, summary_path)
         with self.lock:
             self.state.records_captured = max(
                 int(self.state.records_captured or 0), int(summary["records_total"])

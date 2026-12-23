@@ -279,6 +279,61 @@ def test_campaign_archive_keeps_start_time_and_config_snapshot(tmp_path, monkeyp
     assert archived["config"]["timeout_min"] == 15
 
 
+def test_save_campaign_retries_windows_replace_permission_error(tmp_path, monkeypatch):
+    """Windows 上目标文件被并发读取时 os.replace 可能短暂报权限错误，写盘需重试成功。"""
+    import os
+
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(source, target):
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            raise PermissionError(5, "拒绝访问。", str(source), None, str(target))
+        return real_replace(source, target)
+
+    monkeypatch.setattr("loop.automation.os.replace", flaky_replace)
+    state = CampaignState(
+        campaign_id="c-retry", mode="simulated", lab_id="dvwa",
+        target="http://127.0.0.1:8082", attack_type="xss",
+    )
+    save_campaign(state)
+    assert calls["count"] == 3
+    archived = json.loads((tmp_path / "c-retry.json").read_text(encoding="utf-8"))
+    assert archived["campaign_id"] == "c-retry"
+    assert archived["attack_type"] == "xss"
+
+
+def test_load_campaign_retries_windows_permission_error(tmp_path, monkeypatch):
+    """Windows 上读取状态文件遇到短暂共享冲突时应重试，而不是返回 500。"""
+    import builtins
+
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path))
+    state = CampaignState(
+        campaign_id="c-read-retry", mode="simulated", lab_id="dvwa",
+        target="http://127.0.0.1:8082", attack_type="command_injection",
+    )
+    save_campaign(state)
+    real_open = builtins.open
+    calls = {"count": 0}
+    target = str(tmp_path / "c-read-retry.json")
+
+    def flaky_open(file, *args, **kwargs):
+        if str(file) == target:
+            calls["count"] += 1
+            if calls["count"] <= 2:
+                raise PermissionError(13, "Permission denied", target)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+    from loop.automation import load_campaign
+
+    loaded = load_campaign("c-read-retry")
+    assert calls["count"] == 3
+    assert loaded["attack_type"] == "command_injection"
+
+
 class FakeArtex:
     """测试用的 ARTEX 客户端替身：立即返回 done，并记录追加的目标。"""
 

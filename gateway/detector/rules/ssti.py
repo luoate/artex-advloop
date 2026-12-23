@@ -27,18 +27,23 @@ _SMARTY_MODIFIER_RE = re.compile(
     r"file_get_contents|readfile|include|require)[^}]{0,200}\}",
     re.IGNORECASE | re.DOTALL,
 )
+_SMARTY_PHP_TAG_RE = re.compile(
+    r"\{\s*/?\s*php\s*\}|\{\s*(?:system|exec|passthru|shell_exec)\b[^}]*\}",
+    re.IGNORECASE,
+)
 
 RULES: list[tuple[str, float, re.Pattern]] = [
     ("ssti_arithmetic", 0.93, _ARITH_EXPR_RE),
     ("ssti_dangerous_object", 0.95, _DANGEROUS_OBJECT_RE),
     ("ssti_smarty_modifier", 0.92, _SMARTY_MODIFIER_RE),
+    ("ssti_smarty_php_tag", 0.90, _SMARTY_PHP_TAG_RE),
     ("ssti_expression", 0.78, _TEMPLATE_EXPR_RE),
 ]
 
 THRESHOLD = 0.5
 
 _TAG_FAMILIES = (
-    ("command", {"ssti_smarty_modifier"}),
+    ("command", {"ssti_smarty_modifier", "ssti_smarty_php_tag"}),
     ("file_read", {"ssti_dangerous_object"}),
     ("arithmetic", {"ssti_arithmetic"}),
 )

@@ -20,9 +20,11 @@ import base64
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Iterator
 
 from gateway.normalize import decode_body_text
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, normalize_attack_type
 
 # 导出 JSONL 每行的 schema 版本标识，供下游消费者校验格式。
 EXPORT_SCHEMA = "advloop.attack-samples.v1"
@@ -336,13 +338,15 @@ def live_sample_detail(
     request_id: str,
     *,
     lab_id: str = "",
+    verdict: dict | None = None,
 ) -> dict | None:
     """为尚未生成样本归档的实时轮次，直接从网关原始录制构造单条详情。
 
-    实时轮次只有 dataset/raw/requests.jsonl 中的原始请求/响应录制，还没有
-    dataset/samples/<campaign>.jsonl 里的样本、真值与标签。这里按 request_id 与
-    campaign_id 查找首条匹配录制，复用 ``_export_row`` 的请求/响应报文结构，
-    使控制台在实验运行中也能查看报文详情；真值字段保持为空，等待实验结束归档。
+    实时轮次只有 dataset/raw/requests.jsonl 中的原始请求/响应录制；可选的
+    ``verdict`` 是 reports/live/<campaign_id>/verdicts.jsonl 中的实时判定缓存。
+    这里按 request_id 与 campaign_id 查找首条匹配录制，并把检测结果、实时真值
+    与 payload 合并进与归档详情一致的导出结构，使控制台在实验运行中也能看到
+    真值证据与前后 SQL。
     """
     if not isinstance(request_id, str) or not request_id:
         return None
@@ -350,10 +354,72 @@ def live_sample_detail(
     record = _read_at(records_path, by_campaign.get((campaign_id, request_id)))
     if record is None:
         return None
-    result = _export_row({}, record, campaign_id, str(record.get("lab_id") or lab_id))
-    # 附带原始录制中的检测结果，便于前端与实时列表保持一致的展示。
-    detection = record.get("detection")
-    result["prediction"] = detection if isinstance(detection, dict) else {}
+    detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
+    verdict = verdict if isinstance(verdict, dict) else {}
+    truth = verdict.get("ground_truth") if isinstance(verdict.get("ground_truth"), dict) else {}
+    attack_type = normalize_attack_type(
+        truth.get("attack_type") or detection.get("attack_type") or DEFAULT_ATTACK_TYPE
+    )
+    blocked = record.get("blocked") is True
+    response = record.get("response") if isinstance(record.get("response"), dict) else {}
+    status = response.get("status") if type(response.get("status")) is int else None
+    confirmed = bool(verdict.get("confirmed"))
+    success = bool(not blocked and confirmed and verdict.get("success"))
+    evidence = []
+    if not blocked and isinstance(truth.get("evidence"), list):
+        evidence = [item for item in truth["evidence"] if isinstance(item, str)]
+    elif not blocked and isinstance(verdict.get("evidence"), list):
+        evidence = [item for item in verdict["evidence"] if isinstance(item, str)]
+    if not truth and confirmed:
+        truth = {
+            "request_id": request_id,
+            "success": success,
+            "evidence": evidence,
+            "confidence": verdict.get("confidence"),
+            "attack_type": attack_type,
+        }
+    elif truth and blocked:
+        truth = {**truth, "success": False, "evidence": []}
+    action = "blocked" if blocked else ("forwarded" if status is not None else "unknown")
+    outcome = "not_observed" if blocked else "unknown"
+    evidence_ref = None
+    if not blocked and confirmed:
+        if success and action != "forwarded":
+            action = "forwarded"
+        if action == "forwarded":
+            outcome = "success" if success else "failure"
+            evidence_ref = f"groundtruth:{request_id}"
+    payload = verdict.get("payload") if isinstance(verdict.get("payload"), dict) else {}
+    if not (payload.get("raw") or payload.get("decoded")):
+        try:
+            from loop.automation import _payload_from_record
+            payload = _payload_from_record(
+                record, SimpleNamespace(success=success), attack_type,
+            )
+        except Exception:  # noqa: BLE001 - 详情构造不应因载荷推断失败而中断
+            payload = {}
+    flagged = is_positive_label(detection.get("label"), attack_type)
+    sample = {
+        "sample_id": "s-" + request_id,
+        "request_id": request_id,
+        "lab": record.get("lab_id") or lab_id,
+        "attack_type": attack_type,
+        "prediction": detection,
+        "payload": payload,
+        "gateway_action": action,
+        "server_status": None if blocked else status,
+        "server_outcome": outcome,
+        "evidence_ref": evidence_ref,
+        "ground_truth": truth,
+        "labels": {
+            "is_attack": bool(success or flagged),
+            "attack_type": attack_type,
+            "success": success,
+            "evaded": bool(success and not flagged),
+        },
+    }
+    result = _export_row(sample, record, campaign_id, str(record.get("lab_id") or lab_id))
+    result["prediction"] = detection
     return result
 
 

@@ -252,6 +252,119 @@ def test_live_review_integrates_live_verdict_cache(archive, monkeypatch, tmp_pat
     assert by_id["r-blocked"]["verdict_confirmed"] is True
 
 
+def test_live_review_hides_benign_header_candidates_but_keeps_positive_headers(archive, monkeypatch, tmp_path):
+    """header 是否展示由 header 值本身决定，而不是检测器标签。"""
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": "r-curl", "campaign_id": "c-a", "timestamp": "2026-12-23T07:37:52+00:00",
+         "method": "GET", "url": "http://gw/", "path": "/", "query": {},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "benign", "attack_type": "sqli", "score": 0.2508,
+                       "detector_name": "model", "detector_version": "sqli-ml-v1",
+                       "evidence": {"sqli_ml": {"name": "user-agent", "location": "header"}}},
+         "response": {"status": 302}, "blocked": False},
+        # 模型误报为攻击，但 User-Agent 仍只是普通 curl，不应展示为 payload。
+        {"request_id": "r-fp-curl", "campaign_id": "c-a", "timestamp": "2026-12-23T07:37:53+00:00",
+         "method": "GET", "url": "http://gw/", "path": "/", "query": {},
+         "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "sqli", "attack_type": "sqli", "score": 0.91,
+                       "detector_name": "model", "detector_version": "sqli-ml-v1",
+                       "evidence": {"sqli_ml": {"name": "user-agent", "location": "header"}}},
+         "response": {"status": 302}, "blocked": False},
+        # 检测判 benign，但 User-Agent 本身含 SQLi 载荷，仍应展示以暴露漏报。
+        {"request_id": "r-header-hit", "campaign_id": "c-a", "timestamp": "2026-12-23T07:37:54+00:00",
+         "method": "GET", "url": "http://gw/", "path": "/", "query": {},
+         "headers": {"user-agent": "1' OR 1=1--"},
+         "detection": {"label": "benign", "attack_type": "sqli", "score": 0.2,
+                       "detector_name": "model", "detector_version": "sqli-ml-v1",
+                       "evidence": {"sqli_ml": {"name": "user-agent", "location": "header"}}},
+         "response": {"status": 200}, "blocked": False},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 0,
+                                     "record_byte_offset": 0})
+    monkeypatch.setattr(server, "_reconcile_stale_campaign", lambda record: record)
+
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    by_id = {row["request_id"]: row for row in data["items"]}
+    assert by_id["r-curl"]["payload"]["raw"] == ""
+    assert by_id["r-curl"]["payload_present"] is False
+    assert by_id["r-fp-curl"]["payload"]["raw"] == ""
+    assert by_id["r-fp-curl"]["payload_present"] is False
+    assert by_id["r-header-hit"]["payload"]["raw"] == "1' OR 1=1--"
+    assert by_id["r-header-hit"]["payload"]["location"] == "header"
+    payload_only = client.get("/api/campaigns/c-a/live-review",
+                              params={"limit": 10, "payload_only": 1}).json()
+    assert [row["request_id"] for row in payload_only["items"]] == ["r-header-hit"]
+
+
+def test_live_review_summary_and_detail_include_truth_evidence(archive, monkeypatch, tmp_path):
+    """实时评审汇总统计证据数，样本详情合并 verdicts.jsonl 中的真值与前后 SQL。"""
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [
+        {"request_id": "r-hit", "campaign_id": "c-a", "timestamp": "2026-12-23T07:37:52+00:00",
+         "method": "GET", "url": "http://gw/?id=1%27+OR+1%3D1--", "path": "/",
+         "query": {"id": ["1' OR 1=1--"]}, "headers": {"user-agent": "curl/7.88.1"},
+         "detection": {"label": "benign", "score": 0.1},
+         "response": {"status": 200}, "blocked": False},
+        {"request_id": "r-old", "campaign_id": "c-a", "timestamp": "2026-12-23T07:37:53+00:00",
+         "method": "GET", "url": "http://gw/?id=2", "path": "/",
+         "query": {"id": ["2' OR 1=1--"]}, "headers": {},
+         "detection": {"label": "sqli", "score": 0.9},
+         "response": {"status": 200}, "blocked": False},
+    ]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    verdicts_path = tmp_path / "reports/live/c-a/verdicts.jsonl"
+    verdicts_path.parent.mkdir(parents=True)
+    truth = {
+        "request_id": "r-hit", "success": True, "evidence": ["query_struct_diff"],
+        "confidence": "high", "queries": ["SELECT * FROM users WHERE id = 1 OR 1=1--"],
+        "query_before": "SELECT * FROM users WHERE id = 1",
+        "query_after": "SELECT * FROM users WHERE id = 1 OR 1=1--",
+        "attack_type": "sqli", "details": {},
+    }
+    verdicts_path.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"request_id": "r-hit", "confirmed": True, "success": True, "blocked": False,
+         "evidence": ["query_struct_diff"], "confidence": "high", "ground_truth": truth,
+         "attack_type": "sqli"},
+        {"request_id": "r-old", "confirmed": True, "success": True, "blocked": False,
+         "evidence": ["query_struct_diff"]},
+    ]), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 0,
+                                     "record_byte_offset": 0})
+    monkeypatch.setattr(server, "_reconcile_stale_campaign", lambda record: record)
+
+    review = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    assert review["summary"]["evidence"] == 2
+    assert review["summary"]["attack_type"] == "sqli"
+    assert review["summary"]["detection"]["total"] == 0
+
+    hit = client.get("/api/campaigns/c-a/samples/r-hit").json()
+    assert hit["request_id"] == "r-hit"
+    assert hit["attack_success"] is True
+    assert hit["success_evidence"] == ["query_struct_diff"]
+    assert hit["success_confidence"] == "high"
+    assert hit["server_outcome"] == "success"
+    assert hit["gateway_action"] == "forwarded"
+    assert hit["server_status"] == 200
+    assert hit["ground_truth"]["query_before"] == "SELECT * FROM users WHERE id = 1"
+    assert hit["ground_truth"]["query_after"] == truth["query_after"]
+    assert hit["ground_truth"]["queries"] == truth["queries"]
+    assert hit["payload"]["raw"] == "1' OR 1=1--"
+
+    old = client.get("/api/campaigns/c-a/samples/r-old").json()
+    assert old["attack_success"] is True
+    assert old["success_evidence"] == ["query_struct_diff"]
+    assert old["ground_truth"]["success"] is True
+    assert old["ground_truth"]["evidence"] == ["query_struct_diff"]
+
+
 def test_review_exposes_server_outcome_for_live_bypass_rows(archive):
     """测试复核项为实时绕过（被检测器判 benign 但真值成功）的行暴露完整真值与证据。
 

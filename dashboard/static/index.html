@@ -365,9 +365,9 @@
                 <dl class="kv traffic-meta" id="traceTrafficMeta"></dl>
                 <!-- 真值证据块：展示数据库侧记录的基线 SQL 与实际执行 SQL，用于判断注入是否真正生效。 -->
                 <div class="truth-evidence" id="traceTruth" hidden>
-                  <h4>真值证据（数据库日志）</h4>
+                  <h4 id="traceTruthTitle">真值证据（数据库日志）</h4>
                   <p class="truth-note" id="traceTruthNote"></p>
-                  <div class="sql-compare">
+                  <div class="sql-compare" id="traceSqlCompare">
                     <div class="sql-line"><span class="sql-label">基线 SQL</span><code id="traceSqlBefore"></code></div>
                     <div class="sql-line"><span class="sql-label">实际执行 SQL</span><code id="traceSqlAfter"></code></div>
                   </div>

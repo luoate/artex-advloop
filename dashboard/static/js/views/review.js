@@ -429,20 +429,28 @@ function renderTruth(detail) {
   const before = truth?.query_before || "";
   const after = truth?.query_after || "";
   const queries = Array.isArray(truth?.queries) ? truth.queries : [];
-  const evidence = (detail.success_evidence || []).map(key => evidenceNames[key] || key);
-  // 没有任何真值 SQL 可展示时隐藏整个真值块，避免出现空白占位区域。
-  if (!truth || (!before && !after && !queries.length)) {
+  const evidenceKeys = Array.isArray(detail.success_evidence) ? detail.success_evidence : [];
+  const hasSql = Boolean(before || after || queries.length);
+  // 没有 SQL 明细但存在服务端证据键时（如 XSS/SSTI/NoSQL），仍展示真值判定与证据说明。
+  if (!truth || (!hasSql && !evidenceKeys.length)) {
     $("traceTruth").hidden = true;
     return;
   }
   $("traceTruth").hidden = false;
   // 将服务端证据键转换为解释文案；未知键在 notes 中被过滤掉，但 evidence 仍保留原键名供展示。
-  const notes = (detail.success_evidence || []).map(key => evidenceNotes[key]).filter(Boolean);
+  const notes = evidenceKeys.map(key => evidenceNotes[key]).filter(Boolean);
+  text("traceTruthTitle", hasSql ? "真值证据（数据库日志）" : "真值证据（服务端判定）");
+  const prefix = hasSql
+    ? "服务端真值确认：数据库实际执行了被攻击者改写后的 SQL。"
+    : "服务端真值确认注入生效。";
   text("traceTruthNote", detail.attack_success
-    ? "服务端真值确认：数据库实际执行了被攻击者改写后的 SQL。" + (notes.join(" "))
-    : notes.join(" ") || "未记录可核验的数据库证据。");
-  appendSql($("traceSqlBefore"), before || "（未记录基线）");
-  appendSql($("traceSqlAfter"), after || "（未记录执行语句）", detail.payload?.raw || "");
+    ? prefix + notes.join(" ")
+    : notes.join(" ") || "未记录可核验的服务端证据。");
+  $("traceSqlCompare").hidden = !hasSql;
+  if (hasSql) {
+    appendSql($("traceSqlBefore"), before || "（未记录基线）");
+    appendSql($("traceSqlAfter"), after || "（未记录执行语句）", detail.payload?.raw || "");
+  }
   $("traceQueriesBlock").hidden = queries.length <= 1;
   text("traceQueriesText", queries.join("\n"));
 }

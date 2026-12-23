@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -52,6 +53,7 @@ from dashboard.annotations import Conflict as AnnotationConflict, append_decisio
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
 from dashboard.read_views import evaluation_reports, normalize_scores, recent_samples, sample_summary
+from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
     DEFAULT_ATTACK_TYPE,
@@ -111,6 +113,7 @@ from loop.automation import (
     write_campaign_record,
 )
 from loop import registry as detector_registry
+from loop.archive import detection_report
 
 
 class AnnotationInput(BaseModel):
@@ -1220,13 +1223,15 @@ def sample_detail_view(campaign_id: str, request_id: str) -> dict:
             request_id,
             lab_id=lab_id,
         )
-    # 运行中的轮次还没有样本归档：回退到网关原始录制，保证实时列表也能查看报文。
+    # 运行中的轮次还没有样本归档：回退到网关原始录制，并合并实时判定缓存，
+    # 保证实时列表与详情页都能看到真值证据、成功标记和前后 SQL。
     if detail is None:
         detail = live_sample_detail(
             ROOT / GATEWAY_RECORD,
             campaign_id,
             request_id,
             lab_id=lab_id,
+            verdict=_live_verdicts(campaign_id).get(request_id),
         )
     if detail is None:
         raise HTTPException(404, "找不到该请求的样本记录")
@@ -1495,10 +1500,10 @@ def _live_request_view(record: dict) -> dict:
     处理步骤：
     1. 解码请求体并调用 gateway.normalize.normalize_request 切分出所有候选
        输入位置（query/form/json/header 等；header 中的 cookie 不展示）；
-    2. 选择“最可能被检测/注入”的候选：优先模型证据 distilbert_svm 指定的
-       candidate_index（且该候选可展示），否则按检测证据中的 name/location
-       匹配，再否则取第一个非 header 候选；只有检测器判为 sqli 时才展示纯
-       header 候选（否则每个正常页面加载都会把 User-Agent 当成注入参数）；
+    2. 选择“最可能被检测/注入”的候选：非 header 输入始终展示，header 仅保留
+       规则检测确认载荷特征明显的值（避免把普通 curl/浏览器 User-Agent 当成
+       payload）；优先模型证据 distilbert_svm 指定的 candidate_index，否则按
+       检测证据中的 name/location 匹配，再否则取第一个非 header 候选；
     3. 归一化路由（优先 URL path，回退 record.path）、状态码、耗时等，并对
        所有字符串截断（request_id 100、timestamp 40、route 240、payload 2000）。
     容错：base64 解码失败时 body 视为空字节；detection 非 dict 视为空。
@@ -1511,7 +1516,7 @@ def _live_request_view(record: dict) -> dict:
         pass
     headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
     query = record.get("query") if isinstance(record.get("query"), dict) else {}
-    candidates = normalize_request(
+    normalized = normalize_request(
         request_id=str(record.get("request_id") or ""),
         campaign_id=str(record.get("campaign_id") or ""),
         lab_id=str(record.get("lab_id") or ""),
@@ -1523,14 +1528,28 @@ def _live_request_view(record: dict) -> dict:
         body=body,
         client_ip="",
         timestamp=str(record.get("timestamp") or ""),
-    ).candidates
-    # Cookie 不属于可展示的输入参数，先从展示候选中排除，再按是否 header 分组。
-    display_candidates = [candidate for candidate in candidates
-                          if not (candidate.location == "header" and candidate.name == "cookie")]
-    input_candidates = [candidate for candidate in display_candidates
-                        if candidate.location != "header"]
-    header_candidates = [candidate for candidate in display_candidates
-                         if candidate.location == "header"]
+    )
+    candidates = normalized.candidates
+    detection_attack_type = str(detection.get("attack_type") or DEFAULT_ATTACK_TYPE)
+    # 判断 header 值本身是否像注入载荷，而不是依赖检测器是否误报：否则模型把普通
+    # curl 请求误判为攻击时，User-Agent 仍会被当成 payload 展示。
+    header_detector = RulesDetector(attack_types=(detection_attack_type,))
+
+    def header_payload_like(candidate) -> bool:
+        result = header_detector.detect(replace(normalized, candidates=[candidate]))
+        return is_positive_label(result.label, detection_attack_type)
+
+    # Cookie 不属于可展示的输入参数，先从展示候选中排除；header 只保留载荷特征明显的值。
+    input_candidates = [
+        candidate for candidate in candidates
+        if candidate.location != "header"
+    ]
+    header_candidates = [
+        candidate for candidate in candidates
+        if candidate.location == "header" and candidate.name != "cookie"
+        and header_payload_like(candidate)
+    ]
+    selectable = input_candidates + header_candidates
 
     evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
     chosen = None
@@ -1539,7 +1558,7 @@ def _live_request_view(record: dict) -> dict:
     candidate_index = model_evidence.get("candidate_index") if isinstance(model_evidence, dict) else None
     if type(candidate_index) is int and 0 <= candidate_index < len(candidates):
         candidate = candidates[candidate_index]
-        if candidate in display_candidates:
+        if candidate in selectable:
             chosen = candidate
     # 第二优先级：按各检测证据记录的参数名与位置反向匹配候选参数。
     if chosen is None:
@@ -1547,17 +1566,14 @@ def _live_request_view(record: dict) -> dict:
             if not isinstance(value, dict):
                 continue
             name, location = value.get("name") or key, value.get("location")
-            chosen = next((candidate for candidate in display_candidates
+            chosen = next((candidate for candidate in selectable
                            if candidate.name == name and candidate.location == location), None)
             if chosen:
                 break
-    # 第三优先级：第一个非 header 输入候选；最后才考虑 header 候选。
+    # 第三优先级：第一个非 header 输入候选；最后才考虑确有注入特征的 header 候选。
     if chosen is None and input_candidates:
         chosen = input_candidates[0]
-    detection_attack_type = str(detection.get("attack_type") or DEFAULT_ATTACK_TYPE)
-    if chosen is None and is_positive_label(detection.get("label"), detection_attack_type) and header_candidates:
-        # 只有当检测器标记为攻击类型时才展示纯 header 请求，否则每个正常的
-        # 浏览器/curl 页面加载都会把客户端 User-Agent 显示成注入参数。
+    if chosen is None and header_candidates:
         chosen = header_candidates[0]
 
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
@@ -1903,16 +1919,23 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
             raise HTTPException(404, "该请求 ID 重复，无法唯一定位")
         page = index // limit
     start = page * limit
-    unique_total = sum(1 for row in rows if row["identifiable"])
+    unique_rows = [row for row in rows if row["identifiable"]]
+    unique_total = len(unique_rows)
     pending = sum(1 for row in rows if row["request_label"] == "unknown")
+    attack_type = next(
+        (row.get("attack_type") for row in rows if row.get("attack_type")),
+        DEFAULT_ATTACK_TYPE,
+    )
     return {
         "campaign_id": campaign_id, "available": True, "source": "live",
         "revision": None,
         "summary": {
             "present": True, "total": len(rows), "conflicts": 0,
-            "ambiguous": len(rows) - unique_total, "evidence": 0,
+            "ambiguous": len(rows) - unique_total,
+            "attack_type": attack_type,
+            "evidence": sum(1 for row in rows if row["has_evidence"]),
             "pending": pending,
-            "detection": {},
+            "detection": detection_report(unique_rows, attack_type),
         },
         "routes": routes, "statuses": statuses,
         "scope_total": len(visible),

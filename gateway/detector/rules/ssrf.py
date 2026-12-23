@@ -31,6 +31,20 @@ RULES: list[tuple[str, float, re.Pattern]] = [
     ("ssrf_metadata_host", 0.85, re.compile(
         r"\b(?:metadata\.google\.internal|metadata\.azure|instance-data)\b", re.IGNORECASE,
     )),
+    # 十进制/十六进制/八进制/IPv6 形式的回环地址。
+    ("ssrf_obfuscated_loopback", 0.88, re.compile(
+        r"https?://(?:0x7f0{5}1|2130706433|0177\.0\.0\.1|0x7f\.0\.0\.1|"
+        r"\[::(?:ffff:)?127\.0\.0\.1\])|"
+        r"\b(?:0x7f0{5}1|2130706433|0177\.0\.0\.1)\b",
+        re.IGNORECASE,
+    )),
+    # 协议相对 URL（//127.0.0.1/...）。
+    ("ssrf_scheme_relative", 0.84, re.compile(
+        r"(?<![:/\w])//(?:localhost|127\.0\.0\.1|0\.0\.0\.0|169\.254\.169\.254|"
+        r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
+        r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?:[:/]|$)",
+        re.IGNORECASE,
+    )),
 ]
 
 THRESHOLD = 0.5
@@ -38,7 +52,8 @@ THRESHOLD = 0.5
 _TAG_FAMILIES = (
     ("cloud_metadata", {"ssrf_cloud_metadata", "ssrf_metadata_host"}),
     ("file_scheme", {"ssrf_file_scheme", "ssrf_ftp_scheme"}),
-    ("internal_http", {"ssrf_internal_http", "ssrf_loopback_port"}),
+    ("internal_http", {"ssrf_internal_http", "ssrf_loopback_port",
+                       "ssrf_obfuscated_loopback", "ssrf_scheme_relative"}),
 )
 
 

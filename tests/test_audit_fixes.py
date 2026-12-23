@@ -332,7 +332,13 @@ def test_live_evaluator_marks_unflushed_request_pending_then_confirms(tmp_path, 
         def verdict(self, request_id, *args, **kwargs):
             if request_id not in self.statements:
                 return GroundTruth(request_id=request_id, success=False)
-            return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"])
+            return GroundTruth(
+                request_id=request_id, success=True, evidence=["query_struct_diff"],
+                queries=["SELECT * FROM users WHERE id = 1' OR 1=1--"],
+                query_before="SELECT * FROM users WHERE id = 1",
+                query_after="SELECT * FROM users WHERE id = 1' OR 1=1--",
+                confidence="high",
+            )
 
     provider = _LogProvider()
     state = CampaignState(campaign_id="c-pending-live", mode="live", goal="测试",
@@ -357,6 +363,14 @@ def test_live_evaluator_marks_unflushed_request_pending_then_confirms(tmp_path, 
     cached = automation.load_live_verdicts("c-pending-live")["r-pending"]
     assert cached["confirmed"] is True and cached["success"] is True
     assert cached["evidence"] == ["query_struct_diff"]
+    assert cached["ground_truth"]["success"] is True
+    assert cached["ground_truth"]["evidence"] == ["query_struct_diff"]
+    assert cached["ground_truth"]["confidence"] == "high"
+    assert cached["ground_truth"]["query_before"] == "SELECT * FROM users WHERE id = 1"
+    assert cached["ground_truth"]["query_after"] == "SELECT * FROM users WHERE id = 1' OR 1=1--"
+    assert cached["ground_truth"]["queries"] == ["SELECT * FROM users WHERE id = 1' OR 1=1--"]
+    assert cached["confidence"] == "high"
+    assert cached["payload"]["raw"] == "1' OR 1=1--"
 
 
 def test_failed_campaign_still_settles_evaluation(tmp_path, monkeypatch):

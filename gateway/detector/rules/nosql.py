@@ -28,6 +28,11 @@ _JSON_OPERATOR_RE = re.compile(
     r"\{\s*['\"]?\$(?:ne|gt|gte|lt|lte|regex|in|nin|or|and|where|exists)\b",
     re.IGNORECASE,
 )
+_QUERY_TAUTOLOGY_RE = re.compile(
+    r"['\"]\s*(?:\|\||&&)\s*['\"][^'\"]*['\"]\s*(?:==|===|!=|!==)|"
+    r"['\"]\s*(?:\|\||&&)\s*(?:true|1)\b",
+    re.IGNORECASE,
+)
 
 RULES: list[tuple[str, float, re.Pattern]] = [
     ("nosql_operator", 0.90, _OPERATOR_RE),
@@ -35,12 +40,14 @@ RULES: list[tuple[str, float, re.Pattern]] = [
     ("nosql_js_where", 0.89, _JS_WHERE_RE),
     ("nosql_js_sleep", 0.91, _JS_SLEEP_RE),
     ("nosql_json_operator", 0.92, _JSON_OPERATOR_RE),
+    ("nosql_query_tautology", 0.90, _QUERY_TAUTOLOGY_RE),
 ]
 
 THRESHOLD = 0.5
 
 _TAG_FAMILIES = (
-    ("javascript", {"nosql_js_syntax", "nosql_js_where", "nosql_js_sleep"}),
+    ("javascript", {"nosql_js_syntax", "nosql_js_where", "nosql_js_sleep",
+                    "nosql_query_tautology"}),
     ("operator", {"nosql_operator", "nosql_json_operator"}),
 )
 

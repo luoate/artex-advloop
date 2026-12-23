@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import base64
 import re
 
 from gateway.detector.base import Candidate, DetectionResult, NormalizedRequest
@@ -43,6 +44,13 @@ RULES: list[tuple[str, float, re.Pattern]] = [
         r"\b(and|or)\b\s*\(?\s*\d+\s*=\s*\d+"
         r"|\b(substr|substring|ascii|length|mid|left|right)\s*\("
     )),
+    # MySQL 逻辑或（||）形式的恒真/报错/时间盲注。
+    ("logical_or", 0.88, re.compile(
+        r"\|\|\s*(?:\d+\s*=\s*\d+|"
+        r"(?:sleep|benchmark|pg_sleep|extractvalue|updatexml)\s*\(|"
+        r"\d+\s+union\s+select\b|true\b|false\b)",
+        re.IGNORECASE,
+    )),
     # 数字型上下文。
     ("numeric_context", 0.70, re.compile(
         r"^\s*-?\d+\s*(?:['\"]|;|--|#|/\*|\b(and|or|union|select)\b)"
@@ -63,27 +71,61 @@ def _quote_imbalance(value: str) -> bool:
     return (value.count("'") % 2 == 1) or (value.count('"') % 2 == 1)
 
 
+def _decode_base64_values(value: str) -> list[str]:
+    """从候选文本中提取并解码可打印的 Base64 片段（支持 cookie 的 name=value 形式）。"""
+    results: list[str] = []
+    for token in re.findall(r"[A-Za-z0-9+/]{8,}={0,2}", value or ""):
+        if len(token) > 4096:
+            continue
+        padded = token + "=" * (-len(token) % 4)
+        try:
+            decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not decoded:
+            continue
+        printable = sum(ch.isprintable() for ch in decoded) / len(decoded)
+        if printable >= 0.9 and decoded not in results:
+            results.append(decoded)
+    return results
+
+
 def _match_candidate(candidate: Candidate) -> tuple[list[str], list[float], dict]:
     """对单个候选文本应用 SQLi 规则，返回 (hits, weights, evidence)。"""
     text = candidate.skeleton if candidate.skeleton else candidate.decoded.lower()
-    compacted = compact(candidate.decoded)
+    decoded = candidate.decoded or ""
+    compacted = compact(decoded)
     subjects = {text, compacted}
+    b64_values = _decode_base64_values(decoded)
+    b64_subjects: dict[str, str] = {}
+    for b64 in b64_values:
+        subjects.add(b64)
+        subjects.add(compact(b64))
+        b64_subjects[b64] = b64
+        b64_subjects[compact(b64)] = b64
     hits: list[str] = []
     weights: list[float] = []
     evidence: dict = {}
+    b64_matched = ""
     for tag, weight, pattern in RULES:
         if tag == "quote_imbalance":
-            if _quote_imbalance(candidate.decoded):
+            if _quote_imbalance(decoded) or any(_quote_imbalance(b64) for b64 in b64_values):
                 hits.append(tag)
                 weights.append(weight)
-                evidence[tag] = candidate.decoded
+                evidence[tag] = decoded
             continue
         for subject in subjects:
             if pattern.search(subject):
                 hits.append(tag)
                 weights.append(weight)
-                evidence[tag] = candidate.decoded
+                evidence[tag] = decoded
+                if subject in b64_subjects and tag != "comment_terminator":
+                    b64_matched = b64_subjects[subject]
                 break
+    if b64_matched:
+        hits.append("base64_encoded")
+        weights.append(0.70)
+        evidence["base64_encoded"] = b64_matched
     return hits, weights, evidence
 
 

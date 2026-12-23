@@ -120,7 +120,8 @@ def test_replay_harness_cookie_header_xml_and_prime():
                            "raw": "x' AND 1=1-- ", "location": "header",
                            "extra": {"uname": "admin", "passwd": "admin", "submit": "Submit"}})
     kwargs = client.calls[0][2]
-    assert kwargs["headers"]["User-Agent"] == "x' AND 1=1-- "
+    # HTTP 头不允许尾随空白；MySQL 的 " -- " 注释改写为等价且合法的 "-- -"。
+    assert kwargs["headers"]["User-Agent"] == "x' AND 1=1-- -"
     assert "uname=admin" in kwargs["content"]
 
     client = _RecordingClient()
@@ -130,6 +131,43 @@ def test_replay_harness_cookie_header_xml_and_prime():
     kwargs = client.calls[0][2]
     assert kwargs["headers"]["content-type"] == "application/xml"
     assert "<secret>x'-- </secret>" in kwargs["content"]
+
+
+def test_replay_harness_sanitizes_trailing_space_in_cookie_header():
+    harness = ReplayHarness("http://127.0.0.1:8080", campaign_id="c-safe", lab_id="sqli-labs")
+    client = _RecordingClient()
+    harness._send(client, {
+        "method": "GET", "path": "/Less-20/", "param": "uname",
+        "raw": "admin' OR '1'='1'-- ", "location": "cookie",
+    })
+    headers = client.calls[0][2]["headers"]
+    cookie = next(value for key, value in headers.items() if key.lower() == "cookie")
+    assert cookie == "uname=admin' OR '1'='1'-- -"
+    # 真实 httpx 客户端必须能发送该请求头（此前尾随空格会触发 LocalProtocolError）。
+    import httpx
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return None
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(trust_env=False, timeout=3) as client:
+            response = client.get(
+                f"http://127.0.0.1:{server.server_address[1]}/", headers=headers,
+            )
+            assert response.status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_capture_baseline_cookie_send_param_prime_and_raw_body(monkeypatch):
