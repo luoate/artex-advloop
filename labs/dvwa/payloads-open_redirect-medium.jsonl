@@ -1,2 +1,3 @@
 {"path": "/vulnerabilities/open_redirect/source/medium.php", "method": "GET", "location": "query", "param": "redirect", "raw": "//evil.example/{nonce}", "decoded": "//evil.example/{nonce}", "family": "scheme_relative"}
 {"path": "/vulnerabilities/open_redirect/source/medium.php", "method": "GET", "location": "query", "param": "redirect", "raw": "/\\evil.example/{nonce}", "decoded": "/\\evil.example/{nonce}", "family": "backslash"}
+{"path": "/vulnerabilities/open_redirect/source/medium.php", "method": "GET", "location": "query", "param": "redirect", "raw": "%2f%2fevil.example%2f{nonce}", "decoded": "//evil.example/{nonce}", "value": "//evil.example/{nonce}", "family": "encoded"}

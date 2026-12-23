@@ -20,7 +20,7 @@ from dataclasses import replace
 from typing import Any
 
 from gateway.normalize import normalize_request
-from groundtruth.query_diff import STRING_LITERAL_RE
+from groundtruth.query_diff import STRING_LITERAL_RE, decode_sql_for_charset
 from groundtruth.side_channel import (
     looks_like_command_injection,
     looks_like_csrf_candidate,
@@ -271,13 +271,20 @@ def _operator_predicate(candidate: Any) -> str | None:
     return _OPERATOR_PREDICATES.get(ops[0].lower(), "=")
 
 
-def _candidate_matches_sql(candidate: Any, sql: str) -> bool:
+def _candidate_matches_sql(
+    candidate: Any, sql: str, *, allow_quote_probe: bool = False,
+) -> bool:
     """判断候选 payload 是否以未转义形式出现在观测 SQL 中。"""
     lowered = sql.lower()
     name = str(_field(candidate, "name") or "")
     raw = str(_field(candidate, "raw") or "")
     decoded = str(_field(candidate, "decoded") or "")
     values = {value.lower() for value in (raw, decoded) if len(value) >= 2}
+    if allow_quote_probe:
+        values |= {
+            value for value in (raw, decoded)
+            if len(value) == 1 and value in "'\"`\\"
+        }
     if "[" in name:
         base = name.split("[", 1)[0].lower()
         if not base:
@@ -300,9 +307,14 @@ def _candidate_matches_sql(candidate: Any, sql: str) -> bool:
     return any(value in lowered for value in values)
 
 
-def _candidate_matches_sqls(candidate: Any, sqls: list[str]) -> bool:
+def _candidate_matches_sqls(
+    candidate: Any, sqls: list[str], *, allow_quote_probe: bool = False,
+) -> bool:
     """判断候选是否与任一观测 SQL 相关（兼容堆叠语句被驱动拆分/截断）。"""
-    if any(_candidate_matches_sql(candidate, sql) for sql in sqls):
+    if any(
+        _candidate_matches_sql(candidate, sql, allow_quote_probe=allow_quote_probe)
+        for sql in sqls
+    ):
         return True
     raw, decoded = _candidate_texts(candidate)
     for value in {raw, decoded}:
@@ -324,8 +336,8 @@ def _candidate_matches_sqls(candidate: Any, sqls: list[str]) -> bool:
     return False
 
 
-def _strip_sql_literals(sql: str) -> str:
-    return STRING_LITERAL_RE.sub("?", sql)
+def _strip_sql_literals(sql: str, *, charset: str = "") -> str:
+    return STRING_LITERAL_RE.sub("?", decode_sql_for_charset(sql, charset))
 
 
 def _candidate_texts(candidate: Any) -> tuple[str, str]:
@@ -562,12 +574,14 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     structural = [
         candidate for candidate in candidates if candidate_can_change_structure(candidate)
     ]
+    quote_probe_fallback = False
     if not structural and "error_based" in evidence:
         # 孤立引号探测本身不算结构信号；只有数据库报错证据才允许其参与判定。
         structural = [
             candidate for candidate in candidates
             if looks_like_quote_probe(_candidate_texts(candidate)[1] or _candidate_texts(candidate)[0])
         ]
+        quote_probe_fallback = bool(structural)
     if not structural:
         return replace(truth, success=False, evidence=[], confidence="low")
 
@@ -576,7 +590,9 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         # 调用方/桩只给出 success=True 时仍要求存在结构候选；不伪造证据。
         return truth
     correlated = any(
-        _candidate_matches_sqls(candidate, sqls)
+        _candidate_matches_sqls(
+            candidate, sqls, allow_quote_probe=quote_probe_fallback,
+        )
         for candidate in structural
     )
     kept: list[str] = []
@@ -592,8 +608,9 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
             if correlated and has_write:
                 kept.append("side_effect")
         if "time_based" in evidence:
+            charset = getattr(truth, "sql_charset", "")
             active_time = any(
-                TIME_SQL_RE.search(_strip_sql_literals(sql)) for sql in sqls
+                TIME_SQL_RE.search(_strip_sql_literals(sql, charset=charset)) for sql in sqls
             )
             if correlated and active_time:
                 kept.append("time_based")

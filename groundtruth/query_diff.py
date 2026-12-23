@@ -26,9 +26,27 @@ NUMBER_LITERAL_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\
 ORDER_BY_KEY_RE = re.compile(
     r"(?i)(\border\s+by\s+)([A-Za-z_][\w.]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![(\w.])"
 )
+# 这些多字节字符集的尾字节范围包含 0x5C（反斜杠）；GBK 等连接下
+# `丁\'` 的原始字节 `E4 B8 81 5C 27` 会被服务端解析为“涓乗'”，引号已闭合。
+MULTIBYTE_ESCAPE_CHARSETS = {
+    "gbk", "gb2312", "gb18030", "big5", "cp932", "shift_jis", "sjis", "euckr",
+}
 
 
-def normalize_sql(sql: str) -> str:
+def decode_sql_for_charset(sql: str, charset: str = "") -> str:
+    """按连接的字符集重新解释日志中的 SQL 文本，还原服务端实际解析结果。"""
+    name = charset.strip().strip("'\"").lower()
+    if name not in MULTIBYTE_ESCAPE_CHARSETS:
+        return sql
+    codec = "cp932" if name in {"sjis", "shift_jis"} else name
+    raw = sql.encode("utf-8", errors="surrogateescape")
+    try:
+        return raw.decode(codec, errors="replace")
+    except (LookupError, UnicodeError):
+        return sql
+
+
+def normalize_sql(sql: str, *, charset: str = "") -> str:
     """把 SQL 归一化为用于基线对比的规范结构形式。
 
     处理步骤：
@@ -41,11 +59,14 @@ def normalize_sql(sql: str) -> str:
 
     参数:
         sql: 原始 SQL 文本。
+        charset: 数据库连接字符集；非 ASCII 多字节字符集会吞掉反斜杠时按该字符集解码。
 
     返回:
         规范化后的 SQL 字符串；两条仅字面量不同的等价查询会得到相同结果。
     """
-    formatted = sqlparse.format(sql, strip_comments=True, keyword_case="lower")
+    formatted = sqlparse.format(
+        decode_sql_for_charset(sql, charset), strip_comments=True, keyword_case="lower",
+    )
     formatted = WHITESPACE_RE.sub(" ", formatted).strip().rstrip(";")
     formatted = ORDER_BY_KEY_RE.sub(r"\1?ord", formatted)
     # 先替换字符串再替换数字，避免字符串内部数字被单独替换。

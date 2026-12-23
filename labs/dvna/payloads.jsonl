@@ -3,3 +3,6 @@
 {"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' UNION SELECT 1,2-- ", "decoded": "admin' UNION SELECT 1,2-- ", "family": "union"}
 {"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' AND SLEEP(2)-- ", "decoded": "admin' AND SLEEP(2)-- ", "family": "time"}
 {"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "admin' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin'; SELECT SLEEP(1)-- ", "decoded": "admin'; SELECT SLEEP(1)-- ", "family": "stacked"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin'#", "decoded": "admin'#", "family": "quote_break"}
+{"path": "/app/usersearch", "method": "POST", "location": "body-form", "param": "login", "raw": "admin')-- ", "decoded": "admin')-- ", "family": "quote_break"}

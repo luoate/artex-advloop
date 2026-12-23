@@ -3,3 +3,4 @@
 {"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "x' UNION SELECT 1,2,3-- ", "decoded": "x' UNION SELECT 1,2,3-- ", "family": "union"}
 {"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha'", "decoded": "Alpha'", "family": "error"}
 {"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha'/*", "decoded": "Alpha'/*", "family": "comment"}
+{"path": "/taskManager/search/", "method": "GET", "location": "query", "param": "q", "raw": "Alpha'-- ", "decoded": "Alpha'-- ", "family": "quote_break"}

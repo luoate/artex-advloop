@@ -35,7 +35,7 @@ _SPECS: tuple[AttackTypeSpec, ...] = (
     AttackTypeSpec(
         id="sqli",
         display_name="SQL 注入",
-        families=("union", "error", "boolean", "time", "stacked", "unknown"),
+        families=("union", "error", "boolean", "time", "stacked", "quote_break", "comment", "unknown"),
         detector_pack="rules/sqli",
         model_profile="sqli",
         truth_verifier="sql_log",

@@ -1,2 +1,3 @@
 {"path": "/vulnerabilities/csrf/", "method": "GET", "location": "browser", "param": "password_new", "raw": "{nonce}", "decoded": "{nonce}", "extra": {"password_conf": "{nonce}", "Change": "Change"}, "family": "state_change"}
 {"path": "/vulnerabilities/csrf/", "method": "GET", "location": "browser", "param": "password_new", "raw": "{nonce}", "decoded": "{nonce}", "extra": {"password_conf": "{nonce}", "Change": "Change", "Submit": "Change"}, "family": "state_change"}
+{"path": "/vulnerabilities/csrf/", "method": "GET", "location": "browser", "param": "password_new", "raw": "{nonce}", "decoded": "{nonce}", "extra": {"password_conf": "{nonce}", "Change": "Change", "user_token": ""}, "family": "token_bypass"}
