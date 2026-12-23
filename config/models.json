@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "default_profile": "distilbert-svm-seed42",
+  "default_profile": "http-172.18.37.21.8092",
   "profiles": [
     {
-      "id": "distilbert-svm-seed42",
-      "name": "DistilBERT-SVM · seed42",
-      "description": "基于 DistilBERT [CLS] 768 维向量的 SVM 检测器。",
-      "base_url": "http://127.0.0.1:8091",
+      "id": "http-172.18.37.21.8092",
+      "name": "linersvc",
+      "description": "",
+      "base_url": "http://127.0.0.1:8092",
       "timeout_s": 3.0,
-      "expected_model_version": "distilbert-svm-samples-black-white-seed42-v1",
+      "expected_model_version": "",
       "on_error": "allow"
     }
   ]
