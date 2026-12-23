@@ -1627,6 +1627,8 @@ async function loadHistoryPage(state = stateData(), force = false) {
 
 // 运行控制区靶场下拉框（#runLab）选项列表上次渲染签名
 let runLabSignature = "";
+// 运行控制区攻击类型下拉框（#runAttackType）选项列表上次渲染签名
+let runAttackTypeSignature = "";
 // 远程靶场（Vulfocus）列表状态与请求序号
 let remoteLabs = {
   loaded: false, loading: false, configured: true, ok: false,
@@ -1671,6 +1673,42 @@ function syncRunLabOptions(state) {
   }));
   if (labs.some((lab) => lab.lab_id === previous)) select.value = previous;
   else select.value = labs[0].lab_id;
+}
+
+/**
+ * 同步“启动实验”弹窗中的攻击类型下拉选项（#runAttackType）。
+ * 选项来自所选靶场「已集成且可运行」的支持列表（lab.attack_types），中文名取自
+ * state.attack_types 元数据；远程靶场仅支持 SQLi。使用签名避免重复重建，
+ * 重建时尽量保留用户原选择，否则回退到该靶场第一个支持的类型。
+ * @param {object} state 全局状态。
+ * @param {string} labId 当前所选本地靶场 id（远程时为空串）。
+ * @param {boolean} isRemote 是否选择远程靶场来源。
+ * @returns {string} 当前选中的攻击类型 id。
+ */
+function syncRunAttackTypeOptions(state, labId, isRemote) {
+  const select = $("runAttackType");
+  if (!select) return "sqli";
+  const lab = (state.lab_catalog || []).find((item) => item.lab_id === labId);
+  let supported = isRemote
+    ? ["sqli"]
+    : (Array.isArray(lab?.attack_types) && lab.attack_types.length ? lab.attack_types : ["sqli"]);
+  supported = [...new Set(supported)];
+  const labels = new Map((state.attack_types || []).map((item) => [item.id, item.display_name || item.id]));
+  const signature = supported.map((id) => `${id}:${labels.get(id) || id}`).join("|");
+  if (signature !== runAttackTypeSignature) {
+    runAttackTypeSignature = signature;
+    const previous = select.value;
+    select.replaceChildren(...supported.map((id) => {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = labels.get(id) || id;
+      return option;
+    }));
+    if (supported.includes(previous)) select.value = previous;
+    else select.value = supported[0];
+  }
+  if (!supported.includes(select.value)) select.value = supported[0];
+  return select.value || "sqli";
 }
 
 /**
@@ -1789,6 +1827,7 @@ function renderRunControls(state) {
   $("runRemoteSearchField").hidden = !isRemote;
   const sortedRemote = isRemote ? syncRemoteLabOptions() : [];
   const labId = isRemote ? "" : ($("runLab").value || "sqli-labs");
+  const attackType = syncRunAttackTypeOptions(state, labId, isRemote);
   const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
   const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
   const lab = isRemote
@@ -1814,7 +1853,7 @@ function renderRunControls(state) {
       remoteLabs.ok, remoteLabs.error, sortedRemote.length]
     : [];
   const controlsSignature = JSON.stringify([
-    running, connected, isRemote, labId, remoteId, remoteSignature, labReady, isSelectedRun,
+    running, connected, isRemote, labId, attackType, remoteId, remoteSignature, labReady, isSelectedRun,
     target, level, mode, state.indexOnly, selected.campaign_id || "", state.campaign?.campaign_id || "",
     startingCampaign, stoppingCampaign,
   ]);
@@ -1823,6 +1862,12 @@ function renderRunControls(state) {
   // 仅本地支持安全等级的靶场（DVWA/bWAPP）显示难度字段
   const hasLevels = labId === "dvwa" || labId === "bwapp";
   $("runDvwaLevelField").hidden = isRemote || !hasLevels;
+  const goalInput = $("runGoal");
+  if (goalInput) {
+    goalInput.placeholder = attackType === "xss"
+      ? "留空使用靶场默认目标：反射型 XSS 家族覆盖（script/event/attribute/javascript_uri/svg），载荷带唯一标记 gt_<随机串>，响应未转义可执行反射才算成功…"
+      : "留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本…";
+  }
   // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动或远程环境可选
   $("runStart").disabled = startingCampaign || running || !connected || !labReady;
   $("runStop").hidden = !isSelectedRun;
@@ -1973,7 +2018,7 @@ async function startCampaign() {
   }
   const timeoutMin = timeout <= 0 ? 0 : timeout;
   const disabledFields = [
-    "runSource", "runLab", "runRemoteLab", "runRemoteSearch",
+    "runSource", "runLab", "runAttackType", "runRemoteLab", "runRemoteSearch",
     "runDvwaLevel", "runMode", "runTimeout", "runGoal",
   ];
   startingCampaign = true;
@@ -1992,6 +2037,7 @@ async function startCampaign() {
       method: "POST",
       body: JSON.stringify({
         lab_id: isRemote ? `vulfocus:${$("runRemoteLab").value}` : $("runLab").value,
+        attack_type: isRemote ? "sqli" : ($("runAttackType").value || "sqli"),
         security_level: !isRemote && ["dvwa", "bwapp"].includes($("runLab").value) ? $("runDvwaLevel").value : undefined,
         mode: isRemote ? "live" : $("runMode").value,
         goal,
@@ -2177,6 +2223,7 @@ export function init() {
   });
   $("runRemoteLab").addEventListener("change", () => renderRunControls(stateData()));
   $("runDvwaLevel").addEventListener("change", () => renderRunControls(stateData()));
+  $("runAttackType").addEventListener("change", () => renderRunControls(stateData()));
   // 历史表格事件委托：优先处理重试按钮，其次处理实验轮次链接点击
   $("historyBody").addEventListener("click", (event) => {
     if (event.target.closest("[data-history-retry]")) {

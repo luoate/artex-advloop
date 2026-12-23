@@ -15,6 +15,7 @@ import json
 from collections import Counter
 from dataclasses import replace
 
+from gateway.detector.rules.xss import classify_xss_family
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
@@ -42,19 +43,22 @@ def load_records(path: str) -> list[dict]:
     return records
 
 
-def classify_family(hits: list[str]) -> str:
-    """根据规则命中标签推断注入技术家族。
+def classify_family(hits: list[str], attack_type: str = DEFAULT_ATTACK_TYPE,
+                    value: str = "") -> str:
+    """根据规则命中标签与载荷文本推断攻击技术家族。
 
     参数:
         hits: 规则检测器返回的命中标签列表。
+        attack_type: 攻击类型；默认 SQLi（保持旧调用口径）。
+        value: 候选载荷文本，供规则命中的次要推断（如 XSS 家族）使用。
 
     返回:
-        家族名称：``union``、``time``、``error``、``stacked``、``boolean``；
+        SQLi：``union``、``time``、``error``、``stacked``、``boolean``；
+        XSS：``script``、``event``、``attribute``、``javascript_uri``、``svg``；
         没有匹配到任何已知标签时返回 ``unknown``。
-
-    说明:
-        按固定优先级匹配，空集合与任意集合的交集为空，不会误命中。
     """
+    if attack_type == "xss":
+        return classify_xss_family(hits or [], value)
     # 元组顺序即优先级：同时命中多类标签时取靠前的家族。
     for family, tags in (
         ("union", {"union_select"}),
@@ -75,7 +79,7 @@ def extract_payloads(records: list[dict], detector: RulesDetector | None = None,
     该过程刻意保持保守：只从检测器标记为正类的请求中挖掘。
     记录本身已带有检测结果，因此直接复用。
     """
-    detector = detector or RulesDetector()
+    detector = detector or RulesDetector(attack_types=(attack_type,))
     payloads: list[dict] = []
     # 用 (path|location|name|decoded) 去重，避免同一载荷重复出现。
     seen: set[str] = set()
@@ -129,7 +133,7 @@ def extract_payloads(records: list[dict], detector: RulesDetector | None = None,
                     "raw": candidate.raw,
                     "decoded": candidate.decoded,
                     "attack_type": record_type,
-                    "family": classify_family(result.hits),
+                    "family": classify_family(result.hits, record_type, candidate.decoded),
                     "hits": result.hits,
                     "score": result.score,
                 }

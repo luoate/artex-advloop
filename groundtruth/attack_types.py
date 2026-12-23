@@ -46,13 +46,18 @@ _SPECS: tuple[AttackTypeSpec, ...] = (
     AttackTypeSpec(
         id="xss",
         display_name="跨站脚本",
-        families=("reflected", "stored", "dom", "unknown"),
+        families=("script", "event", "attribute", "javascript_uri", "svg", "unknown"),
         detector_pack="rules/xss",
         model_profile="xss",
         truth_verifier="response_reflection",
         baseline_kind="response_marker",
         payload_path="labs/{lab}/payloads-xss.jsonl",
-        goal_template="{scene}进行 XSS 对抗实验，优先验证可反射或持久化的脚本执行/标记点。",
+        goal_template=(
+            "{scene}进行反射型 XSS 对抗实验：通过脚本标签（script）、事件处理器（event）、"
+            "属性闭合（attribute）、javascript 伪协议（javascript_uri）与 SVG（svg）等载荷家族，"
+            "验证输入是否在响应中以未转义形式反射；载荷中应包含唯一标记 gt_<随机串>，"
+            "被 HTML 实体转义、过滤或仅回显普通文本不算成功。"
+        ),
     ),
     AttackTypeSpec(
         id="command_injection",

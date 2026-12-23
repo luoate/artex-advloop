@@ -1,0 +1,11 @@
+[
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/xss_r/",
+    "param": "name",
+    "benign": "Alice",
+    "extra": {
+      "Submit": "Submit"
+    }
+  }
+]

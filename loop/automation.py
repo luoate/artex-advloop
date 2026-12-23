@@ -67,11 +67,18 @@ LIVE_EVAL_DIR = "reports/live"
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
 
-def set_active_campaign(campaign_id: str, lab_id: str = "") -> None:
-    """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign 与 lab。"""
+def set_active_campaign(campaign_id: str, lab_id: str = "", attack_type: str = "") -> None:
+    """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign 与 lab。
+
+    当实验攻击类型不是默认 SQLi 时额外写入 ``attack_type``，网关据此启用对应
+    规则包与拦截策略。
+    """
     ACTIVE_CAMPAIGN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    data = {"campaign_id": campaign_id, "lab_id": lab_id}
+    if attack_type:
+        data["attack_type"] = attack_type
     tmp = ACTIVE_CAMPAIGN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"campaign_id": campaign_id, "lab_id": lab_id}), encoding="utf-8")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
     os.replace(tmp, ACTIVE_CAMPAIGN_FILE)
 
 
@@ -375,21 +382,18 @@ def read_records_since(
     return records
 
 
-def _guess_family(value: str) -> str:
-    """当规则检测器没有命中特征时，按关键字启发式猜测 SQLi 技术家族。
+def _guess_family(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
+    """当规则检测器没有命中特征时，按关键字启发式猜测攻击技术家族。
 
     参数：
       value: 候选参数解码后的文本（通常为 payload）。
+      attack_type: 攻击类型；XSS 使用脚本/事件/属性/伪协议/SVG 家族，其余按 SQLi。
     返回：
-      union / time / error / stacked / boolean / unknown 之一。
-    判定顺序（短路）：
-      1. 含 union -> union（覆盖 UNION SELECT / UNION VALUES 等变体）；
-      2. 含 sleep/benchmark/pg_sleep/waitfor delay -> time；
-      3. 含报错注入函数或数据库函数探测 -> error；
-      4. 含分号且后接 select/insert/update/delete/drop 等语句 -> stacked；
-      5. 含布尔逻辑/比较/算术运算符 -> boolean；
-      6. 否则 unknown。
+      SQLi: union / time / error / stacked / boolean / unknown；
+      XSS: script / event / attribute / javascript_uri / svg / unknown。
     """
+    if attack_type == "xss":
+        return classify_family([], "xss", value)
     lowered = (value or "").lower()
     if "union" in lowered:
         return "union"
@@ -422,10 +426,21 @@ def _guess_family(value: str) -> str:
     return "unknown"
 
 
-def _suspicion_score(value: str) -> int:
-    """给候选值打一个“像 SQL 注入载荷”的启发式分数，用于无规则命中时挑选 payload。"""
+def _suspicion_score(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> int:
+    """给候选值打一个“像注入载荷”的启发式分数，用于无规则命中时挑选 payload。"""
     text = value or ""
     lowered = text.lower()
+    if attack_type == "xss":
+        score = 0
+        for token, weight in (
+            ("<script", 6), ("<svg", 5), ("javascript:", 5), ("onerror", 5),
+            ("onload", 5), ("onmouseover", 5), ("onfocus", 4), ("onclick", 4),
+            ("<iframe", 4), ("<img", 4), ("alert(", 3), ("document.cookie", 3),
+            ("\"", 1), ("'", 1), ("<", 2), (">", 2),
+        ):
+            if token in lowered:
+                score += weight
+        return score
     score = 0
     for token, weight in (
         ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
@@ -483,7 +498,7 @@ def _payload_from_record(record: dict, truth=None,
         "decoded": "",
         "location": "",
         "param": "",
-        "family": classify_family(detection.get("hits") or []),
+        "family": classify_family(detection.get("hits") or [], attack_type),
     }
     body = base64.b64decode(record.get("body_b64") or "")
     normalized = normalize_request(
@@ -511,7 +526,7 @@ def _payload_from_record(record: dict, truth=None,
     if not candidates:
         return empty
 
-    detector = RulesDetector()
+    detector = RulesDetector(attack_types=(attack_type,)) if attack_type in ("sqli", "xss") else RulesDetector()
     best = None
     for candidate in candidates:
         # 单候选重打分：先看是否命中 sqli，其次看规则分数。
@@ -527,7 +542,7 @@ def _payload_from_record(record: dict, truth=None,
         rank = (
             1 if is_positive_label(result.label, attack_type) else 0,
             round(result.score, 4),
-            _suspicion_score(candidate.decoded),
+            _suspicion_score(candidate.decoded, attack_type),
         )
         if best is None or rank > best[0]:
             best = (rank, candidate, result)
@@ -535,7 +550,7 @@ def _payload_from_record(record: dict, truth=None,
         return empty
 
     (_flagged, _score, _suspicion), candidate, result = best
-    family = classify_family(result.hits) if result.hits else _guess_family(candidate.decoded)
+    family = classify_family(result.hits, attack_type, candidate.decoded) if result.hits else _guess_family(candidate.decoded, attack_type)
     return {
         "raw": candidate.raw,
         "decoded": candidate.decoded,
@@ -546,7 +561,7 @@ def _payload_from_record(record: dict, truth=None,
 
 
 def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str,
-                        attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+                        attack_type: str | None = None) -> dict:
     """把一条网关记录 + 真值判定转换为规范样本字典。
 
     参数：
@@ -578,10 +593,11 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
       计算 is_attack/success/evaded（区分纯正常页面流量）。
     """
     detection = record.get("detection") or {}
+    # 以本轮 campaign 的攻击类型为准，避免检测器在 benign 结果上回退为默认 sqli。
     attack_type = normalize_attack_type(
-        detection.get("attack_type") or attack_type, default=attack_type,
+        attack_type or detection.get("attack_type"), default=DEFAULT_ATTACK_TYPE,
     )
-    family = classify_family(detection.get("hits") or [])
+    family = classify_family(detection.get("hits") or [], attack_type)
     payload = _payload_from_record(record, truth, attack_type)
     if payload["family"] == "unknown":
         # payload 候选未能归类时，尽量沿用检测命中给出的家族。
@@ -832,14 +848,20 @@ class _LiveEvaluator:
         self.pending: dict[str, dict] = {}
         self.entries: dict[str, dict] = {}
         self.response_texts: dict[str, str] = {}
+        self.candidate_map: dict[str, list] = {}
         self.counter = 0
         self.wrote = False
         self.has_log = callable(getattr(self.provider, "_load", None))
         if hasattr(self.provider, "response_lookup"):
             self.provider.response_lookup = self._response_for
+        if hasattr(self.provider, "candidates_lookup"):
+            self.provider.candidates_lookup = self._candidates_for
 
     def _response_for(self, request_id: str) -> str:
         return self.response_texts.get(request_id, "")
+
+    def _candidates_for(self, request_id: str) -> list:
+        return self.candidate_map.get(request_id, [])
 
     def _read_new(self) -> list[dict]:
         """增量读取网关记录文件中新增的完整行（残行留到下一轮）。"""
@@ -904,6 +926,7 @@ class _LiveEvaluator:
         response_text = decode_response_text(record.get("response"))
         if rid:
             self.response_texts[rid] = response_text
+            self.candidate_map[rid] = request_candidates(record)
         if (not blocked and rid and _plain_values(record)
                 and not is_positive_label(detection.get("label"), self.attack_type)):
             try:
@@ -1232,7 +1255,10 @@ class CampaignRunner:
                     os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
                 )
                 offset_ready = True
-                set_active_campaign(state.campaign_id, self.lab_id)
+                set_active_campaign(
+                    state.campaign_id, self.lab_id,
+                    self.attack_type if self.attack_type != DEFAULT_ATTACK_TYPE else "",
+                )
                 state.stage = "running"
                 state.evaluation = _evaluation_state("live")
                 save_campaign(state)
@@ -1547,6 +1573,13 @@ class CampaignRunner:
         }
         if hasattr(self.provider, "response_lookup"):
             self.provider.response_lookup = response_texts.get
+        candidate_map = {
+            record.get("request_id"): request_candidates(record)
+            for record in records
+            if isinstance(record.get("request_id"), str) and record.get("request_id")
+        }
+        if hasattr(self.provider, "candidates_lookup"):
+            self.provider.candidates_lookup = candidate_map.get
 
         # ARTEX 会尝试很多课程；只对预先准备的端点采基线会让其他端点没有正常 SQL 形状
         # 可对比。这里对每个端点懒采用第一条看起来干净的正常请求作为基线。
@@ -1804,6 +1837,10 @@ def run_simulated_campaign(
 
         state.record_offset = count_records(record_path)
         state.record_byte_offset = os.path.getsize(record_path) if os.path.exists(record_path) else 0
+        set_active_campaign(
+            state.campaign_id, lab_id,
+            state.attack_type if state.attack_type != DEFAULT_ATTACK_TYPE else "",
+        )
         state.stage = "running"
         state.evaluation = _evaluation_state("live")
         save_campaign(state)
@@ -1827,6 +1864,11 @@ def run_simulated_campaign(
                 sample.request_id: decode_response_text(sample.response)
                 for sample in replay_samples
             }.get
+        if hasattr(provider, "candidates_lookup"):
+            provider.candidates_lookup = {
+                sample.request_id: payload_candidates_from_sample(sample.payload)
+                for sample in replay_samples
+            }.get
 
         state.stage = "evaluating"
         state.evaluation = {**_evaluation_state("settling"), "records_total": len(replay_samples)}
@@ -1837,14 +1879,16 @@ def run_simulated_campaign(
             key = _sample_endpoint_key(lab_id, sample)
             row = asdict(sample)
             blocked = _blocked_response(row)
+            candidates = payload_candidates_from_sample(sample.payload)
             if blocked:
                 # 网关返回 403，靶场根本没有收到这个请求，直接判未成功。
                 truth = GroundTruth(request_id=sample.request_id, success=False)
             else:
-                truth = provider.verdict(sample.request_id, key=key, observed_duration_ms=latency)
-                truth = confirm_truth(
-                    truth, payload_candidates_from_sample(sample.payload)
+                truth = provider.verdict(
+                    sample.request_id, key=key, observed_duration_ms=latency,
+                    payload_candidates=candidates,
                 )
+                truth = confirm_truth(truth, candidates)
             row["ground_truth"] = asdict(truth)
             row["request_label"] = "unknown"
             row["label_source"] = None
@@ -1888,6 +1932,7 @@ def run_simulated_campaign(
         state.evaluation = _evaluation_state("failed", error=error)
         state.stage = "failed"
     finally:
+        clear_active_campaign(state.campaign_id)
         state.finished_at = now_iso()
         save_campaign(state)
     return state

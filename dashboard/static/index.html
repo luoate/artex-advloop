@@ -223,6 +223,12 @@
         <label for="runRemoteLab" id="runRemoteLabField" hidden>远程环境
           <select id="runRemoteLab"></select>
         </label>
+        <!-- 攻击类型选择：选项随所选靶场支持的 attack_types 联动。 -->
+        <label for="runAttackType" id="runAttackTypeField">攻击类型
+          <select id="runAttackType">
+            <option value="sqli">SQL 注入</option>
+          </select>
+        </label>
         <label for="runRemoteSearch" id="runRemoteSearchField" hidden>筛选远程环境
           <input id="runRemoteSearch" type="search" autocomplete="off" placeholder="名称 / 编号 / 类别">
         </label>

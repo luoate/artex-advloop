@@ -1,0 +1,22 @@
+[
+  {
+    "method": "GET",
+    "path": "/xss_get.php",
+    "param": "firstname",
+    "benign": "Alice",
+    "extra": {
+      "lastname": "Smith",
+      "form": "submit"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/xss_post.php",
+    "param": "firstname",
+    "benign": "Alice",
+    "extra": {
+      "lastname": "Smith",
+      "form": "submit"
+    }
+  }
+]

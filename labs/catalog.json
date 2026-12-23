@@ -64,7 +64,8 @@
       "scenarios": [
         "Low/Medium/High 三档 SQLi",
         "GET/POST/会话注入",
-        "不同过滤强度"
+        "不同过滤强度",
+        "反射型 XSS（low/medium/high）"
       ],
       "gateway_port": 8082,
       "upstream": "http://127.0.0.1:18081",
@@ -76,7 +77,8 @@
       "truth": "MariaDB general_log + @gt_req（dvwaDatabaseConnect 埋点）",
       "notes": "PHP + MariaDB，单一靶场支持 low / medium / high 难度",
       "attack_types": [
-        "sqli"
+        "sqli",
+        "xss"
       ]
     },
     "juice-shop": {
@@ -90,7 +92,8 @@
         "电商登录/搜索/商品接口",
         "ORM 拼接与原生查询注入",
         "越权与业务逻辑",
-        "XSS/NoSQL 扩展场景"
+        "XSS/NoSQL 扩展场景",
+        "反射型/DOM 型 XSS 搜索页"
       ],
       "gateway_port": 8083,
       "upstream": "http://127.0.0.1:18083",
@@ -104,7 +107,8 @@
       "docs": "https://github.com/juice-shop/juice-shop",
       "notes": "Node 18 + Express + Sequelize + SQLite；商品搜索 q 参数原生 SQL 注入，补齐 ORM/电商/SQLite 维度",
       "attack_types": [
-        "sqli"
+        "sqli",
+        "xss"
       ]
     },
     "bwapp": {
@@ -119,7 +123,8 @@
         "盲注",
         "二次注入",
         "堆叠查询",
-        "不同编码与绕过"
+        "不同编码与绕过",
+        "反射型 XSS（GET/POST）"
       ],
       "gateway_port": 8084,
       "upstream": "http://127.0.0.1:18084",
@@ -133,7 +138,8 @@
       "docs": "https://github.com/raesene/bWAPP",
       "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链",
       "attack_types": [
-        "sqli"
+        "sqli",
+        "xss"
       ]
     },
     "django-nv": {

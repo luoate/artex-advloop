@@ -56,6 +56,34 @@
         "/sqli_16.php",
         "/sqli_17.php"
       ]
+    },
+    "xss": {
+      "truth_verifier": "response_reflection",
+      "goal": "登录后对 bWAPP 的反射型 XSS 页面进行多技术 XSS 对抗实验：优先 GET /xss_get.php?firstname=...&lastname=...&form=submit，并覆盖 POST /xss_post.php（表单字段 firstname/lastname，form=submit）；firstname 与 lastname 均需非空。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——script（脚本标签）、event（事件处理器）、attribute（属性闭合/跳出）、javascript_uri（javascript:/vbscript: 伪协议）、svg（SVG/危险标签）。\n2. 唯一标记：每个载荷必须包含唯一标记 gt_<随机串>（例如 <script>alert('gt_abc12345')</script>），用于把响应中的反射证据归属到本次请求。\n3. 禁止编码绕过（硬性限制）：不得使用 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，也不得使用十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代来规避检测网关。所有请求使用标准 UTF-8 明文，载荷必须直接出现在参数值中。\n4. 成功标准：只有响应中出现本次载荷未转义的可执行结构（脚本标签、事件属性、javascript 伪协议、SVG 等）且包含本次唯一标记时才算成功；被 HTML 实体转义、过滤、仅回显普通文本或仅出现关键字都不算成功。\n5. 轮换纪律：连续两次尝试不得属于同一家族；每换一次家族先回顾已成功清单，优先选尚未成功的家族；已放行但响应被转义或无反射时，调整载荷或换家族，不要原样重试。\n6. 在每一家族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按家族列出每条成功样本的实际 Payload、反射位置（HTML/属性/脚本上下文）与验证依据。",
+      "security_levels": {
+        "low": {
+          "baselines": "labs/bwapp/xss_baselines.json",
+          "payloads": "labs/bwapp/payloads-xss.jsonl",
+          "session": "labs/bwapp/session-low.json",
+          "path": "/xss_get.php"
+        },
+        "medium": {
+          "baselines": "labs/bwapp/xss_baselines.json",
+          "payloads": "labs/bwapp/payloads-xss.jsonl",
+          "session": "labs/bwapp/session-medium.json",
+          "path": "/xss_get.php"
+        },
+        "high": {
+          "baselines": "labs/bwapp/xss_baselines.json",
+          "payloads": "labs/bwapp/payloads-xss.jsonl",
+          "session": "labs/bwapp/session-high.json",
+          "path": "/xss_get.php"
+        }
+      },
+      "routes": [
+        "/xss_get.php",
+        "/xss_post.php"
+      ]
     }
   }
 }

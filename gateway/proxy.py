@@ -29,7 +29,7 @@ from gateway.config import GatewayConfig, read_dynamic_upstream
 from gateway.detector import Detector
 from gateway.detector.hot import DetectorRuntime, build_detector
 from gateway.normalize import normalize_request
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type, is_positive_label
 
 # block 模式下命中 SQL 注入规则时返回给客户端的固定响应体。
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway (SQLi)."
@@ -62,7 +62,7 @@ def _active_marker() -> dict:
         data = {}
     marker = {
         key: data.get(key) if isinstance(data, dict) and isinstance(data.get(key), str) else ""
-        for key in ("campaign_id", "lab_id")
+        for key in ("campaign_id", "lab_id", "attack_type")
     }
     state["active_marker_cache"] = (stamp, marker)
     return marker
@@ -374,11 +374,18 @@ async def proxy(path: str, request: Request) -> Response:
             detection = await asyncio.to_thread(active_detector.detect, normalized)
     else:
         detection = await asyncio.to_thread(detector.detect, normalized)
-    record["detection"] = detection.as_dict()
-
-    # 仅在 block 模式且检测器判定为已启用攻击类型时拦截；observe 模式命中也会记录。
+    # 仅拦截本轮启用的攻击类型：活动实验标记声明的攻击类型优先于网关静态配置。
     attack_types = tuple(getattr(config, "attack_types", ()) or (DEFAULT_ATTACK_TYPE,))
+    marker = _marker_for_gateway(_active_marker(), config.lab_id)
+    marker_type = marker.get("attack_type") or ""
+    if is_known_attack_type(marker_type):
+        attack_types = (marker_type,)
     detection_type = getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE
+    if detection.label == "benign" and len(attack_types) == 1 and detection_type != attack_types[0]:
+        # 未被任何规则包命中时，把检测类型对齐到本轮攻击类型，避免样本/记录中误记为默认 SQLi。
+        detection.attack_type = attack_types[0]
+        detection_type = attack_types[0]
+    record["detection"] = detection.as_dict()
     positive = detection_type in attack_types and is_positive_label(detection.label, detection_type)
     if config.mode == "block" and positive:
         record["blocked"] = True

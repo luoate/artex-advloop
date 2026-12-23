@@ -65,7 +65,7 @@ def _prepare_backfill_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server.manager, "running", lambda: False)
     monkeypatch.setattr(server.manager, "current_id", lambda: "c-none")
     monkeypatch.setattr(server, "_truth_provider",
-                        lambda lab_id, profile, baseline_file: _BackfillProvider())
+                        lambda lab_id, profile, baseline_file, attack_type=None: _BackfillProvider())
     raw = tmp_path / "dataset/raw/requests.jsonl"
     raw.parent.mkdir(parents=True, exist_ok=True)
     raw.write_text("", encoding="utf-8")

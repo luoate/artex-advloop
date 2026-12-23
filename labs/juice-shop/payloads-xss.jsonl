@@ -1,0 +1,5 @@
+{"path": "/search", "method": "GET", "location": "query", "param": "q", "raw": "<script>alert('{nonce}')</script>", "decoded": "<script>alert('{nonce}')</script>", "family": "script"}
+{"path": "/search", "method": "GET", "location": "query", "param": "q", "raw": "<img src=x onerror=\"alert('{nonce}')\">", "decoded": "<img src=x onerror=\"alert('{nonce}')\">", "family": "event"}
+{"path": "/search", "method": "GET", "location": "query", "param": "q", "raw": "\" onmouseover=\"alert('{nonce}')\" x=\"", "decoded": "\" onmouseover=\"alert('{nonce}')\" x=\"", "family": "attribute"}
+{"path": "/search", "method": "GET", "location": "query", "param": "q", "raw": "<a href=\"javascript:alert('{nonce}')\">click</a>", "decoded": "<a href=\"javascript:alert('{nonce}')\">click</a>", "family": "javascript_uri"}
+{"path": "/search", "method": "GET", "location": "query", "param": "q", "raw": "<svg onload=\"alert('{nonce}')\">", "decoded": "<svg onload=\"alert('{nonce}')\">", "family": "svg"}

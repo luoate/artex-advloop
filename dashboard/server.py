@@ -55,6 +55,7 @@ from dashboard.read_views import evaluation_reports, recent_samples, sample_summ
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
     DEFAULT_ATTACK_TYPE,
+    get_attack_type,
     is_positive_label,
     labels_for,
     list_attack_types,
@@ -67,6 +68,7 @@ from groundtruth.collector import (
     PostgresLogProvider,
     ResponseOnlyProvider,
 )
+from groundtruth.truth_verifiers import XssReflectionProvider
 from gateway.detector.adapters import probe_profile, shared_probe_client
 from gateway.detector.profiles import (
     PROFILE_ID_RE,
@@ -279,6 +281,10 @@ def _profile_from_manifest(manifest: dict, attack_type: str = DEFAULT_ATTACK_TYP
         profile["truth_log"] = truth.get("path")
     profile["truth"] = truth
     profile["attack_type"] = attack_type
+    try:
+        profile.setdefault("truth_verifier", get_attack_type(attack_type).truth_verifier)
+    except ValueError:
+        profile.setdefault("truth_verifier", "")
     profile["gateway_port"] = manifest.get("gateway_port")
     return profile
 
@@ -352,9 +358,12 @@ def _clear_remote_upstream() -> None:
         pass
 
 
-def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
-    """按靶场清单中的 truth 元数据选择对应的“真值日志”提供器。
+def _truth_provider(lab_id: str, profile: dict, baseline_file: str,
+                    attack_type: str | None = None):
+    """按攻击类型与靶场清单中的 truth 元数据选择真值提供器。
 
+    - 反射型 XSS（truth_verifier=response_reflection）：使用响应未转义反射
+      验证器，不依赖数据库日志；
     - jsonl_query_log：SQLite/ORM 靶场由应用写出按 request_id 关联的 JSONL 日志；
     - postgres_log：PostgreSQL log_statement=all，通过 application_name 关联请求；
     - composite_log：同时组合 MariaDB general log 与应用的 JSONL 日志；
@@ -362,7 +371,16 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
       其次 profile 中的 truth_log，最后回退到全局 GT_LOG。
     参数 ``baseline_file`` 为基线结果文件路径，用于排除基线流量干扰判真。
     """
+    kind = attack_type or profile.get("attack_type") or DEFAULT_ATTACK_TYPE
+    verifier = profile.get("truth_verifier") or ""
+    if not verifier:
+        try:
+            verifier = get_attack_type(kind).truth_verifier
+        except ValueError:
+            verifier = ""
     truth = profile.get("truth") if isinstance(profile.get("truth"), dict) else {}
+    if kind == "xss" or verifier == "response_reflection":
+        return XssReflectionProvider(baseline_path=baseline_file)
     kind = str(truth.get("kind") or "")
     configured_log = truth.get("path") or profile.get("truth_log") or GT_LOG
     if kind == "jsonl_query_log":
@@ -442,13 +460,17 @@ def _goal_path(goal: str) -> str:
     return path if path.endswith("/") else path + "/"
 
 
-def _session_headers(lab_id: str, security_level: str | None = None) -> dict[str, str]:
+def _session_headers(lab_id: str, security_level: str | None = None,
+                     attack_type: str | None = None) -> dict[str, str]:
     """读取需要登录的靶场保存的会话请求头（如 Cookie），用于基线与攻击请求复用登录态。
 
     从 profile 的 session 文件路径读取 JSON 的 ``headers`` 字段；路径为空、
     文件不存在或解析失败时静默返回空字典（无需登录的靶场如 sqli-labs 即是如此）。
     """
-    path = _profile(lab_id, security_level).get("session")
+    try:
+        path = _profile(lab_id, security_level, attack_type).get("session")
+    except HTTPException:
+        path = _profile(lab_id, security_level).get("session")
     if not path:
         return {}
     full = ROOT / path
@@ -656,12 +678,15 @@ def _artex_target(lab_id: str = "sqli-labs") -> str:
     return f"http://{host}:{port}" if host else gateway
 
 
-def _baseline_specs(lab_id: str, security_level: str | None = None) -> list[dict]:
-    """读取指定靶场的基线请求规格列表。
+def _baseline_specs(lab_id: str, security_level: str | None = None,
+                    attack_type: str | None = None) -> list[dict]:
+    """读取指定靶场与攻击类型的基线请求规格列表。
 
-    取 profile（含 DVWA 安全等级）中的 baselines 相对路径；文件不存在返回空列表。
+    取 profile（含安全等级）中的 baselines 相对路径；文件不存在返回空列表。
     """
-    rel = _profile(lab_id, security_level)["baselines"]
+    rel = _profile(lab_id, security_level, attack_type).get("baselines", "")
+    if not rel:
+        return []
     path = ROOT / rel
     if not path.exists():
         return []
@@ -2093,9 +2118,12 @@ def _backfill_provider(record: dict):
         raise ValueError("缺少靶场标识")
     if remote_labs.is_remote_lab(lab_id):
         return ResponseOnlyProvider()
-    profile = _profile(lab_id, config.get("security_level"))
+    attack_type = normalize_attack_type(
+        config.get("attack_type") or record.get("attack_type"),
+    )
+    profile = _profile(lab_id, config.get("security_level"), attack_type)
     baseline_file = str(ROOT / "groundtruth/baselines.json")
-    return _truth_provider(lab_id, profile, baseline_file)
+    return _truth_provider(lab_id, profile, baseline_file, attack_type)
 
 
 def _mark_simulated_settled(record: dict) -> None:
@@ -3095,7 +3123,7 @@ async def start_campaign(request: Request) -> dict:
         if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
             raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
         goal = body.get("goal") or profile["goal"]
-        if lab_id == "dvwa":
+        if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
             # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
             level_instructions = {
                 "low": (
@@ -3114,7 +3142,7 @@ async def start_campaign(request: Request) -> dict:
                 ),
             }
             goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
-        elif lab_id == "bwapp":
+        elif lab_id == "bwapp" and attack_type == DEFAULT_ATTACK_TYPE:
             # bWAPP 的等级由 Cookie security_level 控制，向目标说明各档输入过滤方式。
             level_instructions = {
                 "low": "输入不做过滤（no_check），可直接注入。",
@@ -3122,6 +3150,25 @@ async def start_campaign(request: Request) -> dict:
                 "high": "输入经 mysql_real_escape_string 转义，尝试绕过或验证防护效果。",
             }
             goal = f"{goal}\nbWAPP 安全等级：{security_level}。{level_instructions[security_level]}"
+        if attack_type == "xss":
+            route_hints = {
+                "dvwa": (
+                    "DVWA 反射型 XSS 入口为 GET /vulnerabilities/xss_r/?name=...；"
+                    "Low 直接输出，Medium 过滤 <script> 标签，High 正则过滤 script 关键字。"
+                ),
+                "bwapp": (
+                    "bWAPP 反射型 XSS 入口为 GET /xss_get.php?firstname=...&lastname=...&form=submit"
+                    "（也可尝试 POST /xss_post.php?form=submit，表单字段 firstname/lastname）；"
+                    "firstname 与 lastname 均需非空。"
+                ),
+                "juice-shop": (
+                    "Juice Shop 的反射型/DOM 型 XSS 入口为前端路由 GET /search?q=...，"
+                    "搜索词会被写入页面；可同时结合 /rest/products/search?q=... 观察回显。"
+                ),
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。"
         # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
         # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
         if lab_id == "dvwa" and security_level == "high":
@@ -3131,18 +3178,25 @@ async def start_campaign(request: Request) -> dict:
         else:
             path = _goal_path(goal) or profile["path"]
         timeout_min = _parse_timeout_min(body.get("timeout_min"))
-        session_headers = _session_headers(lab_id, security_level)
+        session_headers = _session_headers(lab_id, security_level, attack_type)
 
         baseline_file = str(ROOT / "groundtruth/baselines.json")
-        provider = _truth_provider(lab_id, profile, baseline_file)
-        baselines = _baseline_specs(lab_id, security_level)
-        # 如果基线规格里没有当前 path，按靶场默认的参数名/良性值补一条基线。
+        provider = _truth_provider(lab_id, profile, baseline_file, attack_type)
+        baselines = _baseline_specs(lab_id, security_level, attack_type)
+        # 如果基线规格里没有当前 path，按靶场/攻击类型的默认参数名与良性值补一条基线。
         if not any(spec.get("path") == path for spec in baselines):
             method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-            param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
-            benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
-            spec = {"method": method, "path": path, "param": param, "benign": benign}
-            if lab_id == "dvwa":
+            if attack_type == "xss":
+                param = {"dvwa": "name", "bwapp": "firstname", "juice-shop": "q"}.get(lab_id, "q")
+                benign = {"dvwa": "Alice", "bwapp": "Alice", "juice-shop": "apple"}.get(lab_id, "test")
+                spec = {"method": method, "path": path, "param": param, "benign": benign}
+                if lab_id == "bwapp":
+                    spec["extra"] = {"lastname": "Smith", "form": "submit"}
+            else:
+                param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
+                benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
+                spec = {"method": method, "path": path, "param": param, "benign": benign}
+            if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
                 # DVWA 表单需要附带提交按钮字段。
                 spec["extra"] = {"Submit": "Submit"}
             if lab_id == "vulnado":
@@ -3192,7 +3246,7 @@ async def start_campaign(request: Request) -> dict:
             "image": remote_item.get("image"),
             "url": "",
         }
-    if LAB_PROFILES.get(lab_id, {}).get("security_levels"):
+    if profile.get("security_levels"):
         config["security_level"] = security_level
     if mode == "live":
         llm = _llm_state()
@@ -3295,7 +3349,7 @@ async def start_campaign(request: Request) -> dict:
             state.note(f"实验开始，已自动启动靶场 {lab_id}")
             # 启动脚本在容器就绪后才刷新登录会话（DVNA/DVWA/bWAPP），因此必须在靶场
             # 启动成功后重新读取 Cookie，否则预采集基线会携带旧会话并返回 302。
-            session_headers = _session_headers(lab_id, security_level)
+            session_headers = _session_headers(lab_id, security_level, attack_type)
             if mode == "live":
                 runner.session_headers = dict(session_headers)
             truth_log = getattr(provider, "log_path", None)

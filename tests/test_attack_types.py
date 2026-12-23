@@ -80,9 +80,13 @@ def test_shipped_lab_manifests_and_catalog_are_valid():
         assert isinstance(manifest.get("truth"), dict) and manifest["truth"].get("kind")
 
     catalog = json.loads((labs.LABS_ROOT / "catalog.json").read_text(encoding="utf-8"))
-    assert all(entry.get("attack_types") == ["sqli"] for entry in catalog["labs"].values())
+    xss_labs = {"dvwa", "bwapp", "juice-shop"}
+    for lab_id, entry in catalog["labs"].items():
+        expected = ["sqli", "xss"] if lab_id in xss_labs else ["sqli"]
+        assert entry.get("attack_types") == expected
     specs = {item["lab_id"]: item for item in labs.list_catalog()}
     assert specs["sqli-labs"]["attack_types"] == ["sqli"]
+    assert specs["dvwa"]["attack_types"] == ["sqli", "xss"]
 
 
 def test_server_profile_resolves_attack_type_and_rejects_unsupported():

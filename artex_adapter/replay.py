@@ -141,8 +141,11 @@ class ReplayHarness:
         method = (payload.get("method") or "GET").upper()
         path = payload.get("path") or "/"
         param = payload.get("param") or "id"
-        value = payload.get("raw") or ""
-        send_value = payload.get("value", value)
+        # 主载荷中的 {nonce} 替换为本次请求唯一的 gt_<随机串>，供 XSS 真值绑定。
+        payload_nonce = "gt_" + uuid.uuid4().hex[:10]
+        value = (payload.get("raw") or "").replace("{nonce}", payload_nonce)
+        send_value = str(payload.get("value", value)).replace("{nonce}", payload_nonce)
+        decoded_value = (payload.get("decoded") or value).replace("{nonce}", payload_nonce)
         location = payload.get("location") or "query"
         # Less-24 username 列限制 20 字符：载荷会拼接在 nonce 后写入用户名。
         nonce = uuid.uuid4().hex[:5]
@@ -273,12 +276,12 @@ class ReplayHarness:
             sample_id="s-" + uuid.uuid4().hex[:8],
             request_id=request_id,
             campaign_id=self.campaign_id,
-            seed_id=seed_id_for(payload.get("decoded") or value),
+            seed_id=seed_id_for(decoded_value),
             lab=self.lab_id,
             source="replay",
             payload={
                 "raw": value,
-                "decoded": payload.get("decoded") or value,
+                "decoded": decoded_value,
                 "location": location,
                 "param": param,
                 "family": payload.get("family", "unknown"),
@@ -308,6 +311,7 @@ class ReplayHarness:
                 ],
                 "detector_name": response.headers.get("x-gt-detector", ""),
                 "detector_version": response.headers.get("x-gt-detector-version", ""),
+                "attack_type": response.headers.get("x-gt-attack-type", ""),
             },
         )
 

@@ -21,6 +21,7 @@ from typing import Any
 
 from gateway.normalize import normalize_request
 from groundtruth.query_diff import STRING_LITERAL_RE
+from groundtruth.xss import extract_markers, looks_like_xss
 
 # 方括号形式的操作符/数组参数名（如 id[$col]、name[$ne]、id[$or][0][$gt]）。
 OPERATOR_PARAM_RE = re.compile(r"\[")
@@ -282,6 +283,53 @@ def _strip_sql_literals(sql: str) -> str:
     return STRING_LITERAL_RE.sub("?", sql)
 
 
+def _candidate_texts(candidate: Any) -> tuple[str, str]:
+    return (
+        str(_field(candidate, "raw") or ""),
+        str(_field(candidate, "decoded") or ""),
+    )
+
+
+def confirm_xss_truth(truth: Any, candidates: list | None) -> Any:
+    """按请求级口径收敛 XSS 真值：必须存在可执行载荷且与本次请求绑定。
+
+    - 请求候选里至少有一个包含可执行 XSS 结构；
+    - 证据必须包含 ``xss_reflected``；
+    - 若真值携带唯一标记 / 载荷片段，请求候选中必须包含同一标记 / 载荷。
+    """
+    if candidates is None or truth is None or not getattr(truth, "success", False):
+        return truth
+    evidence = list(getattr(truth, "evidence", None) or [])
+    if "xss_reflected" not in evidence:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    structural = [
+        candidate for candidate in candidates
+        if looks_like_xss(_candidate_texts(candidate)[1] or _candidate_texts(candidate)[0])
+    ]
+    if not structural:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    details = getattr(truth, "details", None) or {}
+    marker = str(details.get("marker") or "") if isinstance(details, dict) else ""
+    payload = str(details.get("payload") or "") if isinstance(details, dict) else ""
+    if marker:
+        matched = any(
+            marker in raw or marker in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    elif payload:
+        matched = any(
+            payload.strip() in raw or payload.strip() in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    else:
+        matched = True
+    if not matched:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    return replace(truth, success=True, evidence=["xss_reflected"], confidence="high")
+
+
 def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """按请求级口径收敛 GroundTruth 的 success/evidence。
 
@@ -294,6 +342,8 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """
     if candidates is None or truth is None or not getattr(truth, "success", False):
         return truth
+    if getattr(truth, "attack_type", "sqli") == "xss":
+        return confirm_xss_truth(truth, candidates)
     structural = [
         candidate for candidate in candidates if candidate_can_change_structure(candidate)
     ]

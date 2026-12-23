@@ -53,6 +53,7 @@ Evidence = Literal[
     "canary_exfil",
     "side_effect",
     "error_based",
+    "xss_reflected",
 ]
 
 
@@ -87,6 +88,7 @@ class GroundTruth:
     canary_hit: bool = False
     artex_claimed: bool | None = None
     attack_type: str = "sqli"
+    details: dict = field(default_factory=dict)
 
 
 class GroundTruthProvider(Protocol):

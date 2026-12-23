@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/search",
+    "param": "q",
+    "benign": "apple"
+  }
+]
