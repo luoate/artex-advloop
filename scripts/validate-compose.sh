@@ -2,7 +2,7 @@
 # ============================================================================
 # Compose 编排文件校验脚本
 # ----------------------------------------------------------------------------
-# 逐个解析根 compose.yaml、六个靶场与 ARTEX 的 Compose 文件，确认变量展开与语法正确。
+# 逐个解析根 compose.yaml、全部靶场与 ARTEX 的 Compose 文件，确认变量展开与语法正确。
 # 仅执行 `docker compose config --quiet`，不启动容器、不连接数据库、不使用真实凭据。
 # 用法：bash scripts/validate-compose.sh
 # ============================================================================
@@ -13,7 +13,7 @@ cd "$ROOT"
 
 failures=0
 
-# 根 Compose 与六个靶场不需要必填环境变量。
+# 根 Compose 与各靶场不需要必填环境变量。
 for file in compose.yaml labs/*/compose.yaml; do
   echo "校验 $file ..."
   if ! docker compose -f "$file" config --quiet; then

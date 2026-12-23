@@ -31,6 +31,8 @@ HOST_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8083, "juice-shop", "juice-shop=http://127.0.0.1:18083", "http://127.0.0.1:18083"),
     (8084, "bwapp", "bwapp=http://127.0.0.1:18084", "http://127.0.0.1:18084"),
     (8085, "vulnado", "vulnado=http://127.0.0.1:18085", "http://127.0.0.1:18085"),
+    (8087, "nodegoat", "nodegoat=http://127.0.0.1:18089", "http://127.0.0.1:18089"),
+    (8088, "ssti", "ssti=http://127.0.0.1:18090", "http://127.0.0.1:18090"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://127.0.0.1:18086", "http://127.0.0.1:18086"),
 )
@@ -44,6 +46,8 @@ COMPOSE_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8083, "juice-shop", "juice-shop=http://juice-shop:8080", "http://juice-shop:8080"),
     (8084, "bwapp", "bwapp=http://bwapp:8080", "http://bwapp:8080"),
     (8085, "vulnado", "vulnado=http://vulnado:8080", "http://vulnado:8080"),
+    (8087, "nodegoat", "nodegoat=http://nodegoat:8080", "http://nodegoat:8080"),
+    (8088, "ssti", "ssti=http://ssti:8080", "http://ssti:8080"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://remote:8080", "http://remote:8080"),
 )

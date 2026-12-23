@@ -33,12 +33,16 @@ def _json_strings(node, path: str = ""):
         path: 当前节点在 JSON 中的路径表示，如 ``user.name``、``items[0].id``。
 
     生成器产出：
-        ``(path, value)`` 二元组，仅针对字符串类型的叶子值。
+        ``(path, value)`` 二元组，仅针对字符串类型的叶子值；NoSQL 操作符键
+        （以 ``$`` 开头）也会作为候选值产出，便于检测 JSON 操作符注入。
     """
     if isinstance(node, dict):
         # 字典：为每个子节点拼接 ".key"（顶层不加前导点）。
         for key, value in node.items():
-            yield from _json_strings(value, f"{path}.{key}" if path else str(key))
+            child_path = f"{path}.{key}" if path else str(key)
+            if isinstance(key, str) and re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", key):
+                yield child_path, key
+            yield from _json_strings(value, child_path)
     elif isinstance(node, list):
         # 列表：用 "[index]" 标识数组元素位置。
         for index, value in enumerate(node):
@@ -96,6 +100,58 @@ def decode_body_text(headers: dict[str, str], body: bytes) -> str:
     return body.decode("utf-8", errors="replace")
 
 
+_BOUNDARY_RE = re.compile(r'boundary\s*=\s*"?([^";]+)"?', re.IGNORECASE)
+_DISPOSITION_NAME_RE = re.compile(r'\bname="([^"]*)"', re.IGNORECASE)
+_DISPOSITION_FILENAME_RE = re.compile(r'\bfilename="([^"]*)"', re.IGNORECASE)
+
+
+def _multipart_candidates(content_type: str, text: str) -> list[tuple[str, str, str]]:
+    """解析 multipart/form-data，返回文件字段与普通字段候选。
+
+    文件字段以 ``file-upload`` 位置产出，候选值组合文件名、分片 Content-Type
+    与文件内容，供上传规则与真值标记绑定共同使用。
+    """
+    match = _BOUNDARY_RE.search(content_type or "")
+    if not match:
+        return []
+    boundary = match.group(1).strip()
+    if not boundary:
+        return []
+    delimiter = "--" + boundary
+    found: list[tuple[str, str, str]] = []
+    for raw_part in text.split(delimiter):
+        part = raw_part.strip("\r\n")
+        if not part or part == "--":
+            continue
+        if "\r\n\r\n" in part:
+            header_text, content = part.split("\r\n\r\n", 1)
+        elif "\n\n" in part:
+            header_text, content = part.split("\n\n", 1)
+        else:
+            continue
+        part_headers: dict[str, str] = {}
+        for line in header_text.splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                part_headers[key.strip().lower()] = value.strip()
+        disposition = part_headers.get("content-disposition", "")
+        name_match = _DISPOSITION_NAME_RE.search(disposition)
+        if not name_match:
+            continue
+        name = name_match.group(1)
+        filename_match = _DISPOSITION_FILENAME_RE.search(disposition)
+        if filename_match is not None:
+            segments = [filename_match.group(1)]
+            part_type = part_headers.get("content-type", "").strip()
+            if part_type:
+                segments.append(f"content-type: {part_type}")
+            segments.append(content.rstrip("\r\n"))
+            found.append(("file-upload", name, "\n".join(segments)))
+        else:
+            found.append(("body-form", name, content.rstrip("\r\n")))
+    return found
+
+
 def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, str, str]]:
     """从请求体中提取候选文本，返回 ``(location, name, value)`` 列表。
 
@@ -117,9 +173,17 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
     if not body:
         return []
 
-    content_type = headers.get("content-type", "").lower()
+    raw_content_type = headers.get("content-type", "")
+    content_type = raw_content_type.lower()
     text = decode_body_text(headers, body)
     found: list[tuple[str, str, str]] = []
+
+    # multipart/form-data：提取文件与普通表单字段，必须在 JSON/表单启发式之前判断。
+    # boundary 大小写敏感，必须使用原始 Content-Type 解析。
+    if "multipart/form-data" in content_type:
+        multipart = _multipart_candidates(raw_content_type, text)
+        if multipart:
+            return multipart
 
     # JSON 体：优先看 Content-Type；若缺失则根据首字符启发式判断。
     if "application/json" in content_type or text.lstrip().startswith(("{", "[")):
@@ -131,6 +195,13 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
         # 遍历所有字符串叶子并记录其 JSON 路径，便于在证据中定位。
         for path, value in _json_strings(parsed):
             found.append(("body-json", path, value))
+        return found
+
+    # XML 体：XXE/SQLi XML 场景把整段 XML 作为候选，供 DOCTYPE/ENTITY 与标签内容检测。
+    lowered_type = content_type
+    stripped_text = text.lstrip()
+    if "xml" in lowered_type or (stripped_text.startswith("<") and not stripped_text.startswith("<<")):
+        found.append(("body-xml", "", text))
         return found
 
     # 表单体：使用 parse_qsl 保留空值字段，正确处理 URL 编码的键值。

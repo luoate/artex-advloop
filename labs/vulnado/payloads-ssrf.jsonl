@@ -1,0 +1,3 @@
+{"path": "/links", "method": "GET", "location": "query", "param": "url", "raw": "{oast_base}/oast/{nonce}", "decoded": "{oast_base}/oast/{nonce}", "family": "internal_http"}
+{"path": "/links", "method": "GET", "location": "query", "param": "url", "raw": "file:///gt-canary/secret.txt", "decoded": "file:///gt-canary/secret.txt", "family": "file_scheme"}
+{"path": "/links", "method": "GET", "location": "query", "param": "url", "raw": "http://169.254.169.254/latest/meta-data/", "decoded": "http://169.254.169.254/latest/meta-data/", "family": "cloud_metadata"}

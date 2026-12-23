@@ -1,6 +1,6 @@
 """检测网关多端口进程管理器（用于统一 Compose 的单服务部署）。
 
-容器内一个 ``gateway`` 服务需要同时监听 8080-8086 七个端口，前六个端口对应
+容器内一个 ``gateway`` 服务需要同时监听 8080-8088 九个端口，本地靶场端口对应
 不同的本地上游靶场映射，8086 为远程靶场动态上游网关。本模块为每个端口启动一个 ``uvicorn gateway.proxy:app``
 子进程，注入该端口专属的 ``GATEWAY_UPSTREAMS`` / ``GATEWAY_DEFAULT_UPSTREAM``；
 检测器配置由各子进程从挂载的 .local/detector.json 与 config/models.json 读取。
@@ -51,7 +51,7 @@ def build_child_env(base_env: dict[str, str], definition: tuple[int, str, str, s
 
 
 def main() -> int:
-    """启动并监控六个检测网关子进程，返回进程退出码。"""
+    """启动并监控全部检测网关子进程，返回进程退出码。"""
     global _STOP
     _STOP = False
     signal.signal(signal.SIGTERM, _request_stop)

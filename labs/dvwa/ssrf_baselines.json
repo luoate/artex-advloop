@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/fi/",
+    "param": "page",
+    "benign": "include.php"
+  }
+]

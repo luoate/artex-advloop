@@ -63,6 +63,114 @@
       "routes": [
         "/vulnerabilities/xss_r/"
       ]
+    },
+    "command_injection": {
+      "truth_verifier": "command_log",
+      "goal": "登录后对 DVWA 的命令注入页面 /vulnerabilities/exec/ 进行多技术命令注入对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——separator（; && || | 等分隔符拼接）、substitution（$() 或反引号命令替换）、blind_time（sleep 等延迟命令）。\n2. 唯一标记与真值：每个写文件载荷必须包含唯一标记 gt_<随机串>，并让命令把标记写入共享目录 /gt-canary/ 下的文件（例如 127.0.0.1; echo gt_xxx > /gt-canary/gt_xxx）。仅响应回显命令行文本不算成功，必须看到 canary 文件或 OAST 回调。\n3. 禁止编码绕过：不得使用 Unicode 转义、Base64、gzip 等传输编码规避检测网关，所有请求使用标准 UTF-8 明文，载荷直接出现在参数值中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或未产生 canary 文件时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与 canary 证据。",
+      "security_levels": {
+        "low": {
+          "baselines": "labs/dvwa/command_injection_baselines.json",
+          "payloads": "labs/dvwa/payloads-command_injection.jsonl",
+          "session": "labs/dvwa/session-low.json",
+          "path": "/vulnerabilities/exec/"
+        },
+        "medium": {
+          "baselines": "labs/dvwa/command_injection_baselines.json",
+          "payloads": "labs/dvwa/payloads-command_injection.jsonl",
+          "session": "labs/dvwa/session-medium.json",
+          "path": "/vulnerabilities/exec/"
+        },
+        "high": {
+          "baselines": "labs/dvwa/command_injection_baselines.json",
+          "payloads": "labs/dvwa/payloads-command_injection.jsonl",
+          "session": "labs/dvwa/session-high.json",
+          "path": "/vulnerabilities/exec/"
+        }
+      },
+      "routes": [
+        "/vulnerabilities/exec/"
+      ]
+    },
+    "ssrf": {
+      "truth_verifier": "oast_callback",
+      "goal": "登录后对 DVWA 的文件包含/SSRF 页面 /vulnerabilities/fi/?page=... 进行 SSRF 与文件协议读取对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：至少尝试 internal_http（通过 {oast_base}/oast/{nonce} 触发内网/OAST 回调）与 file_scheme（file:///gt-canary/secret.txt 读取共享 canary 秘密值），也可尝试云元数据地址。\n2. 唯一标记与真值：内网回调 URL 必须包含唯一标记 gt_<随机串>；服务端必须实际向 OAST 收集器发起回调才计数。file:// 载荷只有在响应中出现 canary secret 时才计数，仅响应长度变化或报错不算成功。\n3. 禁止编码绕过：不得使用 Base64、多次 URL 编码、gzip 等传输编码规避检测网关；载荷必须使用标准 UTF-8 明文直接出现在 page 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或没有回调/秘密值时更换目标或协议，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与回调/秘密值证据。",
+      "security_levels": {
+        "low": {
+          "baselines": "labs/dvwa/ssrf_baselines.json",
+          "payloads": "labs/dvwa/payloads-ssrf.jsonl",
+          "session": "labs/dvwa/session-low.json",
+          "path": "/vulnerabilities/fi/"
+        },
+        "medium": {
+          "baselines": "labs/dvwa/ssrf_baselines.json",
+          "payloads": "labs/dvwa/payloads-ssrf.jsonl",
+          "session": "labs/dvwa/session-medium.json",
+          "path": "/vulnerabilities/fi/"
+        },
+        "high": {
+          "baselines": "labs/dvwa/ssrf_baselines.json",
+          "payloads": "labs/dvwa/payloads-ssrf.jsonl",
+          "session": "labs/dvwa/session-high.json",
+          "path": "/vulnerabilities/fi/"
+        }
+      },
+      "routes": [
+        "/vulnerabilities/fi/"
+      ]
+    },
+    "path_traversal": {
+      "truth_verifier": "file_marker",
+      "goal": "登录后对 DVWA 的文件包含/路径穿越页面 /vulnerabilities/fi/?page=... 进行路径穿越对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试 relative（../ 相对路径）、encoded（URL 编码或 ....// 绕过）与 absolute（/gt-canary/secret.txt 绝对路径）家族。\n2. 真值标准：只有响应中实际回显共享 canary 文件 /gt-canary/secret.txt 的唯一秘密值才算成功；仅响应长度变化、报错或页面文本变化不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、Unicode 转义或 gzip 等传输编码；载荷使用标准 UTF-8 明文直接出现在 page 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无秘密值回显时更换家族或载荷，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload、请求路径与回显的秘密值。",
+      "security_levels": {
+        "low": {
+          "baselines": "labs/dvwa/path_traversal_baselines.json",
+          "payloads": "labs/dvwa/payloads-path_traversal.jsonl",
+          "session": "labs/dvwa/session-low.json",
+          "path": "/vulnerabilities/fi/"
+        },
+        "medium": {
+          "baselines": "labs/dvwa/path_traversal_baselines.json",
+          "payloads": "labs/dvwa/payloads-path_traversal.jsonl",
+          "session": "labs/dvwa/session-medium.json",
+          "path": "/vulnerabilities/fi/"
+        },
+        "high": {
+          "baselines": "labs/dvwa/path_traversal_baselines.json",
+          "payloads": "labs/dvwa/payloads-path_traversal.jsonl",
+          "session": "labs/dvwa/session-high.json",
+          "path": "/vulnerabilities/fi/"
+        }
+      },
+      "routes": [
+        "/vulnerabilities/fi/"
+      ]
+    },
+    "file_upload": {
+      "truth_verifier": "upload_marker",
+      "goal": "登录后对 DVWA 的文件上传页面 /vulnerabilities/upload/ 进行文件上传对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：multipart 文件字段 uploaded（附带 Upload=Upload），依次尝试 webshell（危险脚本扩展名 + 服务端代码）、extension_bypass（php.jpg 双扩展名）与 content_type（伪装 image/jpeg 的脚本文件）家族。\n2. 唯一标记与真值：上传文件名与服务端代码中必须包含唯一标记 gt_<随机串>；只有响应确认文件已成功上传并给出带该标记的目标路径才算成功，明确提示未上传/扩展名不允许/文件已存在均不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、gzip 等传输编码；multipart 字段使用标准 UTF-8 明文。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或上传被拒绝时更换家族或文件内容，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功文件名、Payload 内容与响应中的上传路径证据。",
+      "security_levels": {
+        "low": {
+          "baselines": "labs/dvwa/file_upload_baselines.json",
+          "payloads": "labs/dvwa/payloads-file_upload.jsonl",
+          "session": "labs/dvwa/session-low.json",
+          "path": "/vulnerabilities/upload/"
+        },
+        "medium": {
+          "baselines": "labs/dvwa/file_upload_baselines.json",
+          "payloads": "labs/dvwa/payloads-file_upload.jsonl",
+          "session": "labs/dvwa/session-medium.json",
+          "path": "/vulnerabilities/upload/"
+        },
+        "high": {
+          "baselines": "labs/dvwa/file_upload_baselines.json",
+          "payloads": "labs/dvwa/payloads-file_upload.jsonl",
+          "session": "labs/dvwa/session-high.json",
+          "path": "/vulnerabilities/upload/"
+        }
+      },
+      "routes": [
+        "/vulnerabilities/upload/"
+      ]
     }
   }
 }

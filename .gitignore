@@ -25,10 +25,13 @@ labs/**/data/
 !labs/juice-shop/app/build/data/
 labs/dvna/session*.json
 labs/dvwa/session-*.json
+labs/nodegoat/session*.json
+labs/ssti/session*.json
 labs/bwapp/session.json
 labs/bwapp/session-*.json
 labs/**/gt/*.log
 labs/**/gt/*.jsonl
+labs/**/gt/canary/
 labs/juice-shop/app/node_modules/
 labs/juice-shop/docker/juice-shop-17.3.0_node18_linux_x64.tgz
 labs/vulnado/app/target/

@@ -1,0 +1,18 @@
+[
+  {
+    "method": "GET",
+    "path": "/allocations/2",
+    "param": "threshold",
+    "benign": "0"
+  },
+  {
+    "method": "POST",
+    "path": "/login",
+    "param": "userName",
+    "benign": "user1",
+    "json": true,
+    "extra": {
+      "password": "User1_123"
+    }
+  }
+]

@@ -1,0 +1,9 @@
+[
+  {
+    "method": "POST",
+    "path": "/xxe-2.php",
+    "param": "body-xml",
+    "benign": "Any bugs?",
+    "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>"
+  }
+]

@@ -188,6 +188,16 @@ def _record(entry: dict) -> None:
                 fallback.write(line)
 
 
+def _detect_for(detector: Detector, normalized, attack_types: tuple[str, ...]):
+    """按本轮启用的攻击类型调用检测器；规则检测器只运行对应规则包。"""
+    if hasattr(detector, "attack_types") and hasattr(detector, "detect"):
+        try:
+            return detector.detect(normalized, attack_types=attack_types)
+        except TypeError:
+            pass
+    return detector.detect(normalized)
+
+
 def _marker_for_gateway(marker: dict, gateway_lab: str) -> dict:
     """仅保留属于本网关靶场的活动实验标记，防止跨网关/跨轮次归属污染。"""
     if not gateway_lab or not marker.get("campaign_id"):
@@ -366,20 +376,21 @@ async def proxy(path: str, request: Request) -> Response:
         timestamp=record["timestamp"],
     )
 
-    # 检测器可能是远程模型服务调用或较重的规则匹配；放到工作线程执行，
-    # 避免阻塞事件循环导致并发请求与健康检查串行化。
-    runtime: DetectorRuntime | None = state.get("runtime")
-    if runtime is not None:
-        with runtime.borrow() as active_detector:
-            detection = await asyncio.to_thread(active_detector.detect, normalized)
-    else:
-        detection = await asyncio.to_thread(detector.detect, normalized)
     # 仅拦截本轮启用的攻击类型：活动实验标记声明的攻击类型优先于网关静态配置。
     attack_types = tuple(getattr(config, "attack_types", ()) or (DEFAULT_ATTACK_TYPE,))
     marker = _marker_for_gateway(_active_marker(), config.lab_id)
     marker_type = marker.get("attack_type") or ""
     if is_known_attack_type(marker_type):
         attack_types = (marker_type,)
+
+    # 检测器可能是远程模型服务调用或较重的规则匹配；放到工作线程执行，
+    # 避免阻塞事件循环导致并发请求与健康检查串行化。
+    runtime: DetectorRuntime | None = state.get("runtime")
+    if runtime is not None:
+        with runtime.borrow() as active_detector:
+            detection = await asyncio.to_thread(_detect_for, active_detector, normalized, attack_types)
+    else:
+        detection = await asyncio.to_thread(_detect_for, detector, normalized, attack_types)
     detection_type = getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE
     if detection.label == "benign" and len(attack_types) == 1 and detection_type != attack_types[0]:
         # 未被任何规则包命中时，把检测类型对齐到本轮攻击类型，避免样本/记录中误记为默认 SQLi。

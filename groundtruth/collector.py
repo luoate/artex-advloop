@@ -9,7 +9,13 @@ SQL 注入成功的客观判定（``GroundTruth``）。
 - ``side_effect``：执行了基线之外的写操作（INSERT/UPDATE/DELETE 等）；
 - ``canary_exfil``：预置的金丝雀标记（canary token，一种测试用诱饵标记）出现在 SQL 或 HTTP 响应中（可选项；当前实验流程未配置，默认不启用）；
 - ``error_based``：响应中出现数据库报错标记；
-- ``time_based``：响应耗时/语句耗时显著超过基线（盲注延时特征）。
+- ``time_based``：响应耗时/语句耗时显著超过基线（盲注延时特征）；
+- ``oast_callback``：靶场向本地 OAST 收集器发起了带唯一 token 的回调（SSRF/XXE/命令外带）；
+- ``canary_file``：靶场容器写入/读取共享 canary 文件或命令日志留下唯一标记（命令注入/XXE/文件读取）；
+- ``file_marker``：路径穿越响应返回了共享 canary 目录中的秘密标记；
+- ``upload_marker``：文件上传响应确认带唯一标记的文件已成功落地；
+- ``template_marker``：模板/表达式求值响应同时出现唯一标记与预期计算结果；
+- ``nosql_log``：NoSQL 服务端日志中出现了本次请求注入的操作符/JS 谓词。
 
 数据来源支持三种 Provider：
 - ``GeneralLogProvider``：MySQL/MariaDB general log；
@@ -54,6 +60,12 @@ Evidence = Literal[
     "side_effect",
     "error_based",
     "xss_reflected",
+    "oast_callback",
+    "canary_file",
+    "file_marker",
+    "upload_marker",
+    "template_marker",
+    "nosql_log",
 ]
 
 

@@ -289,7 +289,7 @@ def check_config(root: Path | None = None, *, check_wsl: bool = True,
     # 5) 常用服务端口占用情况（仅提示，可能正是本项目已启动的服务）。
     if check_ports:
         console_port = int(os.getenv("CONSOLE_PORT", "8090") or 8090)
-        ports = [console_port, 8080, 8081, 8082, 8083, 8084, 8085]
+        ports = [console_port, 8080, 8081, 8082, 8083, 8084, 8085, 8087, 8088]
         occupied = [str(port) for port in ports if _is_port_open(port)]
         if occupied:
             items.append({

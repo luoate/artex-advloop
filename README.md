@@ -31,9 +31,9 @@ ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测
 | --- | --- |
 | 实时对抗实验 | 控制台在 ARTEX 中创建任务；ARTEX 使用 LLM 自主规划并发送 SQL 注入请求，网关录制流量，结束后自动回填真值并计算指标。 |
 | 模拟回放实验 | 直接回放各靶场预置的 `payloads.jsonl`，不依赖 LLM，用于快速验证闭环、基线和评估流程。 |
-| 检测网关 | 8080–8086 七个独立网关，按靶场隔离上游；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
+| 检测网关 | 8080–8088 九个独立网关，按靶场隔离上游（8086 为远程动态上游）；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
 | 请求级真值 | 网关以 `X-GT-Request-ID` 标记每个请求；靶场数据库日志按请求 ID 归属 SQL，对比基线与实际查询结构、响应耗时，判定注入是否真正生效。 |
-| 六个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
+| 八个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、NodeGoat、Flask SSTI 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
 | 远程靶场 | 接入 Vulfocus 管理服务，按需启停远程环境，经 8086 网关动态转发；暂无数据库日志时使用响应报错和耗时特征判定。 |
 | 可视化控制台 | 实验总览、实时请求复核、请求/响应报文、真值证据、攻击链路图、历史实验、Token 用量、检测器配置、靶场启停与重置。 |
 | 复核与数据集 | 按分类、路由、状态码、关键词筛选请求；支持人工标注、导出当前筛选样本为 JSONL；支持冻结数据集版本、登记外部预测运行并对比两次运行。 |
@@ -44,8 +44,8 @@ ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测
 
 ```mermaid
 flowchart LR
-    A["ARTEX 攻击框架<br/>:8787"] -->|"攻击流量"| G["检测网关<br/>:8080-8086"]
-    G -->|"放行 / 阻断"| L["靶场入口<br/>:18080-18085"]
+    A["ARTEX 攻击框架<br/>:8787"] -->|"攻击流量"| G["检测网关<br/>:8080-8088"]
+    G -->|"放行 / 阻断"| L["靶场入口<br/>:18080-18090"]
     L --> DB[("靶场数据库<br/>真值日志")]
     G --> R["网关录制<br/>dataset/raw/requests.jsonl"]
     DB --> T["真值判定<br/>groundtruth/"]
@@ -72,12 +72,12 @@ flowchart LR
 | 服务 | 默认地址 | 说明 |
 | --- | --- | --- |
 | ARTEX | `http://127.0.0.1:8787` | 攻击框架，首次访问需在 `/setup` 设置管理员密码 |
-| 检测网关 | `http://127.0.0.1:8080`–`8086` | 8080–8085 对应六个本地靶场，8086 为远程靶场动态上游 |
+| 检测网关 | `http://127.0.0.1:8080`–`8088` | 8080–8085、8087–8088 对应八个本地靶场，8086 为远程靶场动态上游 |
 | 控制台 | `http://127.0.0.1:8090` | FastAPI + 静态前端；`.env` 设置 `CONSOLE_HOST=0.0.0.0` 后可通过局域网访问 |
 | 本地模型服务 | `http://127.0.0.1:8091` | 可选，仅在使用本地模型检测器时启动 |
-| 靶场入口 | `http://127.0.0.1:18080`–`18085` | 只绑定本机回环，供浏览器或网关访问 |
+| 靶场入口 | `http://127.0.0.1:18080`–`18090` | 只绑定本机回环（18089/18090 为 NodeGoat/SSTI），供浏览器或网关访问 |
 
-控制台默认只监听本机回环。需要从局域网访问时，在 `.env` 中设置 `CONSOLE_HOST=0.0.0.0`（`.env.example` 默认已开启），重启控制台或统一 Compose 栈后通过 `http://<本机局域网IP>:8090` 访问；Docker Compose 的宿主端口绑定同样读取该变量。Windows 还需在防火墙中放行 8090/TCP 入站。检测网关（8080–8086）与 ARTEX（8787）本身监听所有网卡；控制台、网关和 ARTEX 没有统一的访问隔离，请仅在可信局域网中开放。
+控制台默认只监听本机回环。需要从局域网访问时，在 `.env` 中设置 `CONSOLE_HOST=0.0.0.0`（`.env.example` 默认已开启），重启控制台或统一 Compose 栈后通过 `http://<本机局域网IP>:8090` 访问；Docker Compose 的宿主端口绑定同样读取该变量。Windows 还需在防火墙中放行 8090/TCP 入站。检测网关（8080–8088）与 ARTEX（8787）本身监听所有网卡；控制台、网关和 ARTEX 没有统一的访问隔离，请仅在可信局域网中开放。
 
 ### 本地靶场
 
@@ -89,6 +89,8 @@ flowchart LR
 | Juice Shop | `http://127.0.0.1:18083` | 8083 | Node.js + SQLite；Sequelize 查询写入 JSONL，按请求 ID 归属 |
 | bWAPP | `http://127.0.0.1:18084` | 8084 | PHP + MariaDB；覆盖 `sqli_1`–`sqli_17` 多种输入方式与三档难度 |
 | Vulnado | `http://127.0.0.1:18085` | 8085 | Java + PostgreSQL；`log_statement=all` 与应用名标记 |
+| NodeGoat | `http://127.0.0.1:18089` | 8087 | Node.js + MongoDB；`gt-prepend.js` 按请求 ID 记录查询 JSONL，覆盖 NoSQL 注入 |
+| Flask SSTI | `http://127.0.0.1:18090` | 8088 | Python Flask + Jinja2；响应同时出现模板算术结果与唯一标记 |
 
 所有靶场默认关闭。新建实验时控制台会自动启动所选靶场，实验结束或停止后自动关闭；普通关闭保留数据卷，重置会清空该靶场数据并重新初始化种子。各靶场的入口覆盖范围、真值埋点细节见 [labs/README.md](labs/README.md)。
 
@@ -99,7 +101,7 @@ flowchart LR
 - Windows 额外需要 WSL2 发行版运行 Docker（默认发行版名 `DockerEngine`，可通过 `.env` 中的 `ADVLOOP_WSL_DISTRO` 修改）
 - 至少一个 LLM 配置（仅 `live` 真实攻击模式需要；`simulated` 模拟回放不需要）
 
-端口 `8090`、`8787`、`8080–8086`、`18080–18085` 在首次启动前应空闲；检测服务端口（默认 `8091`）由独立部署的服务使用。
+端口 `8090`、`8787`、`8080–8088`、`18080–18090` 在首次启动前应空闲；检测服务端口（默认 `8091`）由独立部署的服务使用。
 
 ## 快速开始
 
@@ -111,7 +113,7 @@ flowchart LR
 deploy-artex-advloop.bat
 ```
 
-脚本会自动完成：创建 `.venv` 并安装依赖、生成根目录 `.env` 与 `artex/.env`、运行配置自检、构建六个靶场镜像，并启动 ARTEX、检测网关和控制台。
+脚本会自动完成：创建 `.venv` 并安装依赖、生成根目录 `.env` 与 `artex/.env`、运行配置自检、构建八个靶场镜像，并启动 ARTEX、检测网关和控制台。
 
 部署和日常启停：
 
@@ -152,7 +154,7 @@ python -m advloop down                            # 停止控制台、网关、�
 
 常用选项：
 
-- `bootstrap --skip-install`：跳过依赖安装；`--skip-lab-images`：跳过六个靶场镜像构建；`--docker-proxy-port 7897`：配置 Docker 拉取代理。
+- `bootstrap --skip-install`：跳过依赖安装；`--skip-lab-images`：跳过八个靶场镜像构建；`--docker-proxy-port 7897`：配置 Docker 拉取代理。
 - `up --no-artex`：不启动 ARTEX Compose；`up --no-dashboard`：不启动控制台。
 - `down --no-artex` / `down --no-labs`：停止时保留 ARTEX 或靶场容器。
 - `preflight --skip-wsl --skip-ports --json`：跳过对应检查或以 JSON 输出。
@@ -175,16 +177,16 @@ python -m venv .venv
 
 ### 统一 Compose 部署
 
-根目录 `compose.yaml` 把检测网关与控制台容器化，并通过共享网络 `advloop` 与六个本地靶场、远程靶场及 ARTEX 互联：
+根目录 `compose.yaml` 把检测网关与控制台容器化，并通过共享网络 `advloop` 与八个本地靶场、远程靶场及 ARTEX 互联：
 
 ```bash
-docker compose up -d --build                # gateway（8080-8086）与 dashboard（8090）
+docker compose up -d --build                # gateway（8080-8088）与 dashboard（8090）
 docker compose down                         # 停止容器，保留挂载的数据目录
 ```
 
-- **gateway**：容器内运行 `python -m gateway.multi`，在 8080–8086 启动七个网关进程；前六个上游使用共享网络中的靶场 ingress 服务名，8086 为远程靶场动态上游网关。
+- **gateway**：容器内运行 `python -m gateway.multi`，在 8080–8088 启动九个网关进程；本地靶场上游使用共享网络中的靶场 ingress 服务名，8086 为远程靶场动态上游网关。
 - **dashboard**：容器内通过 `http://gateway:808x` 访问网关、通过 `http://artex:8787` 访问 ARTEX；检测器配置写入挂载的 `.local/detector.json` 与 `config/models.json`，网关自动热加载。
-- **labs / artex**：六个靶场的 ingress 与 `artex/docker-compose.yml` 的 ARTEX 服务都以 external 方式加入 `advloop` 网络。根 `compose.yaml` 或 `advloop up` 会自动创建该网络；单独启动靶场前可先执行 `docker network create advloop`。
+- **labs / artex**：八个靶场的 ingress 与 `artex/docker-compose.yml` 的 ARTEX 服务都以 external 方式加入 `advloop` 网络。根 `compose.yaml` 或 `advloop up` 会自动创建该网络；单独启动靶场前可先执行 `docker network create advloop`。
 - Docker 构建代理通过 `DOCKER_BUILD_PROXY` 传入 BuildKit，不写死本机代理地址。
 
 > 宿主模式（`advloop up` 直接运行 Python 进程）与 Compose 模式共用同一份配置和数据目录，但端口不能同时被两种模式占用，切换前先停止另一模式。
@@ -208,7 +210,7 @@ docker compose down                         # 停止容器，保留挂载的数�
 
 在“实验总览”点击“新建实验”，选择：
 
-- **靶场**：六个本地靶场之一，或“远程靶场 · Vulfocus”列表中的环境；
+- **靶场**：八个本地靶场之一，或“远程靶场 · Vulfocus”列表中的环境；
 - **难度**：DVWA / bWAPP 可选 low / medium / high；
 - **模式**：`真实`（ARTEX + LLM）或 `模拟`（回放预置载荷）；
 - **最长运行时间**：整数分钟，无上限；填 `0` 或负数表示不限时（一直运行），以及可选的实验目标描述。
@@ -225,7 +227,7 @@ docker compose down                         # 停止容器，保留挂载的数�
 
 ## 靶场管理
 
-六个靶场统一通过 `scripts/labs-docker.sh` 管理，结构一致：
+八个靶场统一通过 `scripts/labs-docker.sh` 管理，结构一致：
 
 ```bash
 bash scripts/labs-docker.sh <lab> build
@@ -559,7 +561,7 @@ artex-advloop/
 ├── artex_adapter/    # ARTEX API 客户端、流量提取、多步请求回放
 ├── loop/             # 闭环编排、自动化 campaign、评估、归档、变异
 ├── dashboard/        # 控制台（FastAPI + 原生 ES Module 前端）
-├── labs/             # 六个 Docker 靶场、目录与基线和载荷
+├── labs/             # 八个 Docker 靶场、目录与基线和载荷
 ├── config/           # models.json 模型配置清单
 ├── scripts/          # 靶场生命周期、部署、冒烟、代理等脚本
 ├── tests/            # pytest 单元测试
@@ -577,7 +579,7 @@ artex-advloop/
 - [docs/deployment-roadmap.md](docs/deployment-roadmap.md)：跨环境部署改造方案与实施状态
 - [docs/lab-candidates.md](docs/lab-candidates.md)：候选靶场清单与接入建议
 - [docs/multi-attack-platform-design.md](docs/multi-attack-platform-design.md)：从 SQLi 扩展到多攻击类型 Web 靶场的平台设计
-- [labs/README.md](labs/README.md)：六个靶场的入口覆盖、真值机制与维护说明
+- [labs/README.md](labs/README.md)：八个靶场的入口覆盖、真值机制与维护说明
 
 ## 使用边界与安全
 

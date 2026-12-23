@@ -28,11 +28,13 @@ LAB_ALIASES = {
     "juice-shop": "juice-shop",
     "bwapp": "bwapp",
     "vulnado": "vulnado",
+    "nodegoat": "nodegoat",
+    "ssti": "ssti",
 }
 
 
 def test_root_compose_defines_core_services_and_network():
-    """根 compose.yaml 包含 gateway/dashboard，网关暴露 8080-8086 并加入 advloop。"""
+    """根 compose.yaml 包含 gateway/dashboard，网关暴露 8080-8088 并加入 advloop。"""
     data = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     assert data["name"] == "advloop"
     assert set(data["services"]) == {"gateway", "dashboard"}
@@ -41,7 +43,7 @@ def test_root_compose_defines_core_services_and_network():
     assert "172.16.254.0/24" in subnet
     gateway = data["services"]["gateway"]
     assert gateway["environment"]["ADVLOOP_NETWORK_MODE"] == "compose"
-    assert any("8080-8086" in str(port) for port in gateway["ports"])
+    assert any("8080-8088" in str(port) for port in gateway["ports"])
     assert "advloop" in gateway["networks"]
     assert "advloop" in data["services"]["dashboard"]["networks"]
 
@@ -50,8 +52,12 @@ def test_dashboard_port_binding_respects_console_host():
     """dashboard 宿主端口绑定由 CONSOLE_HOST 控制，0.0.0.0 时允许局域网访问。"""
     data = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     dashboard = data["services"]["dashboard"]
-    assert dashboard["ports"] == ["${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090"]
+    assert dashboard["ports"] == [
+        "${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090",
+        "${ARTEX_OAST_PORT:-8099}:8099",
+    ]
     assert dashboard["environment"]["CONSOLE_HOST"] == "0.0.0.0"
+    assert dashboard["environment"]["ARTEX_OAST_PORT"] == "8099"
 
 
 def test_all_labs_join_advloop_network_with_alias():

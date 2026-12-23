@@ -10,12 +10,29 @@ from __future__ import annotations
 import time
 
 from gateway.detector.base import DetectionResult, NormalizedRequest
-from gateway.detector.rules import sqli, xss
+from gateway.detector.rules import (
+    command_injection,
+    file_upload,
+    nosql,
+    path_traversal,
+    sqli,
+    ssrf,
+    ssti,
+    xss,
+    xxe,
+)
 
 # 攻击类型 ID -> 规则包模块。
 PACKS = {
     "sqli": sqli,
     "xss": xss,
+    "command_injection": command_injection,
+    "ssrf": ssrf,
+    "xxe": xxe,
+    "path_traversal": path_traversal,
+    "file_upload": file_upload,
+    "nosql": nosql,
+    "ssti": ssti,
 }
 
 SUPPORTED_ATTACK_TYPES: tuple[str, ...] = tuple(PACKS)
@@ -49,18 +66,25 @@ class RulesDetector:
         """规则检测器无需预热，空操作。"""
         return None
 
-    def detect(self, req: NormalizedRequest) -> DetectionResult:
+    def detect(self, req: NormalizedRequest, *,
+               attack_types: tuple[str, ...] | list[str] | None = None) -> DetectionResult:
         """对启用的攻击类型规则包分别评分并返回最优结果。
 
         任一规则包判为正类时优先返回其中得分最高者；全部未达阈值时返回
         得分最高的结果（labal 为 benign）。得分与证据格式与单包一致。
+        传入 ``attack_types`` 时仅运行这些攻击类型的规则包。
         """
         started = time.perf_counter()
+        if attack_types:
+            kinds = tuple(kind for kind in attack_types if kind in PACKS)
+            kinds = kinds or self.attack_types
+        else:
+            kinds = self.attack_types
         results = [
             PACKS[kind].detect_candidates(
                 req, detector_name=self.name, version=self.version, threshold=self.threshold,
             )
-            for kind in self.attack_types
+            for kind in kinds
         ]
         best = results[0]
         for result in results[1:]:

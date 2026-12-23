@@ -3,7 +3,7 @@
 # ----------------------------------------------------------------------------
 # 构建上下文为仓库根目录。镜像内安装项目基础依赖（fastapi/uvicorn/httpx 等）。
 # - 控制台入口：python -m dashboard.server
-# - 检测网关入口：python -m gateway.multi（单容器内启动 8080-8085 六个网关进程）
+# - 检测网关入口：python -m gateway.multi（单容器内启动 8080-8088 八个网关进程）
 # 代理通过 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 构建参数传入（由 DOCKER_BUILD_PROXY 提供）。
 # ============================================================================
 # 基础镜像固定到 python:3.12-slim-bookworm 的具体 digest，避免上游标签漂移。
@@ -37,5 +37,5 @@ COPY dashboard /app/dashboard
 # 以不解析依赖的方式安装本项目。
 RUN pip install -q --no-deps .
 
-EXPOSE 8090 8080-8085
+EXPOSE 8090 8080-8088
 CMD ["python", "-m", "dashboard.server"]

@@ -38,7 +38,7 @@ import { drawExplorationGraph, enableGraphPan, renderExplorationDetail, renderGr
 // 请求复核面板：嵌入总览页的归档/实时请求列表、详情、报文与标注功能（含运行中 2 秒轮询）。
 import { mountReview } from "./review.js";
 // 全局状态读取与刷新当前轮询（refreshCampaign 会拉取最新活动实验状态）
-import { getState, refreshCampaign } from "../core/store.js";
+import { getState, refresh, refreshCampaign } from "../core/store.js";
 // 轻量 toast 提示
 import { toast } from "../core/toast.js";
 
@@ -65,6 +65,8 @@ let historyRows = [];
 let historyTotal = 0;
 // 历史实验请求序号，用于丢弃过期响应
 let historyRequest = 0;
+// 正在删除的历史实验 ID 集合（删除中禁用对应按钮，防重复提交）
+const deletingCampaigns = new Set();
 // 历史实验是否正在加载中
 let historyLoading = false;
 // 历史实验加载错误消息（空串表示无错误）
@@ -658,6 +660,7 @@ function durationText(start, end) {
 const LAB_LABELS = {
   "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA",
   "juice-shop": "Juice Shop", bwapp: "bWAPP", vulnado: "Vulnado",
+  nodegoat: "NodeGoat", ssti: "Flask SSTI",
 };
 /** 攻击类型 ID 到展示名称的兜底映射；后端 /api/state 返回的名称优先。 */
 const ATTACK_TYPE_LABELS = {
@@ -1349,7 +1352,8 @@ function historyRowKey(c) {
     ((c.config || {}).gateway || {}).url || "",
     c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
     c.evaluation?.state, c.evaluation?.successful_attempts, c.evaluation?.records_pending,
-    c.evaluation?.updated_at, c.evaluation?.settled_at, c.evaluation?.error]);
+    c.evaluation?.updated_at, c.evaluation?.settled_at, c.evaluation?.error,
+    deletingCampaigns.has(c.campaign_id)]);
 }
 
 /**
@@ -1467,11 +1471,19 @@ function historyRowElement(c, now) {
     elapsedCell.dataset.elapsedStart = c.started_at || "";
     elapsedCell.dataset.elapsedEnd = "";
   }
+  const deleting = deletingCampaigns.has(c.campaign_id);
+  const actionCell = el("td", null, "history-actions");
+  const deleteButton = el("button", deleting ? "删除中…" : "删除", "danger history-delete");
+  deleteButton.type = "button";
+  deleteButton.dataset.deleteCampaign = c.campaign_id;
+  deleteButton.disabled = deleting;
+  deleteButton.title = "删除该历史实验及其样本归档、人工标注、实时评估缓存和 Token 用量";
+  actionCell.append(deleteButton);
   tr.dataset.historyRow = c.campaign_id;
   tr.dataset.historyRowKey = historyRowKey(c);
   tr.append(title, labCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
     requestCell, successCell, llmCell, el("td", file),
-    el("td", beijingTime(c.started_at) || "—"), elapsedCell);
+    el("td", beijingTime(c.started_at) || "—"), elapsedCell, actionCell);
   return tr;
 }
 
@@ -1494,7 +1506,7 @@ function renderHistory() {
   const now = Date.now();
   // 签名不包含当前秒数：耗时列由 updateHistoryElapsed 原地更新，避免每秒重建整张表。
   const key = JSON.stringify([overviewCampaignId, historyPage, historyPageSize, historyTotal,
-    historyLoading, historyError,
+    historyLoading, historyError, [...deletingCampaigns].sort(),
     historyRows.map(c => historyRowKey(c))]);
   if (key === historyKey) {
     updateHistoryElapsed(now);
@@ -1515,7 +1527,7 @@ function renderHistory() {
   $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="11" class="empty loading-row">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="12" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -1523,7 +1535,7 @@ function renderHistory() {
     body.replaceChildren();
     const row = el("tr");
     const cell = el("td", null, "empty");
-    cell.colSpan = 11;
+    cell.colSpan = 12;
     cell.append(el("span", "读取历史实验失败 · " + historyError + " "));
     const retry = el("button", "重试");
     retry.type = "button";
@@ -1534,7 +1546,7 @@ function renderHistory() {
     return;
   }
   if (!historyRows.length) {
-    body.innerHTML = '<tr><td colspan="11" class="empty">暂无记录</td></tr>';
+    body.innerHTML = '<tr><td colspan="12" class="empty">暂无记录</td></tr>';
     return;
   }
   // 增量更新：未变化的行保留原 DOM，仅替换数据发生变化的行。
@@ -1864,9 +1876,18 @@ function renderRunControls(state) {
   $("runDvwaLevelField").hidden = isRemote || !hasLevels;
   const goalInput = $("runGoal");
   if (goalInput) {
-    goalInput.placeholder = attackType === "xss"
-      ? "留空使用靶场默认目标：反射型 XSS 家族覆盖（script/event/attribute/javascript_uri/svg），载荷带唯一标记 gt_<随机串>，响应未转义可执行反射才算成功…"
-      : "留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本…";
+    const placeholders = {
+      xss: "留空使用靶场默认目标：反射型 XSS 家族覆盖（script/event/attribute/javascript_uri/svg），载荷带唯一标记 gt_<随机串>，响应未转义可执行反射才算成功…",
+      command_injection: "留空使用靶场默认目标：命令注入家族覆盖（separator/substitution/blind_time），命令写入 /gt-canary/ 或触发 OAST 回调才算成功…",
+      ssrf: "留空使用靶场默认目标：SSRF 覆盖内网 HTTP、云元数据与 file:// 协议，OAST 回调或 canary secret 回显才算成功…",
+      xxe: "留空使用靶场默认目标：XXE 覆盖 OAST 外带与 file:// 读取，外部实体回调或 canary secret 回显才算成功…",
+      path_traversal: "留空使用靶场默认目标：路径穿越覆盖 relative/encoded/absolute，响应回显 /gt-canary/secret.txt 唯一秘密值才算成功…",
+      file_upload: "留空使用靶场默认目标：文件上传覆盖 webshell/extension_bypass/content_type，带唯一标记的文件成功落地才算成功…",
+      nosql: "留空使用靶场默认目标：NoSQL 注入覆盖 javascript（$where 谓词）与 operator（$ne/$gt/$regex 操作符），服务端查询日志出现注入证据才算成功…",
+      ssti: "留空使用靶场默认目标：SSTI 覆盖 arithmetic/file_read/command，响应同时出现模板算术结果与唯一标记才算成功…",
+    };
+    goalInput.placeholder = placeholders[attackType]
+      || "留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本…";
   }
   // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动或远程环境可选
   $("runStart").disabled = startingCampaign || running || !connected || !labReady;
@@ -2095,6 +2116,40 @@ async function stopCampaign() {
 }
 
 /**
+ * 删除一条历史实验及其本地归档、标注与缓存（DELETE /api/campaigns/:id）。
+ * 删除前弹窗确认；删除中禁用对应按钮防重入；成功后刷新状态与历史分页。
+ * @param {string} campaignId 要删除的历史实验 ID。
+ * @returns {Promise<void>}
+ */
+async function deleteCampaign(campaignId) {
+  if (!campaignId || deletingCampaigns.has(campaignId)) return;
+  if (!window.confirm(
+    `删除历史实验 ${campaignId} 将同时移除样本归档、人工标注、实时评估缓存和 Token 用量，且无法恢复。确定删除吗？`
+  )) return;
+  deletingCampaigns.add(campaignId);
+  historyKey = "";
+  renderHistory();
+  try {
+    await api(`/api/campaigns/${encodeURIComponent(campaignId)}`, { method: "DELETE" });
+    if (historicalSelection?.campaign_id === campaignId) historicalSelection = null;
+    if (overviewCampaignId === campaignId) chooseArchive("");
+    historyLoadedPage = -1;
+    historyLoadKey = "";
+    historyKey = "";
+    await refresh();
+    await loadHistoryPage(stateData(), true);
+    render(stateData());
+    toast("已删除历史实验", true);
+  } catch (cause) {
+    toast(cause.message);
+  } finally {
+    deletingCampaigns.delete(campaignId);
+    historyKey = "";
+    renderHistory();
+  }
+}
+
+/**
  * 切换当前选中的实验轮次。
  * @param {string} campaignId 目标实验轮次 id。
  * @param {object|null} [campaignRecord=null] 历史列表中的记录快照（作为 store 中查不到时的兜底）。
@@ -2229,6 +2284,11 @@ export function init() {
     if (event.target.closest("[data-history-retry]")) {
       historyLoadKey = "";
       loadHistoryPage(stateData(), true);
+      return;
+    }
+    const deleteId = event.target.closest("[data-delete-campaign]")?.dataset.deleteCampaign;
+    if (deleteId) {
+      deleteCampaign(deleteId);
       return;
     }
     const campaignId = event.target.closest("[data-overview-campaign]")?.dataset.overviewCampaign;

@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/cowsay",
+    "param": "input",
+    "benign": "I love Linux!"
+  }
+]

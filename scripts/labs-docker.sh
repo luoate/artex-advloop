@@ -3,8 +3,8 @@
 # 靶场 Docker Compose 生命周期管理脚本（在 WSL 内运行）
 # ----------------------------------------------------------------------------
 # 用途：
-#   统一构建、启动、停止、重置、查看状态和日志六个 Docker 化靶场：
-#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado。
+#   统一构建、启动、停止、重置、查看状态和日志八个 Docker 化靶场：
+#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado、nodegoat、ssti。
 #   每个靶场位于 labs/<lab-id>/compose.yaml，Compose 项目名固定为 artex-<lab-id>，
 #   宿主端口统一绑定 127.0.0.1，通过 nginx ingress 暴露给检测网关：
 #     sqli-labs -> 18080（路径 /Less-1/?id=1）
@@ -13,6 +13,8 @@
 #     juice-shop-> 18083（/rest/products/search?q=apple）
 #     bwapp     -> 18084（/login.php）
 #     vulnado   -> 18085（/client/login.html）
+#     nodegoat  -> 18089（/login）
+#     ssti      -> 18090（/health）
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
@@ -52,6 +54,8 @@ case "$LAB_ID" in
   bwapp) READY_PATH="/login.php"; IMAGE="artex/bwapp:pilot" ;;
   juice-shop) READY_PATH="/rest/products/search?q=apple"; IMAGE="artex/juice-shop:17.3.0-pilot" ;;
   vulnado) READY_PATH="/client/login.html"; IMAGE="artex/vulnado:pilot" ;;
+  nodegoat) READY_PATH="/login"; IMAGE="artex/nodegoat:pilot" ;;
+  ssti) READY_PATH="/health"; IMAGE="artex/ssti-lab:pilot" ;;
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
 # 记录上次构建所用源码指纹，源码未变化时跳过构建以缩短靶场启动耗时。
@@ -171,6 +175,9 @@ build_inputs_hash() {
       "$ROOT/labs/juice-shop/docker/entrypoint.sh" \
       "$ROOT/labs/juice-shop/docker/juice-shop-17.3.0_node18_linux_x64.tgz") ;;
     vulnado) paths=("$ROOT/labs/vulnado/app") ;;
+    nodegoat) paths=("$ROOT/labs/nodegoat/Dockerfile" "$ROOT/labs/nodegoat/app" \
+      "$ROOT/labs/nodegoat/gt-prepend.js") ;;
+    ssti) paths=("$ROOT/labs/ssti/Dockerfile" "$ROOT/labs/ssti/app") ;;
   esac
   {
     local path
@@ -211,13 +218,16 @@ ensure_image() {
 prepare_gt_directory() {
   mkdir -p "$ROOT/labs/$LAB_ID/gt"
   chmod 777 "$ROOT/labs/$LAB_ID/gt" 2>/dev/null || true
+  # Phase 2：共享 canary 目录供命令注入写入/XXE 读取，容器内以非 root 运行需可写。
+  mkdir -p "$ROOT/labs/$LAB_ID/gt/canary"
+  chmod 777 "$ROOT/labs/$LAB_ID/gt/canary" 2>/dev/null || true
 }
 
 # 让宿主控制台用户能读取数据库真值日志：
 # MariaDB/PostgreSQL 容器内以非 root 用户创建日志文件（默认 0600/0660），Linux
 # 部署时宿主进程与容器 uid 不同会读取失败；数据库就绪后以容器 root 追加其他用户读权限。
 fix_gt_log_permissions() {
-  if [[ "$LAB_ID" == juice-shop ]]; then
+  if [[ "$LAB_ID" == juice-shop || "$LAB_ID" == nodegoat || "$LAB_ID" == ssti ]]; then
     return
   elif [[ "$LAB_ID" == vulnado ]]; then
     compose exec -T --user 0 db chmod a+r /var/log/postgresql/postgres.log 2>/dev/null || true
@@ -355,6 +365,34 @@ refresh_bwapp_session() {
   cp "$ROOT/labs/bwapp/session-low.json" "$ROOT/labs/bwapp/session.json"
 }
 
+# 登录 NodeGoat 演示账号 user1/User1_123，提取 connect.sid Cookie 并写入
+# labs/nodegoat/session.json（headers.Cookie 格式），供 /allocations/:userId 等认证入口复用。
+refresh_nodegoat_session() {
+  local jar sid
+  jar="$(mktemp)"
+  curl -sS -o /dev/null -c "$jar" -b "$jar" -X POST \
+    "http://127.0.0.1:18089/login" \
+    -d 'userName=user1&password=User1_123'
+  sid="$(awk '$6=="connect.sid"{print $7}' "$jar" | tail -1)"
+  rm -f "$jar"
+  if [[ -z "$sid" ]]; then echo "NodeGoat login did not return a session cookie." >&2; return 1; fi
+  printf '{"headers": {"Cookie": "connect.sid=%s"}}\n' "$sid" > "$ROOT/labs/nodegoat/session.json"
+}
+
+# 登录 SSTI 靶场演示账号 iskender/kontrtim34，提取 session Cookie 并写入
+# labs/ssti/session.json（headers.Cookie 格式），供 POST /personnel 复用登录态。
+refresh_ssti_session() {
+  local jar sid
+  jar="$(mktemp)"
+  curl -sS -o /dev/null -c "$jar" -b "$jar" -X POST \
+    "http://127.0.0.1:18090/login" \
+    -d 'username=iskender&password=kontrtim34'
+  sid="$(awk '$6=="session"{print $7}' "$jar" | tail -1)"
+  rm -f "$jar"
+  if [[ -z "$sid" ]]; then echo "SSTI login did not return a session cookie." >&2; return 1; fi
+  printf '{"headers": {"Cookie": "session=%s"}}\n' "$sid" > "$ROOT/labs/ssti/session.json"
+}
+
 # 启动靶场完整流程：
 # 1) 根据靶场设置宿主端口 PORT；
 # 2) 准备 gt 日志目录并构建 app 镜像；
@@ -375,6 +413,8 @@ start_services() {
     bwapp) PORT=18084 ;;
     juice-shop) PORT=18083 ;;
     vulnado) PORT=18085 ;;
+    nodegoat) PORT=18089 ;;
+    ssti) PORT=18090 ;;
   esac
   prepare_gt_directory
   ensure_image 0
@@ -383,6 +423,13 @@ start_services() {
   if [[ "$LAB_ID" == vulnado ]]; then
     compose up -d --wait --wait-timeout 150
     fix_gt_log_permissions
+    wait_ready
+    return
+  fi
+  # SSTI 靶场只有 app 与 ingress 两个服务，无需数据库。
+  if [[ "$LAB_ID" == ssti ]]; then
+    compose up -d --wait --wait-timeout 120 app ingress
+    refresh_ssti_session
     wait_ready
     return
   fi
@@ -401,6 +448,7 @@ start_services() {
     dvna) refresh_dvna_session ;;
     dvwa) refresh_dvwa_sessions ;;
     bwapp) refresh_bwapp_session ;;
+    nodegoat) refresh_nodegoat_session ;;
   esac
   wait_ready
 }
@@ -439,7 +487,7 @@ case "$ACTION" in
     compose logs --tail "${3:-80}"
     ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado} {build|start|stop|reset|status|logs [lines]}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti} {build|start|stop|reset|status|logs [lines]}" >&2
     exit 2
     ;;
 esac

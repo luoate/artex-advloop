@@ -65,7 +65,11 @@
         "Low/Medium/High 三档 SQLi",
         "GET/POST/会话注入",
         "不同过滤强度",
-        "反射型 XSS（low/medium/high）"
+        "反射型 XSS（low/medium/high）",
+        "命令注入（exec）",
+        "文件包含/SSRF（fi）",
+        "路径穿越（fi low/medium）",
+        "文件上传（upload）"
       ],
       "gateway_port": 8082,
       "upstream": "http://127.0.0.1:18081",
@@ -78,7 +82,11 @@
       "notes": "PHP + MariaDB，单一靶场支持 low / medium / high 难度",
       "attack_types": [
         "sqli",
-        "xss"
+        "xss",
+        "command_injection",
+        "ssrf",
+        "path_traversal",
+        "file_upload"
       ]
     },
     "juice-shop": {
@@ -124,7 +132,12 @@
         "二次注入",
         "堆叠查询",
         "不同编码与绕过",
-        "反射型 XSS（GET/POST）"
+        "反射型 XSS（GET/POST）",
+        "命令注入（commandi）",
+        "SSRF（xxe-2 外部实体回调）",
+        "XXE（xxe-2）",
+        "路径穿越（directory_traversal_1）",
+        "文件上传（unrestricted_file_upload）"
       ],
       "gateway_port": 8084,
       "upstream": "http://127.0.0.1:18084",
@@ -139,7 +152,12 @@
       "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链",
       "attack_types": [
         "sqli",
-        "xss"
+        "xss",
+        "command_injection",
+        "ssrf",
+        "xxe",
+        "path_traversal",
+        "file_upload"
       ]
     },
     "django-nv": {
@@ -188,9 +206,11 @@
       "truth": "PostgreSQL log_statement=all + application_name 关联请求",
       "setup": "labs-docker.sh vulnado start；由统一入口管理专属应用、PostgreSQL 与本机入口代理",
       "docs": "https://github.com/OWASP/vulnado",
-      "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），补齐 PostgreSQL 方言",
+      "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），/cowsay 命令注入，/links SSRF",
       "attack_types": [
-        "sqli"
+        "sqli",
+        "command_injection",
+        "ssrf"
       ]
     },
     "webgoat": {
@@ -245,27 +265,53 @@
     },
     "nodegoat": {
       "name": "OWASP NodeGoat",
-      "status": "candidate",
-      "priority": 3,
-      "kind": "native",
+      "status": "integrated",
+      "kind": "docker",
       "language": "JavaScript (Node.js)",
       "framework": "Express + MongoDB",
-      "database": "MongoDB",
+      "database": "MongoDB 4.4",
       "scenarios": [
-        "NoSQL 注入",
-        "Node.js 生态"
+        "NoSQL 注入（$where JavaScript 谓词）",
+        "JSON 操作符注入（$ne/$gt/$regex）"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "truth": "MongoDB profiler setProfilingLevel(2)",
-      "setup": "需要 MongoDB，建议端口 18089",
+      "gateway_port": 8087,
+      "upstream": "http://127.0.0.1:18089",
+      "entry_url": "http://127.0.0.1:18089/login",
+      "health_url": "http://127.0.0.1:18089/login",
+      "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat start",
+      "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat stop",
+      "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat reset",
+      "truth": "应用侧 MongoDB 查询 JSONL 日志（gt-prepend.js，按 X-GT-Request-ID 关联）",
+      "setup": "labs-docker.sh nodegoat start；MongoDB 4.4 + Node 18，启动时自动执行 db-reset 种子数据",
       "docs": "https://github.com/OWASP/NodeGoat",
-      "notes": "超出 SQLi 范围，用于扩展 NoSQL 注入检测维度",
+      "notes": "Express + MongoDB；GET /allocations/2?threshold=... 拼接进 $where，POST /login JSON body 传入 findOne 操作符对象",
       "attack_types": [
-        "sqli"
+        "nosql"
+      ]
+    },
+    "ssti": {
+      "name": "Flask SSTI Lab",
+      "status": "integrated",
+      "kind": "docker",
+      "language": "Python",
+      "framework": "Flask + Jinja2",
+      "database": "无",
+      "scenarios": [
+        "Jinja2 服务端模板注入",
+        "算术求值/危险对象访问/命令执行"
+      ],
+      "gateway_port": 8088,
+      "upstream": "http://127.0.0.1:18090",
+      "entry_url": "http://127.0.0.1:18090/login",
+      "health_url": "http://127.0.0.1:18090/health",
+      "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti start",
+      "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti stop",
+      "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti reset",
+      "truth": "响应模板求值结果 + 唯一标记（template_marker）",
+      "setup": "labs-docker.sh ssti start；本地 vendored Flask/Jinja2 靶场（flask-ssti-lab）",
+      "notes": "Flask + Jinja2；登录后 POST /personnel 的 search_term 直接 render_template_string",
+      "attack_types": [
+        "ssti"
       ]
     }
   }

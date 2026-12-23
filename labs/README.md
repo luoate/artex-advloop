@@ -1,6 +1,6 @@
 # 靶场
 
-六个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
+八个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
 | --- | --- | --- | --- |
@@ -10,10 +10,12 @@
 | Juice Shop | http://127.0.0.1:18083 | 官方 Node 18 release + SQLite 命名卷 | 8083 |
 | bWAPP | http://127.0.0.1:18084 | PHP + 独立 MariaDB 容器 | 8084 |
 | Vulnado | http://127.0.0.1:18085 | Java + 独立 PostgreSQL 容器 | 8085 |
+| NodeGoat | http://127.0.0.1:18089 | Node 18 + 独立 MongoDB 4.4 容器 | 8087 |
+| Flask SSTI | http://127.0.0.1:18090 | Python Flask + Jinja2 | 8088 |
 
 应用代码位于仓库 `labs/<lab>/app/`；
-SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码。
-`scripts/labs-docker.sh` 是六个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
+SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码。
+`scripts/labs-docker.sh` 是八个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
 
 ## 配置化与候选靶场
 
@@ -57,7 +59,7 @@ bash scripts/labs-docker.sh sqli-labs stop
 bash scripts/labs-docker.sh sqli-labs reset
 ```
 
-六个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
+八个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
 
 ## 真值机制
 
@@ -191,6 +193,34 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
 - 容器直连登录已返回 HTTP 200，PostgreSQL 日志按相同 `X-GT-Request-ID` 记录登录 SQL。经检测网关的
   同类请求目前被现有检测器以 `sqli` 阻断，需在后续验收中检查观察模式下的完整网关链路。
 
+## NodeGoat（Node + MongoDB，NoSQL 注入）
+
+```bash
+bash scripts/labs-docker.sh nodegoat start
+```
+
+- 源码位于 `labs/nodegoat/app/`，由 `labs/nodegoat/compose.yaml` 管理 MongoDB 4.4、Node 18 应用和 Nginx 入口；
+  启动时执行 `artifacts/db-reset.js` 写入 `admin/Admin_123`、`user1/User1_123`、`user2/User2_123` 等种子用户与随机配置资产。
+- `labs/nodegoat/gt-prepend.js` 通过 `node -r` 预加载，以 `AsyncLocalStorage` 传递 `X-GT-Request-ID`，
+  包装 `mongodb.Collection` 查询方法，把每次查询条件按请求 ID 追加到 `labs/nodegoat/gt/nosql.jsonl`。
+- 注入点一：`GET /allocations/2?threshold=...`，`threshold` 直接拼进 MongoDB `$where` JavaScript 谓词；
+  注入点二：`POST /login`（JSON body），`userName`/`password` 可为 `{"$ne":null}` 等操作符对象。
+- 基线/载荷文件：`labs/nodegoat/nosql_baselines.json`、`labs/nodegoat/payloads-nosql.jsonl`；
+  登录会话写入运行期 `labs/nodegoat/session.json`（已忽略提交）。真值使用 `NosqlProvider` 读取查询日志。
+
+## Flask SSTI（Python + Jinja2）
+
+```bash
+bash scripts/labs-docker.sh ssti start
+```
+
+- 源码位于 `labs/ssti/app/`（flask-ssti-lab），由 `labs/ssti/compose.yaml` 管理 Flask 应用与 Nginx 入口；
+  登录账号 `iskender / kontrtim34`，`POST /personnel` 的 `search_term` 直接进入 `render_template_string`。
+- 真值：载荷同时包含 Jinja2 算术表达式与唯一标记 `gt_<nonce>`，响应必须同时出现预期计算结果和标记；
+  `SstiProvider` 据此判定，回显原始表达式不算成功。
+- 基线/载荷文件：`labs/ssti/ssti_baselines.json`、`labs/ssti/payloads-ssti.jsonl`；
+  登录会话写入运行期 `labs/ssti/session.json`（已忽略提交）。
+
 ## 日志与排查
 
 ```bash
@@ -199,6 +229,8 @@ bash scripts/labs-docker.sh dvna logs
 bash scripts/labs-docker.sh dvwa logs
 bash scripts/labs-docker.sh bwapp logs
 bash scripts/labs-docker.sh juice-shop logs
+bash scripts/labs-docker.sh nodegoat logs
+bash scripts/labs-docker.sh ssti logs
 ```
 
 ## 注意

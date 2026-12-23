@@ -1,0 +1,73 @@
+# ============================================================================
+# SSTI 靶场 Docker Compose 定义（Compose 项目名由 labs-docker.sh 固定为 artex-ssti）
+# ----------------------------------------------------------------------------
+# 拓扑：app（Flask + Jinja2，flask-ssti-lab）+ ingress（nginx）
+# 入口：宿主 127.0.0.1:18090 -> ingress:8080 -> app:5000
+# 漏洞：登录后 POST /personnel 的 search_term 直接 render_template_string。
+# 真值：响应同时出现模板算术求值结果与唯一标记（不需额外日志）。
+# ============================================================================
+services:
+  app:
+    image: artex/ssti-lab:pilot
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        HTTP_PROXY: ${DOCKER_BUILD_PROXY:-}
+        HTTPS_PROXY: ${DOCKER_BUILD_PROXY:-}
+        NO_PROXY: localhost,127.0.0.1
+    environment:
+      FLASK_SECRET_KEY: local-lab-secret-change-me
+      FLAG_PATH: /app/flag.txt
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')\""]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - lab
+
+  ingress:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18090:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health"]
+      interval: 1s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - KILL
+      - SETGID
+      - SETUID
+    networks:
+      lab: {}
+      host-ingress: {}
+      advloop:
+        aliases:
+          - ssti
+
+networks:
+  lab:
+    internal: true
+  host-ingress:
+    driver: bridge
+  advloop:
+    external: true
+    name: advloop

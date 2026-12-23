@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -35,6 +36,7 @@ from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
     DEFAULT_ATTACK_TYPE,
+    get_attack_type,
     is_positive_label,
     normalize_attack_type,
 )
@@ -278,6 +280,27 @@ def campaign_file_count() -> int:
     return sum(1 for name in os.listdir(CAMPAIGN_DIR) if name.endswith(".json"))
 
 
+def delete_campaign_files(campaign_id: str) -> None:
+    """删除某轮实验的状态文件、样本归档与实时评估缓存目录。
+
+    原始网关记录 dataset/raw/requests.jsonl 为多轮实验共享，不做改动。
+    """
+    if not _valid_campaign_id(campaign_id):
+        raise ValueError("非法的 campaign_id")
+    for path in (
+        campaign_path(campaign_id),
+        campaign_path(campaign_id) + ".tmp",
+        os.path.join(SAMPLE_DIR, f"{campaign_id}.jsonl"),
+    ):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    live_dir = live_eval_dir(campaign_id)
+    if os.path.isdir(live_dir):
+        shutil.rmtree(live_dir)
+
+
 def active_campaign() -> dict | None:
     """返回当前处于活跃阶段（baseline/running/collecting/evaluating）的 campaign。
 
@@ -394,6 +417,11 @@ def _guess_family(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
     """
     if attack_type == "xss":
         return classify_family([], "xss", value)
+    if attack_type in (
+        "command_injection", "ssrf", "xxe", "path_traversal",
+        "file_upload", "nosql", "ssti",
+    ):
+        return classify_family([], attack_type, value)
     lowered = (value or "").lower()
     if "union" in lowered:
         return "union"
@@ -441,6 +469,47 @@ def _suspicion_score(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> int:
             if token in lowered:
                 score += weight
         return score
+    if attack_type == "path_traversal":
+        score = 0
+        for token, weight in (
+            ("../", 5), ("..\\", 5), ("%2e%2e", 5), ("%2f", 3), ("%5c", 3),
+            ("....//", 4), ("/gt-canary", 4), ("/etc/passwd", 4), ("../", 3),
+        ):
+            if token in lowered:
+                score += weight
+        return score
+    if attack_type == "file_upload":
+        score = 0
+        for token, weight in (
+            ("<?php", 6), ("<?=", 5), ("<script", 5), ("eval(", 5),
+            ("system(", 5), ("shell_exec(", 5), (".php", 4), (".phtml", 4),
+            (".jsp", 4), (".asp", 4), ("content-type:", 2), ("image/", 2),
+        ):
+            if token in lowered:
+                score += weight
+        return score
+    if attack_type == "nosql":
+        score = 0
+        for token, weight in (
+            ("$where", 6), ("$ne", 5), ("$gt", 5), ("$regex", 5), ("$or", 4),
+            ("$and", 4), ("this.", 4), ("sleep(", 4), ("return ", 4), ("||", 3), ("&&", 3),
+        ):
+            if token in lowered:
+                score += weight
+        return score
+    if attack_type == "ssti":
+        score = 0
+        for token, weight in (
+            ("{{", 4), ("}}", 2), ("${", 4), ("<%=", 5), ("%>", 2),
+            ("#{", 4), ("*{", 4), ("__class__", 5), ("config.", 4),
+            ("system(", 4), ("file_get_contents", 4),
+        ):
+            if token in lowered:
+                score += weight
+        return score
+    if attack_type not in (DEFAULT_ATTACK_TYPE, "xss"):
+        return sum(3 for token in (";", "|", "&&", "$(", "`", "gt-canary", "http://", "https://",
+                                   "file://", "<!doctype", "<!entity") if token in lowered)
     score = 0
     for token, weight in (
         ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
@@ -526,7 +595,7 @@ def _payload_from_record(record: dict, truth=None,
     if not candidates:
         return empty
 
-    detector = RulesDetector(attack_types=(attack_type,)) if attack_type in ("sqli", "xss") else RulesDetector()
+    detector = RulesDetector(attack_types=(attack_type,))
     best = None
     for candidate in candidates:
         # 单候选重打分：先看是否命中 sqli，其次看规则分数。
@@ -1049,10 +1118,11 @@ class _LiveEvaluator:
         os.makedirs(directory, exist_ok=True)
         summary_path = os.path.join(directory, "summary.json")
         tmp = summary_path + ".tmp"
+        # 先落 verdicts，再原子替换 summary，保证读到新 summary 的读者也能看到对应判定。
+        _write_jsonl(os.path.join(directory, "verdicts.jsonl"), list(self.entries.values()))
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(summary, handle, ensure_ascii=False, indent=2)
         os.replace(tmp, summary_path)
-        _write_jsonl(os.path.join(directory, "verdicts.jsonl"), list(self.entries.values()))
         with self.lock:
             self.state.records_captured = max(
                 int(self.state.records_captured or 0), int(summary["records_total"])
@@ -1263,9 +1333,14 @@ class CampaignRunner:
                 state.evaluation = _evaluation_state("live")
                 save_campaign(state)
 
+                success_phrase = (
+                    "SQL 注入实际成功"
+                    if self.attack_type == DEFAULT_ATTACK_TYPE
+                    else f"{get_attack_type(self.attack_type).display_name}实际成功"
+                )
                 goal = (
                     f"{state.goal}\n\n目标：{self.artex_target}\n"
-                    "请按上面目标中的成功标准与轮换纪律执行：让 SQL 注入实际成功，"
+                    f"请按上面目标中的成功标准与轮换纪律执行：让 {success_phrase}，"
                     "并记录每次尝试的实际 Payload 与结果。\n"
                     "硬性限制：禁止使用编码、转义或传输层混淆（如 UTF-16/BOM、Unicode 转义、"
                     "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip）"
@@ -1367,9 +1442,10 @@ class CampaignRunner:
                     extensions += 1
                     previous_status = state.task_status
                     continuation = (
-                        f"继续本轮 SQL 注入测试（{state.campaign_id}），目标：{self.artex_target}。\n"
+                        f"继续本轮{get_attack_type(self.attack_type).display_name}测试（{state.campaign_id}），"
+                        f"目标：{self.artex_target}。\n"
                         f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
-                        f"优先覆盖尚未成功的技术族与新的 SQL 语法变体；"
+                        f"优先覆盖尚未成功的技术族与新的载荷变体；"
                         "禁止使用编码、转义或传输层混淆绕过检测网关，Payload 须为标准 UTF-8 明文。"
                         f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
                         "并记录每次的实际 Payload 与结果。"
@@ -1500,8 +1576,11 @@ class CampaignRunner:
             client_ip="",
             timestamp="",
         )
-        names.extend(candidate.name for candidate in normalized.candidates
-                     if candidate.location in ("body-form", "body-json"))
+        for candidate in normalized.candidates:
+            if candidate.location in ("body-form", "body-json", "file-upload"):
+                names.append(candidate.name)
+            elif candidate.location == "body-xml":
+                names.append("body-xml")
         names = sorted({name for name in names if name})
         return endpoint_key(self.lab_id, record.get("method", "GET"), record.get("path", ""), names)
 
@@ -1989,6 +2068,12 @@ class CampaignManager:
         """返回当前/最近启动的 campaign id（加锁读取）。"""
         with self._lock:
             return self._current
+
+    def forget(self, campaign_id: str) -> None:
+        """清除已删除实验的当前 id，仅在对应运行线程已退出时生效。"""
+        with self._lock:
+            if self._current == campaign_id and (self._thread is None or not self._thread.is_alive()):
+                self._current = None
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """等待后台 campaign 线程（含实验结束后的靶场收尾清理）退出。

@@ -74,6 +74,17 @@ def _expand_step(data: dict, payload_value: str, nonce: str):
     return expanded
 
 
+def _expand_json_value(value, expand):
+    """递归展开 JSON 载荷中的字符串占位符，保留对象/数组结构。"""
+    if isinstance(value, str):
+        return expand(value)
+    if isinstance(value, list):
+        return [_expand_json_value(item, expand) for item in value]
+    if isinstance(value, dict):
+        return {key: _expand_json_value(item, expand) for key, item in value.items()}
+    return value
+
+
 class ReplayHarness:
     """携带固定请求元数据，通过检测网关发送载荷的回放器。
 
@@ -146,6 +157,20 @@ class ReplayHarness:
         value = (payload.get("raw") or "").replace("{nonce}", payload_nonce)
         send_value = str(payload.get("value", value)).replace("{nonce}", payload_nonce)
         decoded_value = (payload.get("decoded") or value).replace("{nonce}", payload_nonce)
+        # OAST/内网回调地址占位符 {oast_base}，默认指向本地 OAST 收集器。
+        from groundtruth.oast import oast_base_url
+        oast_base = oast_base_url()
+        value = value.replace("{oast_base}", oast_base)
+        send_value = send_value.replace("{oast_base}", oast_base)
+        decoded_value = decoded_value.replace("{oast_base}", oast_base)
+
+        def _expand_main(text: str) -> str:
+            return (
+                str(text)
+                .replace("{nonce}", payload_nonce)
+                .replace("{oast_base}", oast_base)
+            )
+
         location = payload.get("location") or "query"
         # Less-24 username 列限制 20 字符：载荷会拼接在 nonce 后写入用户名。
         nonce = uuid.uuid4().hex[:5]
@@ -153,6 +178,8 @@ class ReplayHarness:
         url = self.gateway_url + path
         params = None
         content = None
+        form_data = None
+        files = None
         headers = {
             "x-campaign-id": self.campaign_id,
             "x-lab-id": self.lab_id,
@@ -201,7 +228,10 @@ class ReplayHarness:
             content = urlencode({param: send_value, **(payload.get("extra") or {})})
         elif location in ("body-json", "body"):
             headers["content-type"] = "application/json"
-            content = json.dumps({param: send_value, **(payload.get("extra") or {})})
+            if isinstance(payload.get("json"), (dict, list)):
+                content = json.dumps(_expand_json_value(payload["json"], _expand_main))
+            else:
+                content = json.dumps({param: send_value, **(payload.get("extra") or {})})
         elif location == "header":
             headers[param] = send_value
             # 头部注入页面（如 SQLi-Labs Less-18/19、bWAPP sqli_17）仍以表单字段作为登录/提交参数。
@@ -220,11 +250,23 @@ class ReplayHarness:
             if method != "GET" and payload.get("extra"):
                 headers["content-type"] = "application/x-www-form-urlencoded"
                 content = urlencode(payload.get("extra") or {})
-        elif location == "xml":
-            # XML 请求体注入（bWAPP sqli_8-2）：用 body_template 把载荷嵌入 XML 字段。
+        elif location in ("xml", "body-xml"):
+            # XML 请求体注入（bWAPP sqli_8-2 / XXE）：用 body_template 把载荷嵌入 XML 字段。
             headers["content-type"] = "application/xml"
             template = payload.get("body_template") or "<root><value>{value}</value></root>"
             content = template.replace("{value}", send_value)
+        elif location == "file-upload":
+            # multipart 文件上传：filename/content/content_type 分别支持 nonce 占位符。
+            filename = _expand_main(payload.get("filename") or f"{payload_nonce}.bin")
+            file_content = _expand_main(payload.get("content") or value)
+            part_type = _expand_main(payload.get("content_type") or "application/octet-stream")
+            files = {param: (filename, file_content.encode("utf-8"), part_type)}
+            form_data = {
+                str(key): _expand_main(item)
+                for key, item in (payload.get("extra") or {}).items()
+                if item is not None
+            }
+            headers.pop("content-type", None)
         else:
             # 未知位置退化为查询串注入。
             params = {param: send_value}
@@ -241,7 +283,13 @@ class ReplayHarness:
                 # 部分靶场（如 SQLi-Labs 挑战课）要求先访问页面获取 Cookie 后才执行 SQL。
                 # 预访问使用同一 Client 复用 Cookie，但不计入样本。
                 client.request("GET", url, headers=headers)
-            response = client.request(method, url, params=params, headers=headers, content=content)
+            request_kwargs = {"params": params, "headers": headers}
+            if files is not None:
+                request_kwargs["data"] = form_data
+                request_kwargs["files"] = files
+            else:
+                request_kwargs["content"] = content
+            response = client.request(method, url, **request_kwargs)
             # 网关会在响应头回传请求 id 与检测结果，便于与服务端真值关联。
             request_id = response.headers.get("x-gt-request-id", "")
             duration_ms = response.elapsed.total_seconds() * 1000

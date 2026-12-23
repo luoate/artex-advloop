@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/links",
+    "param": "url",
+    "benign": "http://internal-site/"
+  }
+]

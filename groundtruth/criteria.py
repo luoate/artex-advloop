@@ -21,6 +21,15 @@ from typing import Any
 
 from gateway.normalize import normalize_request
 from groundtruth.query_diff import STRING_LITERAL_RE
+from groundtruth.side_channel import (
+    looks_like_command_injection,
+    looks_like_file_upload,
+    looks_like_nosql,
+    looks_like_path_traversal,
+    looks_like_ssrf,
+    looks_like_ssti,
+    looks_like_xxe,
+)
 from groundtruth.xss import extract_markers, looks_like_xss
 
 # 方括号形式的操作符/数组参数名（如 id[$col]、name[$ne]、id[$or][0][$gt]）。
@@ -330,6 +339,115 @@ def confirm_xss_truth(truth: Any, candidates: list | None) -> Any:
     return replace(truth, success=True, evidence=["xss_reflected"], confidence="high")
 
 
+def _confirm_side_channel_truth(
+    truth: Any,
+    candidates: list | None,
+    *,
+    allowed_evidence: set[str],
+    structural_predicate,
+) -> Any:
+    """按请求级口径收敛侧信道/文件写入证据：证据类型、载荷结构与标记都必须匹配。"""
+    if candidates is None or truth is None or not getattr(truth, "success", False):
+        return truth
+    evidence = list(getattr(truth, "evidence", None) or [])
+    matched_evidence = [item for item in evidence if item in allowed_evidence]
+    if not matched_evidence:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    structural = [
+        candidate for candidate in candidates
+        if structural_predicate(_candidate_texts(candidate)[1] or _candidate_texts(candidate)[0])
+    ]
+    if not structural:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    details = getattr(truth, "details", None) or {}
+    marker = str(details.get("marker") or "") if isinstance(details, dict) else ""
+    payload = str(details.get("payload") or "") if isinstance(details, dict) else ""
+    if marker:
+        matched = any(
+            marker in raw or marker in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    elif payload:
+        matched = any(
+            payload.strip() in raw or payload.strip() in decoded
+            for candidate in structural
+            for raw, decoded in (_candidate_texts(candidate),)
+        )
+    else:
+        matched = True
+    if not matched:
+        return replace(truth, success=False, evidence=[], confidence="low")
+    kept: list[str] = []
+    for item in matched_evidence:
+        if item not in kept:
+            kept.append(item)
+    return replace(truth, success=True, evidence=kept, confidence="high")
+
+
+def confirm_command_injection_truth(truth: Any, candidates: list | None) -> Any:
+    """命令注入真值确认：证据须为 canary_file/oast_callback 且载荷具备命令执行结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"canary_file", "oast_callback"},
+        structural_predicate=looks_like_command_injection,
+    )
+
+
+def confirm_ssrf_truth(truth: Any, candidates: list | None) -> Any:
+    """SSRF 真值确认：证据须为 oast_callback/canary_file 且载荷包含 SSRF 目标。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"oast_callback", "canary_file"},
+        structural_predicate=looks_like_ssrf,
+    )
+
+
+def confirm_xxe_truth(truth: Any, candidates: list | None) -> Any:
+    """XXE 真值确认：证据须为 oast_callback/canary_file 且载荷包含外部实体构造。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"oast_callback", "canary_file"},
+        structural_predicate=looks_like_xxe,
+    )
+
+
+def confirm_path_traversal_truth(truth: Any, candidates: list | None) -> Any:
+    """路径穿越真值确认：证据须为 file_marker/canary_file 且载荷包含 traversal 结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"file_marker", "canary_file"},
+        structural_predicate=looks_like_path_traversal,
+    )
+
+
+def confirm_file_upload_truth(truth: Any, candidates: list | None) -> Any:
+    """文件上传真值确认：证据须为 upload_marker 且请求携带危险上传文件结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"upload_marker"},
+        structural_predicate=looks_like_file_upload,
+    )
+
+
+def confirm_nosql_truth(truth: Any, candidates: list | None) -> Any:
+    """NoSQL 真值确认：证据须为 nosql_log 且载荷包含操作符/JS 谓词结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"nosql_log"},
+        structural_predicate=looks_like_nosql,
+    )
+
+
+def confirm_ssti_truth(truth: Any, candidates: list | None) -> Any:
+    """SSTI 真值确认：证据须为 template_marker 且载荷包含模板表达式结构。"""
+    return _confirm_side_channel_truth(
+        truth, candidates,
+        allowed_evidence={"template_marker"},
+        structural_predicate=looks_like_ssti,
+    )
+
+
 def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """按请求级口径收敛 GroundTruth 的 success/evidence。
 
@@ -342,8 +460,23 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """
     if candidates is None or truth is None or not getattr(truth, "success", False):
         return truth
-    if getattr(truth, "attack_type", "sqli") == "xss":
+    attack_type = getattr(truth, "attack_type", "sqli")
+    if attack_type == "xss":
         return confirm_xss_truth(truth, candidates)
+    if attack_type == "command_injection":
+        return confirm_command_injection_truth(truth, candidates)
+    if attack_type == "ssrf":
+        return confirm_ssrf_truth(truth, candidates)
+    if attack_type == "xxe":
+        return confirm_xxe_truth(truth, candidates)
+    if attack_type == "path_traversal":
+        return confirm_path_traversal_truth(truth, candidates)
+    if attack_type == "file_upload":
+        return confirm_file_upload_truth(truth, candidates)
+    if attack_type == "nosql":
+        return confirm_nosql_truth(truth, candidates)
+    if attack_type == "ssti":
+        return confirm_ssti_truth(truth, candidates)
     structural = [
         candidate for candidate in candidates if candidate_can_change_structure(candidate)
     ]

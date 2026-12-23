@@ -237,7 +237,7 @@ def run_request_baseline(cases_path: Path, destination: Path, captures_path: Pat
     digest = sha256(content).hexdigest()
     cases = [case for case, _ in _json_records(content)]
     captures = _selected_captures(cases, captures_path)
-    detector = RulesDetector()
+    detector = RulesDetector(attack_types=("sqli",))
     campaign_id = f"request-rules-{detector.version}-{digest[:12]}"
     metadata = {
         "campaign_id": campaign_id,

@@ -76,6 +76,10 @@ services:
       - ./app/sqli_12.php:/var/www/html/sqli_12.php:ro
       - ./app/sqli_14.php:/var/www/html/sqli_14.php:ro
       - ./gt:/var/log/bwapp-gt
+      # 共享 canary 目录：命令注入写入标记文件，XXE/SSRF 读取 secret.txt。
+      - ./gt/canary:/gt-canary:rw
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       # 等待 db 健康后再启动应用，避免首次连接失败。
       db:

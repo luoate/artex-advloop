@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/directory_traversal_1.php",
+    "param": "page",
+    "benign": "message.txt"
+  }
+]

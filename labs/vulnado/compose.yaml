@@ -88,6 +88,11 @@ services:
       PGPASSWORD: vulnado
       SERVER_PORT: 8080
       VULNADO_RESET: "0"
+    volumes:
+      # 共享 canary 目录：/cowsay 命令注入写入标记文件，/links file:// 读取 secret.txt。
+      - ./gt/canary:/gt-canary:rw
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       # 等待数据库健康、内部站点启动后再启动应用。
       db:

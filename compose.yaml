@@ -2,15 +2,15 @@
 # ARTEX AdvLoop 统一 Compose 栈（gateway + dashboard）
 # ----------------------------------------------------------------------------
 # 用法：
-#   docker compose up -d --build          # 启动 gateway（8080-8086）与 dashboard（8090）
+#   docker compose up -d --build          # 启动 gateway（8080-8088）与 dashboard（8090）
 #   docker compose down                   # 停止核心服务（保留数据目录）
 #
-# 网络：所有服务与六个靶场 ingress、ARTEX 容器都加入共享网络 `advloop`。
-# - gateway 容器内的 gateway.multi 为 8080-8086 各启动一个网关进程，
-#   上游直接使用靶场服务名（sqli-labs/dvna/dvwa/juice-shop/bwapp/vulnado:8080）；
+# 网络：所有服务与八个靶场 ingress、ARTEX 容器都加入共享网络 `advloop`。
+# - gateway 容器内的 gateway.multi 为 8080-8088 各启动一个网关进程，
+#   上游直接使用靶场服务名（sqli-labs/dvna/dvwa/juice-shop/bwapp/vulnado/nodegoat/ssti:8080）；
 #   8086 为远程靶场网关，入口地址由控制台写入 .local/remote-upstream.json；
 # - dashboard 容器通过 http://gateway:808x 访问网关、通过 http://artex:8787 访问 ARTEX；
-# - ARTEX 沙箱通过宿主机发布的 8080-8086 端口访问网关，目标主机由
+# - ARTEX 沙箱通过宿主机发布的 8080-8088 端口访问网关，目标主机由
 #   ADVLOOP_ARTEX_TARGET_HOST 指定（默认 172.30.0.1，即 artex-sandbox 网桥网关）。
 # 靶场仍由各自 labs/<lab>/compose.yaml 管理，但必须加入外部网络 advloop。
 # ============================================================================
@@ -25,7 +25,7 @@ x-advloop-build: &advloop-build
     NO_PROXY: localhost,127.0.0.1,gateway,artex
 
 services:
-  # 检测网关：单容器内运行七个端口（8080-8086），上游为共享网络中的靶场 ingress / 远程靶场。
+  # 检测网关：单容器内运行九个端口（8080-8088），上游为共享网络中的靶场 ingress / 远程靶场。
   gateway:
     build: *advloop-build
     image: artex-advloop:local
@@ -41,7 +41,7 @@ services:
       - ./dataset:/app/dataset
       - ./logs:/app/logs
     ports:
-      - "8080-8086:8080-8086"
+      - "8080-8088:8080-8088"
     networks:
       - advloop
     healthcheck:
@@ -71,11 +71,16 @@ services:
       GATEWAY_URL_BWAPP: http://gateway:8084
       GATEWAY_URL_VULNADO: http://gateway:8085
       GATEWAY_URL_REMOTE: http://gateway:8086
+      GATEWAY_URL_NODEGOAT: http://gateway:8087
+      GATEWAY_URL_SSTI: http://gateway:8088
       # 远程 Vulfocus 靶场管理服务（不配置时新建实验弹窗不会展示远程靶场）
       VULFOCUS_URL: ${VULFOCUS_URL:-}
       # 下发给 ARTEX 的宿主机网关地址（ARTEX 代码会自动拼 http://<host>:<port>）。
       ARTEX_TARGET: ${ADVLOOP_ARTEX_TARGET_HOST:-172.30.0.1}
       GATEWAY_RECORD: dataset/raw/requests.jsonl
+      # OAST 回调收集器监听地址（供 SSRF/XXE/命令外带回调）。
+      ARTEX_OAST_HOST: 0.0.0.0
+      ARTEX_OAST_PORT: "8099"
     volumes:
       - ./.local:/app/.local
       - ./dataset:/app/dataset
@@ -90,6 +95,8 @@ services:
     ports:
       # 控制台宿主绑定地址由 CONSOLE_HOST 控制：默认仅本机，设为 0.0.0.0 允许局域网访问。
       - "${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090"
+      # OAST 收集器回调端口（靶场容器经 host.docker.internal:8099 或宿主 IP 访问）。
+      - "${ARTEX_OAST_PORT:-8099}:8099"
     networks:
       - advloop
     depends_on:

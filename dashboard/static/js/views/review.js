@@ -43,6 +43,9 @@ const actions = { blocked: "已阻断", forwarded: "已放行", forward_error: "
 const evidenceNames = {
   query_struct_diff: "结构变化", time_based: "耗时异常", error_based: "错误信号",
   canary_exfil: "测试标记", side_effect: "写入迹象",
+  xss_reflected: "未转义反射", oast_callback: "OAST 回调", canary_file: "Canary 文件",
+  file_marker: "文件秘密值", upload_marker: "上传落地标记",
+  template_marker: "模板求值结果", nosql_log: "NoSQL 日志",
 };
 /**
  * 各类服务端证据键对应的详细说明文案，用于真值说明区域拼接待解释的判定依据。
@@ -53,6 +56,13 @@ const evidenceNotes = {
   error_based: "响应包含数据库错误特征（MySQL/MariaDB、PostgreSQL、SQLite 等）。",
   canary_exfil: "响应或数据库日志中出现了预设的测试标记（可选功能，当前实验未启用）。",
   side_effect: "数据库执行了基线之外的写操作。",
+  xss_reflected: "响应中出现本次载荷未转义的可执行反射，并与唯一标记绑定。",
+  oast_callback: "靶场向本地 OAST 收集器发起了携带本次唯一 token 的回调。",
+  canary_file: "共享 canary 目录中出现本次命令写入的标记，或响应回显了 canary 秘密值。",
+  file_marker: "响应回显了共享 canary 文件中的唯一秘密值，确认越权文件读取生效。",
+  upload_marker: "上传响应确认带本次唯一标记的文件已成功落地并返回目标路径。",
+  template_marker: "响应同时出现本次唯一标记与模板表达式预期计算结果，确认服务端完成求值。",
+  nosql_log: "NoSQL 服务端日志中出现了本次请求注入的操作符或 JS 谓词。",
 };
 /**
  * 服务端结果（server_outcome）到中文说明的映射，用于详情链路“服务端”一栏。
@@ -109,7 +119,7 @@ let currentLabId = "";
 /** 当前样本的 Payload 信息（raw/decoded/param/location/family），用于全屏预览顶部展示。 */
 let currentPayload = null;
 /** 控制台可代理本地静态资源的靶场 ID 集合。 */
-const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado"]);
+const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti"]);
 /** 最近一次成功渲染的响应 JSON 签名；后台轮询结果未变化时跳过整页 DOM 重建。 */
 let resultSignature = "";
 /** 当前详情区已渲染的行签名；轮询刷新列表但选中行内容未变时不重复加载报文。 */

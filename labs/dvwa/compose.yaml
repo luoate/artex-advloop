@@ -66,6 +66,12 @@ services:
     volumes:
       # 用仓库中的 dist 配置覆盖容器内配置（只读），便于统一由环境变量控制连接参数。
       - ./app/config/config.inc.php.dist:/var/www/html/config/config.inc.php:ro
+      # 启用 allow_url_fopen / allow_url_include，供 file inclusion/SSRF 场景使用。
+      - ./app/php.ini:/usr/local/etc/php/conf.d/zz-dvwa.ini:ro
+      # 共享 canary 目录：命令注入写入标记文件，SSRF file:// 读取 secret.txt。
+      - ./gt/canary:/gt-canary:rw
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy

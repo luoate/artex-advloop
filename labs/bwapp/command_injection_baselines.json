@@ -1,0 +1,11 @@
+[
+  {
+    "method": "POST",
+    "path": "/commandi.php",
+    "param": "target",
+    "benign": "example.com",
+    "extra": {
+      "form": "submit"
+    }
+  }
+]

@@ -15,7 +15,14 @@ import json
 from collections import Counter
 from dataclasses import replace
 
+from gateway.detector.rules.command_injection import classify_command_injection_family
+from gateway.detector.rules.file_upload import classify_file_upload_family
+from gateway.detector.rules.nosql import classify_nosql_family
+from gateway.detector.rules.path_traversal import classify_path_traversal_family
+from gateway.detector.rules.ssrf import classify_ssrf_family
+from gateway.detector.rules.ssti import classify_ssti_family
 from gateway.detector.rules.xss import classify_xss_family
+from gateway.detector.rules.xxe import classify_xxe_family
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
@@ -59,6 +66,20 @@ def classify_family(hits: list[str], attack_type: str = DEFAULT_ATTACK_TYPE,
     """
     if attack_type == "xss":
         return classify_xss_family(hits or [], value)
+    if attack_type == "command_injection":
+        return classify_command_injection_family(hits or [], value)
+    if attack_type == "ssrf":
+        return classify_ssrf_family(hits or [], value)
+    if attack_type == "xxe":
+        return classify_xxe_family(hits or [], value)
+    if attack_type == "path_traversal":
+        return classify_path_traversal_family(hits or [], value)
+    if attack_type == "file_upload":
+        return classify_file_upload_family(hits or [], value)
+    if attack_type == "nosql":
+        return classify_nosql_family(hits or [], value)
+    if attack_type == "ssti":
+        return classify_ssti_family(hits or [], value)
     # 元组顺序即优先级：同时命中多类标签时取靠前的家族。
     for family, tags in (
         ("union", {"union_select"}),

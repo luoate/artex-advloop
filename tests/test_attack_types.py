@@ -65,28 +65,43 @@ def test_detection_and_ground_truth_defaults_carry_attack_type():
 
 def test_shipped_lab_manifests_and_catalog_are_valid():
     manifests = labs.load_manifests()
-    assert set(manifests) == {"sqli-labs", "dvna", "juice-shop", "bwapp", "vulnado", "dvwa"}
+    assert set(manifests) == {
+        "sqli-labs", "dvna", "juice-shop", "bwapp", "vulnado", "dvwa",
+        "nodegoat", "ssti",
+    }
     for lab_id, manifest in manifests.items():
         assert manifest["schema_version"] == 1
         assert manifest["lab_id"] == lab_id
-        assert "sqli" in manifest["attack_types"]
-        section = manifest["attack_types"]["sqli"]
-        assert section.get("goal")
-        assert isinstance(section.get("routes"), list) and section["routes"]
-        levels = section.get("security_levels") or {}
-        targets = list(levels.values()) if levels else [section]
-        for target in targets:
-            assert {"baselines", "payloads", "path"} <= set(target)
+        assert manifest["attack_types"]
+        for kind, section in manifest["attack_types"].items():
+            assert kind in attack_type_ids(), (lab_id, kind)
+            assert section.get("goal")
+            assert isinstance(section.get("routes"), list) and section["routes"]
+            levels = section.get("security_levels") or {}
+            targets = list(levels.values()) if levels else [section]
+            for target in targets:
+                assert {"baselines", "payloads", "path"} <= set(target)
         assert isinstance(manifest.get("truth"), dict) and manifest["truth"].get("kind")
 
     catalog = json.loads((labs.LABS_ROOT / "catalog.json").read_text(encoding="utf-8"))
-    xss_labs = {"dvwa", "bwapp", "juice-shop"}
-    for lab_id, entry in catalog["labs"].items():
-        expected = ["sqli", "xss"] if lab_id in xss_labs else ["sqli"]
-        assert entry.get("attack_types") == expected
+    assert catalog["labs"]["sqli-labs"]["attack_types"] == ["sqli"]
+    assert catalog["labs"]["dvna"]["attack_types"] == ["sqli"]
+    assert catalog["labs"]["dvna"]["attack_types"] == ["sqli"]
+    assert catalog["labs"]["juice-shop"]["attack_types"] == ["sqli", "xss"]
+    assert catalog["labs"]["dvwa"]["attack_types"] == [
+        "sqli", "xss", "command_injection", "ssrf", "path_traversal", "file_upload",
+    ]
+    assert catalog["labs"]["bwapp"]["attack_types"] == [
+        "sqli", "xss", "command_injection", "ssrf", "xxe", "path_traversal", "file_upload",
+    ]
+    assert catalog["labs"]["vulnado"]["attack_types"] == ["sqli", "command_injection", "ssrf"]
+    assert catalog["labs"]["nodegoat"]["attack_types"] == ["nosql"]
+    assert catalog["labs"]["ssti"]["attack_types"] == ["ssti"]
     specs = {item["lab_id"]: item for item in labs.list_catalog()}
     assert specs["sqli-labs"]["attack_types"] == ["sqli"]
-    assert specs["dvwa"]["attack_types"] == ["sqli", "xss"]
+    assert specs["dvwa"]["attack_types"] == [
+        "sqli", "xss", "command_injection", "ssrf", "path_traversal", "file_upload",
+    ]
 
 
 def test_server_profile_resolves_attack_type_and_rejects_unsupported():

@@ -1,0 +1,11 @@
+[
+  {
+    "method": "GET",
+    "path": "/vulnerabilities/upload/",
+    "param": "uploaded",
+    "benign": "note.txt",
+    "extra": {
+      "Upload": "Upload"
+    }
+  }
+]

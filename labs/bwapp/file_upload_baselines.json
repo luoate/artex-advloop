@@ -1,0 +1,11 @@
+[
+  {
+    "method": "GET",
+    "path": "/unrestricted_file_upload.php",
+    "param": "file",
+    "benign": "note.txt",
+    "extra": {
+      "form": "Upload"
+    }
+  }
+]

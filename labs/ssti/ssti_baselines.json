@@ -1,0 +1,8 @@
+[
+  {
+    "method": "POST",
+    "path": "/personnel",
+    "param": "search_term",
+    "benign": "Ahmet"
+  }
+]

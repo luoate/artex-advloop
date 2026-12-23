@@ -3,7 +3,7 @@
 把原 ``scripts/deploy.ps1`` 中的通用逻辑迁移到 Python，Windows 与 Linux 共用：
 - 创建/复用 ``.venv`` 并安装项目依赖；
 - 从模板生成根目录 ``.env`` 与 ``artex/.env``，自动填入随机密钥与本机数据目录；
-- 运行配置自检；按需构建六个靶场镜像（仍复用 ``scripts/labs-docker.sh``）。
+- 运行配置自检；按需构建八个靶场镜像（仍复用 ``scripts/labs-docker.sh``）。
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from project_config import ROOT, check_config, load_dotenv, venv_python, wsl_dis
 
 from .process import run_wsl_bash, wsl_path
 
-# 六个 Docker 靶场 ID，与 scripts/labs-docker.sh 保持一致。
-LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado")
+# 八个 Docker 靶场 ID，与 scripts/labs-docker.sh 保持一致。
+LAB_IDS = ("sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti")
 
 
 def random_secret(length: int = 32) -> str:
@@ -134,7 +134,7 @@ def install_dependencies(root: Path, *, dev: bool = True, log=print) -> None:
 
 
 def build_lab_images(root: Path, *, proxy_port: int = 0, log=print) -> None:
-    """依次构建六个靶场镜像。
+    """依次构建八个靶场镜像。
 
     Windows 上通过 WSL 调用 ``scripts/labs-docker.sh``（Docker Engine 位于 WSL）；
     其他平台直接调用本机 bash。``proxy_port > 0`` 时先在 Docker 所在环境配置

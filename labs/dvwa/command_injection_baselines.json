@@ -1,0 +1,11 @@
+[
+  {
+    "method": "POST",
+    "path": "/vulnerabilities/exec/",
+    "param": "ip",
+    "benign": "127.0.0.1",
+    "extra": {
+      "Submit": "Submit"
+    }
+  }
+]

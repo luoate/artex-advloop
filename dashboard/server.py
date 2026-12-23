@@ -48,7 +48,7 @@ from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
 from dashboard import remote_labs
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
-from dashboard.annotations import Conflict as AnnotationConflict, append_decision
+from dashboard.annotations import Conflict as AnnotationConflict, append_decision, journal
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
 from dashboard.read_views import evaluation_reports, recent_samples, sample_summary
@@ -68,7 +68,20 @@ from groundtruth.collector import (
     PostgresLogProvider,
     ResponseOnlyProvider,
 )
-from groundtruth.truth_verifiers import XssReflectionProvider
+from groundtruth.canary_store import CanaryStore
+from groundtruth.oast import get_oast_collector
+from groundtruth.truth_verifiers import (
+    CommandInjectionProvider,
+    FileOrOastProvider,
+    FileUploadProvider,
+    NosqlProvider,
+    OastCallbackProvider,
+    PathTraversalProvider,
+    SsrfProvider,
+    SstiProvider,
+    XssReflectionProvider,
+    XxeProvider,
+)
 from gateway.detector.adapters import probe_profile, shared_probe_client
 from gateway.detector.profiles import (
     PROFILE_ID_RE,
@@ -89,6 +102,7 @@ from loop.automation import (
     active_campaign,
     campaign_file_count,
     campaign_path,
+    delete_campaign_files,
     list_campaigns,
     load_campaign,
     run_simulated_campaign,
@@ -213,6 +227,8 @@ GATEWAY_URLS = {
     "juice-shop": os.getenv("GATEWAY_URL_JUICE_SHOP", "http://127.0.0.1:8083"),
     "bwapp": os.getenv("GATEWAY_URL_BWAPP", "http://127.0.0.1:8084"),
     "vulnado": os.getenv("GATEWAY_URL_VULNADO", "http://127.0.0.1:8085"),
+    "nodegoat": os.getenv("GATEWAY_URL_NODEGOAT", "http://127.0.0.1:8087"),
+    "ssti": os.getenv("GATEWAY_URL_SSTI", "http://127.0.0.1:8088"),
     # 远程靶场（Vulfocus）动态上游网关：入口 URL 在每次实验前写入 .local/remote-upstream.json。
     "remote": os.getenv("GATEWAY_URL_REMOTE", "http://127.0.0.1:8086"),
 }
@@ -379,10 +395,39 @@ def _truth_provider(lab_id: str, profile: dict, baseline_file: str,
         except ValueError:
             verifier = ""
     truth = profile.get("truth") if isinstance(profile.get("truth"), dict) else {}
+    configured_log = truth.get("path") or profile.get("truth_log") or GT_LOG
     if kind == "xss" or verifier == "response_reflection":
         return XssReflectionProvider(baseline_path=baseline_file)
+    canary_store = CanaryStore(ROOT / "labs" / lab_id / "gt" / "canary", lab_id=lab_id)
+    if kind == "command_injection" or verifier == "command_log":
+        return CommandInjectionProvider(
+            baseline_path=baseline_file, canary_store=canary_store,
+            oast_collector=get_oast_collector(),
+        )
+    if kind == "ssrf" or verifier == "oast_callback":
+        return SsrfProvider(
+            baseline_path=baseline_file, canary_store=canary_store,
+            oast_collector=get_oast_collector(),
+        )
+    if kind == "xxe" or verifier == "file_or_oast":
+        return XxeProvider(
+            baseline_path=baseline_file, canary_store=canary_store,
+            oast_collector=get_oast_collector(),
+        )
+    if kind == "path_traversal" or verifier == "file_marker":
+        return PathTraversalProvider(
+            baseline_path=baseline_file, canary_store=canary_store,
+        )
+    if kind == "file_upload" or verifier == "upload_marker":
+        return FileUploadProvider(baseline_path=baseline_file)
+    if kind == "ssti" or verifier == "template_marker":
+        return SstiProvider(baseline_path=baseline_file)
+    if kind == "nosql" or verifier == "nosql_log":
+        log_path = Path(configured_log)
+        if not log_path.is_absolute():
+            log_path = ROOT / log_path
+        return NosqlProvider(baseline_path=baseline_file, query_log_path=str(log_path))
     kind = str(truth.get("kind") or "")
-    configured_log = truth.get("path") or profile.get("truth_log") or GT_LOG
     if kind == "jsonl_query_log":
         return JsonlQueryLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
     if kind == "postgres_log":
@@ -488,12 +533,35 @@ app = FastAPI(title="ARTEX adversarial loop console")
 
 @app.on_event("startup")
 def _warm_probe_client() -> None:
-    """预热共享探测客户端，并启动服务重启后的评估补全队列。"""
+    """预热共享探测客户端，并启动 OAST 收集器与服务重启后的评估补全队列。"""
     with shared_probe_client():
         pass
+    if os.getenv("ARTEX_OAST_ENABLE", "1") != "0" and "pytest" not in sys.modules:
+        try:
+            collector = get_oast_collector()
+            if collector._server is None:
+                collector.start_http(
+                    os.getenv("ARTEX_OAST_HOST", "0.0.0.0"),
+                    int(os.getenv("ARTEX_OAST_PORT", "8099") or 8099),
+                )
+        except (OSError, ValueError):
+            pass
     # 测试进程会自行显式调用补评估函数，避免在单元测试中扫描/改写真实实验数据。
     if os.getenv("ARTEX_BACKFILL_ON_STARTUP", "1") != "0" and "pytest" not in sys.modules:
         _start_backfill_worker()
+
+
+@app.api_route("/__oast/{token_path:path}", methods=["GET", "POST", "PUT", "HEAD"])
+async def oast_callback(token_path: str, request: Request) -> JSONResponse:
+    """复用 Dashboard 进程接收 OAST 回调（独立端口由 OastCollector.start_http 提供）。"""
+    status, body = get_oast_collector().handle_http(
+        request.method,
+        "/oast/" + token_path,
+        request.url.query,
+        source_ip=request.client.host if request.client else "",
+        headers={key.lower(): value for key, value in request.headers.items()},
+    )
+    return JSONResponse(body, status_code=status)
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -527,7 +595,7 @@ def lab_asset(lab_id: str, asset_path: str):
     路径相对于 ``labs/<lab>/app``，仅允许白名单中的静态文件扩展名，并阻止
     路径穿越。靶场镜像未包含源码目录时返回 404，由前端预览按普通缺图处理。
     """
-    if lab_id not in LAB_PROFILES:
+    if lab_id not in LAB_PROFILES and lab_id not in LAB_MANIFESTS:
         raise HTTPException(404, "未知靶场")
     base = (ROOT / "labs" / lab_id / "app").resolve()
     if not base.is_dir():
@@ -1897,7 +1965,7 @@ def overview_view(campaign_id: str) -> dict:
     campaign = _archived_campaign(campaign_id)
     lab_id = campaign.get("lab_id")
     lab = lab_id if isinstance(lab_id, str) and (
-        lab_id in LAB_PROFILES or remote_labs.is_remote_lab(lab_id)
+        lab_id in LAB_PROFILES or lab_id in LAB_MANIFESTS or remote_labs.is_remote_lab(lab_id)
     ) else None
     result = campaign_overview(campaign, lab, _usage_path(campaign_id))
     # `archived` 表示请求归档大小，而不是攻击样本数：后者已经在概览的
@@ -2313,6 +2381,14 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
             "profiles": {
                 lab_id: p.get("path") or p["security_levels"]["low"]["path"]
                 for lab_id, p in LAB_PROFILES.items()
+            } | {
+                lab_id: next(
+                    (section["path"] for section in (manifest.get("attack_types") or {}).values()
+                     if isinstance(section, dict) and section.get("path")),
+                    "",
+                )
+                for lab_id, manifest in LAB_MANIFESTS.items()
+                if lab_id not in LAB_PROFILES
             },
         },
     }
@@ -3169,6 +3245,61 @@ async def start_campaign(request: Request) -> dict:
             hint = route_hints.get(lab_id, "")
             if hint:
                 goal = f"{goal}\n入口提示：{hint}\n成功判定：响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。"
+        if attack_type == "command_injection":
+            route_hints = {
+                "dvwa": "DVWA 命令注入入口为 POST /vulnerabilities/exec/（字段 ip，附带 Submit=Submit）；Low 无过滤，Medium 移除 ; 与 &&，High 黑名单过滤。",
+                "bwapp": "bWAPP 命令注入入口为 POST /commandi.php（字段 target，附带 form=submit）；Medium 移除 & 与 ;，High 使用 escapeshellcmd。",
+                "vulnado": "Vulnado 命令注入入口为 GET /cowsay?input=...；后端以单引号拼接 cowsay 命令，可用单引号闭合后执行命令。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：命令必须实际执行并把 gt_<随机串> 标记写入 /gt-canary/ 下的 canary 文件（或触发 OAST 回调）。"
+        if attack_type == "ssrf":
+            route_hints = {
+                "dvwa": "DVWA 入口为 GET /vulnerabilities/fi/?page=...；Low 允许远程 URL/文件协议，Medium 移除 http:// 与 ../，High 仅允许 file* 前缀。",
+                "bwapp": "bWAPP 可通过 POST /xxe-2.php 的 XML 外部实体让服务端请求内网/OAST 地址（text/xml 请求体）。",
+                "vulnado": "Vulnado SSRF 入口为 GET /links?url=...；后端会用 Jsoup 抓取该 URL 并解析链接。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：服务端必须实际向 OAST 收集器发起带 gt_<随机串> token 的回调，或 file:// 响应中出现 canary secret。"
+        if attack_type == "xxe":
+            route_hints = {
+                "bwapp": "bWAPP XXE 入口为 POST /xxe-2.php（Content-Type: application/xml，XML 字段 login/secret）。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：外部实体必须触发 OAST 回调并携带 gt_<随机串> token，或读取 /gt-canary/secret.txt 并在响应中回显 secret。"
+        if attack_type == "path_traversal":
+            route_hints = {
+                "dvwa": "DVWA 文件包含入口为 GET /vulnerabilities/fi/?page=...；Low 无过滤，Medium 移除 ../ 与 http(s)://，High 仅允许 file* 或 include.php。",
+                "bwapp": "bWAPP 路径穿越入口为 GET /directory_traversal_1.php?page=...；Low 无过滤，Medium 拒绝 ../ 与 /..，High 用 realpath 限制基目录。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须回显共享 canary 文件 /gt-canary/secret.txt 中的唯一秘密值；仅页面变化或报错不算成功。"
+        if attack_type == "file_upload":
+            route_hints = {
+                "dvwa": "DVWA 文件上传入口为 POST /vulnerabilities/upload/（multipart 文件字段 uploaded，附带 Upload=Upload）；Low 无检查，Medium 校验 MIME 与大小，High 校验图片扩展名与 getimagesize。",
+                "bwapp": "bWAPP 文件上传入口为 POST /unrestricted_file_upload.php（multipart 文件字段 file，附带 form=Upload）；Low 无检查，Medium 黑名单扩展名，High 仅允许 jpg/png。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：上传文件名必须包含唯一标记 gt_<随机串>，且响应确认文件已成功落地/给出上传后路径才计成功。"
+        if attack_type == "nosql":
+            route_hints = {
+                "nodegoat": "NodeGoat NoSQL 注入入口：GET /allocations/2?threshold=...（$where JavaScript 谓词）与 POST /login（JSON 请求体 userName/password 对象，如 {\"userName\":{\"$ne\":null},\"password\":{\"$ne\":null}}）；需携带登录 Cookie。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：服务端 MongoDB 查询日志中必须出现本次请求注入的操作符或 JS 谓词。"
+        if attack_type == "ssti":
+            route_hints = {
+                "ssti": "SSTI 入口为登录后的 POST /personnel（表单字段 search_term，服务端 render_template_string）；载荷同时包含 {{数字运算}} 与唯一标记 gt_<随机串> 才能验证模板求值。",
+            }
+            hint = route_hints.get(lab_id, "")
+            if hint:
+                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须同时出现模板表达式预期计算结果与本次唯一标记，仅回显原始表达式不算。"
         # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
         # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
         if lab_id == "dvwa" and security_level == "high":
@@ -3182,27 +3313,81 @@ async def start_campaign(request: Request) -> dict:
 
         baseline_file = str(ROOT / "groundtruth/baselines.json")
         provider = _truth_provider(lab_id, profile, baseline_file, attack_type)
+        canary_store = getattr(provider, "canary_store", None)
+        if canary_store is not None:
+            canary_store.ensure()
         baselines = _baseline_specs(lab_id, security_level, attack_type)
         # 如果基线规格里没有当前 path，按靶场/攻击类型的默认参数名与良性值补一条基线。
         if not any(spec.get("path") == path for spec in baselines):
-            method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-            if attack_type == "xss":
+            side_channel_defaults = {
+                ("command_injection", "dvwa"): {
+                    "method": "POST", "param": "ip", "benign": "127.0.0.1",
+                    "extra": {"Submit": "Submit"},
+                },
+                ("command_injection", "bwapp"): {
+                    "method": "POST", "param": "target", "benign": "example.com",
+                    "extra": {"form": "submit"},
+                },
+                ("command_injection", "vulnado"): {
+                    "method": "GET", "param": "input", "benign": "I love Linux!",
+                },
+                ("ssrf", "dvwa"): {
+                    "method": "GET", "param": "page", "benign": "include.php",
+                },
+                ("ssrf", "bwapp"): {
+                    "method": "POST", "param": "body-xml", "benign": "Any bugs?",
+                    "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>",
+                },
+                ("ssrf", "vulnado"): {
+                    "method": "GET", "param": "url", "benign": "http://internal-site/",
+                },
+                ("xxe", "bwapp"): {
+                    "method": "POST", "param": "body-xml", "benign": "Any bugs?",
+                    "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>",
+                },
+                ("path_traversal", "dvwa"): {
+                    "method": "GET", "param": "page", "benign": "include.php",
+                },
+                ("path_traversal", "bwapp"): {
+                    "method": "GET", "param": "page", "benign": "message.txt",
+                },
+                ("file_upload", "dvwa"): {
+                    "method": "GET", "param": "uploaded", "benign": "note.txt",
+                    "extra": {"Upload": "Upload"},
+                },
+                ("file_upload", "bwapp"): {
+                    "method": "GET", "param": "file", "benign": "note.txt",
+                    "extra": {"form": "Upload"},
+                },
+                ("nosql", "nodegoat"): {
+                    "method": "GET", "param": "threshold", "benign": "0",
+                },
+                ("ssti", "ssti"): {
+                    "method": "POST", "param": "search_term", "benign": "Ahmet",
+                },
+            }
+            defaults = side_channel_defaults.get((attack_type, lab_id))
+            if defaults is not None:
+                spec = {"path": path, **defaults}
+            elif attack_type == "xss":
+                method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
                 param = {"dvwa": "name", "bwapp": "firstname", "juice-shop": "q"}.get(lab_id, "q")
                 benign = {"dvwa": "Alice", "bwapp": "Alice", "juice-shop": "apple"}.get(lab_id, "test")
                 spec = {"method": method, "path": path, "param": param, "benign": benign}
                 if lab_id == "bwapp":
                     spec["extra"] = {"lastname": "Smith", "form": "submit"}
             else:
+                method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
                 param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
                 benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
                 spec = {"method": method, "path": path, "param": param, "benign": benign}
-            if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
-                # DVWA 表单需要附带提交按钮字段。
-                spec["extra"] = {"Submit": "Submit"}
-            if lab_id == "vulnado":
-                # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
-                spec["json"] = True
-                spec["extra"] = {"password": "!GetSchwifty!"}
+                if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
+                    # DVWA 表单需要附带提交按钮字段。
+                    spec["extra"] = {"Submit": "Submit"}
+                if lab_id == "vulnado":
+                    # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
+                    spec["json"] = True
+                    spec["extra"] = {"password": "!GetSchwifty!"}
             baselines.append(spec)
 
     campaign_id = "c-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
@@ -3379,6 +3564,64 @@ def get_campaign(campaign_id: str) -> JSONResponse:
     if data is None:
         raise HTTPException(404, "campaign 不存在")
     return JSONResponse(data)
+
+
+def _remove_path(path: Path) -> None:
+    """删除单个文件，不存在时忽略。"""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _delete_campaign_runtime_artifacts(campaign_id: str) -> None:
+    """清理某轮实验在控制台侧的缓存与派生文件。"""
+    _remove_path(_usage_path(campaign_id))
+    _remove_path(Path(str(_usage_path(campaign_id)) + ".tmp"))
+    annotation = journal(_review_path(campaign_id))
+    for path in (annotation, Path(str(annotation) + "-wal"), Path(str(annotation) + "-shm")):
+        _remove_path(path)
+    key = str(ROOT / LIVE_EVAL_DIR / campaign_id / "verdicts.jsonl")
+    _live_verdicts_cache.pop(key, None)
+    for cache_key in [k for k in _live_rows_cache if k[1] == campaign_id]:
+        _live_rows_cache.pop(cache_key, None)
+
+
+@app.delete("/api/campaigns/{campaign_id}")
+def delete_campaign(campaign_id: str) -> dict:
+    """删除指定历史实验及其本地归档、标注与缓存；运行中的实验返回 409。"""
+    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
+        raise HTTPException(404, "找不到该轮实验")
+    acquired_backfill = False
+    with _review_lock:
+        with _token_usage_lock:
+            record = load_campaign(campaign_id)
+            if not record or record.get("campaign_id") != campaign_id:
+                raise HTTPException(404, "找不到该轮实验")
+            if manager.running() and manager.current_id() == campaign_id:
+                raise HTTPException(409, "实验正在运行，无法删除")
+            owner_pid = record.get("owner_pid")
+            if (
+                record.get("stage") in ACTIVE_CAMPAIGN_STAGES
+                and isinstance(owner_pid, int)
+                and not isinstance(owner_pid, bool)
+                and owner_pid != os.getpid()
+                and _process_alive(owner_pid)
+            ):
+                raise HTTPException(409, "实验仍在其他进程中运行，无法删除")
+            if not _backfill_run_lock.acquire(blocking=False):
+                raise HTTPException(409, "历史实验正在结算，请稍后重试")
+            acquired_backfill = True
+            try:
+                delete_campaign_files(campaign_id)
+                # 生产环境中归档路径与 automation.SAMPLE_DIR 可能指向不同 cwd，两者都清理。
+                _remove_path(_review_path(campaign_id))
+                _delete_campaign_runtime_artifacts(campaign_id)
+                manager.forget(campaign_id)
+            finally:
+                if acquired_backfill:
+                    _backfill_run_lock.release()
+    return {"ok": True, "campaign_id": campaign_id}
 
 
 def main() -> None:
