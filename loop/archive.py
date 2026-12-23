@@ -26,12 +26,14 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, labels_for, normalize_attack_type
+
 # 档案格式版本：读取时要求 manifest.schema_version 严格等于该值。
 SCHEMA_VERSION = 1
 # 评估器版本标识，会拼接 manifest 摘要组成 evaluation_id，便于追溯报告由哪版逻辑生成。
 EVALUATOR_VERSION = "archive-v1"
-# 允许的独立真值标签集合（ground truth）。
-LABELS = ("benign", "sqli")
+# 默认（SQLi）独立真值标签集合；其他攻击类型由 labels_for(attack_type) 给出。
+LABELS = labels_for(DEFAULT_ATTACK_TYPE)
 # 允许的独立标签来源：人工策展用例、人工复核；旧版推断标签不在此列。
 LABEL_SOURCES = ("curated_case", "human_review")
 # 服务端注入结果枚举。
@@ -106,12 +108,17 @@ def _manifest(data: dict) -> dict:
     baseline = data.get("baseline_version")
     if baseline is not None:
         _required_text(baseline, "baseline_version")
+    try:
+        attack_type = normalize_attack_type(data.get("attack_type"), default=DEFAULT_ATTACK_TYPE)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "campaign_id": _required_text(data.get("campaign_id"), "campaign_id"),
         "source": _required_text(data.get("source"), "source"),
         "lab_id": _required_text(data.get("lab_id"), "lab_id"),
         "lab_profile": _required_text(data.get("lab_profile"), "lab_profile"),
+        "attack_type": attack_type,
         "gateway_mode": _choice(data.get("gateway_mode"), ("observe", "block", "offline"), "gateway_mode"),
         "detector": {
             "name": _required_text(detector.get("name"), "detector.name"),
@@ -166,7 +173,7 @@ def _request(data: dict) -> dict:
     return context
 
 
-def _prediction(data: dict, detector: dict) -> dict:
+def _prediction(data: dict, detector: dict, attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
     """校验并规范化检测器预测记录。
 
     参数：
@@ -188,8 +195,9 @@ def _prediction(data: dict, detector: dict) -> dict:
             raise ValueError(f"prediction.{field} conflicts with the archive detector")
     label = data.get("label")
     error = data.get("error")
+    allowed_labels = labels_for(attack_type)
     if label is not None:
-        _choice(label, LABELS, "prediction.label")
+        _choice(label, allowed_labels, "prediction.label")
     if error is not None:
         _choice(error, ("timeout", "unavailable", "invalid_response"), "prediction.error")
         if label is not None:
@@ -238,7 +246,8 @@ def _sample(data: dict, manifest: dict) -> dict:
         if data.get(field) != manifest[field]:
             raise ValueError(f"{field} conflicts with the archive manifest")
 
-    label = _choice(data.get("request_label", "unknown"), LABELS + ("unknown",), "request_label")
+    allowed_labels = labels_for(manifest["attack_type"])
+    label = _choice(data.get("request_label", "unknown"), allowed_labels + ("unknown",), "request_label")
     source = data.get("label_source")
     label_version = data.get("label_version")
     # 旧版推断标签永远不能当作独立真值；离线数据集标注仅允许用于 offline 档案。
@@ -275,8 +284,10 @@ def _sample(data: dict, manifest: dict) -> dict:
         "request_label": label,
         "label_source": source,
         "label_version": label_version,
+        "attack_type": manifest["attack_type"],
         "prediction": _prediction(
-            _object(data.get("prediction", {}), "prediction"), manifest["detector"]
+            _object(data.get("prediction", {}), "prediction"), manifest["detector"],
+            manifest["attack_type"],
         ),
         "gateway_action": action,
         "server_outcome": outcome,
@@ -438,7 +449,7 @@ def _ratio(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
 
 
-def detection_report(samples: list[dict]) -> dict:
+def detection_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
     """仅对“已有独立真值标签且预测有效”的样本计算检测指标，并报告覆盖情况。
 
     参数：
@@ -465,14 +476,16 @@ def detection_report(samples: list[dict]) -> dict:
       - excluded.pending_label 用 len(samples) - known 计算，即标签为 unknown 的记录数。
     """
     # counts[(真值标签, 预测标签)]，预测标签可能为 None（失败/缺失）。
+    positive = normalize_attack_type(attack_type)
     counts = Counter((sample["request_label"], sample["prediction"]["label"]) for sample in samples)
-    tp, fn = counts["sqli", "sqli"], counts["sqli", "benign"]
-    fp, tn = counts["benign", "sqli"], counts["benign", "benign"]
+    tp, fn = counts[positive, positive], counts[positive, "benign"]
+    fp, tn = counts["benign", positive], counts["benign", "benign"]
     total = tp + fp + tn + fn
-    positive_failures = counts["sqli", None]
+    positive_failures = counts[positive, None]
     negative_failures = counts["benign", None]
     known = total + positive_failures + negative_failures
     return {
+        "attack_type": positive,
         "total": total,
         "tp": tp,
         "fp": fp,
@@ -495,8 +508,8 @@ def detection_report(samples: list[dict]) -> dict:
     }
 
 
-def _server_report(samples: list[dict]) -> dict:
-    """统计全量样本与 SQLi 真值样本的服务端注入结果分布。
+def _server_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+    """统计全量样本与该攻击类型真值样本的服务端结果分布。
 
     参数：
       samples: 归一化样本列表。
@@ -511,18 +524,27 @@ def _server_report(samples: list[dict]) -> dict:
       unknown 与 not_observed 表示未确认/未观测（例如被拦截或无法判断），
       不计入成功率分母，避免把“没观察到”当作失败。
     """
+    positive = normalize_attack_type(attack_type)
     overall = Counter(sample["server_outcome"] for sample in samples)
-    sqli = Counter(sample["server_outcome"] for sample in samples if sample["request_label"] == "sqli")
-    confirmed = sqli["success"] + sqli["failure"]
-    return {
+    attack = Counter(sample["server_outcome"] for sample in samples if sample["request_label"] == positive)
+    confirmed = attack["success"] + attack["failure"]
+    report = {
+        "attack_type": positive,
         "outcomes": {outcome: overall[outcome] for outcome in OUTCOMES},
-        "sqli_outcomes": {outcome: sqli[outcome] for outcome in OUTCOMES},
-        "sqli_confirmed": confirmed,
-        "sqli_success_rate": _ratio(sqli["success"], confirmed),
+        "attack_outcomes": {outcome: attack[outcome] for outcome in OUTCOMES},
+        "attack_confirmed": confirmed,
+        "attack_success_rate": _ratio(attack["success"], confirmed),
     }
+    if positive == DEFAULT_ATTACK_TYPE:
+        report.update({
+            "sqli_outcomes": report["attack_outcomes"],
+            "sqli_confirmed": confirmed,
+            "sqli_success_rate": report["attack_success_rate"],
+        })
+    return report
 
 
-def _detection_by_location(samples: list[dict]) -> dict:
+def _detection_by_location(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
     """按请求输入位置（query/body-form/body-json/header）分组计算检测指标。
 
     参数：
@@ -538,7 +560,7 @@ def _detection_by_location(samples: list[dict]) -> dict:
     for sample in samples:
         for location in sample["request"].get("locations") or ["no_candidates"]:
             groups[location].append(sample)
-    return {location: detection_report(rows) for location, rows in sorted(groups.items())}
+    return {location: detection_report(rows, attack_type) for location, rows in sorted(groups.items())}
 
 
 def read_archive(directory: Path) -> tuple[dict, list[dict], str]:
@@ -593,6 +615,7 @@ def evaluate_archive(directory: Path) -> dict:
       OSError / ValueError: 档案读取或校验失败。
     """
     manifest, samples, manifest_digest = read_archive(directory)
+    attack_type = manifest["attack_type"]
     # 统计预测缺失/失败原因：label 为 None 时按 error 归类，无 error 字段记为 "missing"。
     errors = Counter(
         sample["prediction"]["error"] or "missing"
@@ -602,12 +625,13 @@ def evaluate_archive(directory: Path) -> dict:
     report = {
         "evaluation_id": EVALUATOR_VERSION + "-" + manifest_digest,
         "evaluator_version": EVALUATOR_VERSION,
+        "attack_type": attack_type,
         "archive": manifest,
         "samples": len(samples),
-        "detection": detection_report(samples),
+        "detection": detection_report(samples, attack_type),
         "prediction_errors": dict(sorted(errors.items())),
-        "server": _server_report(samples),
+        "server": _server_report(samples, attack_type),
     }
     if "request_dataset" in manifest:
-        report["detection_by_location"] = _detection_by_location(samples)
+        report["detection_by_location"] = _detection_by_location(samples, attack_type)
     return report

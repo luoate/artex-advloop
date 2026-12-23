@@ -23,6 +23,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
+
 
 # 离线评估报告标识 → 展示标题（对应 dataset/samples/<key>/report.json）。
 REPORTS = {
@@ -142,8 +144,15 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     response = _object(sample.get("response"))
     evidence = truth.get("evidence")
     label = prediction.get("label")
+    attack_type = _identifier(
+        labels.get("attack_type") or sample.get("attack_type")
+        or prediction.get("attack_type") or truth.get("attack_type")
+    ) or DEFAULT_ATTACK_TYPE
+    if label != "benign" and not is_positive_label(label, attack_type):
+        label = None
     method = request.get("method")
     is_attack = labels.get("is_attack") is True
+    family = _identifier(labels.get("family") or labels.get("sqli_family") or payload.get("family"))
 
     server_status = sample.get("server_status")
     if type(server_status) is not int:
@@ -161,8 +170,10 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
             "method": method if isinstance(method, str) and method in METHODS else "",
             "route": _route(request.get("route") or request.get("url"), known_paths),
         },
+        "attack_type": attack_type,
         "prediction": {
-            "label": label if label in ("sqli", "benign") else None,
+            "label": label,
+            "attack_type": attack_type,
             "score": _number(prediction.get("score")),
             "detector_name": _identifier(prediction.get("detector_name")),
             "detector_version": _identifier(prediction.get("detector_version")),
@@ -170,10 +181,13 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
         "ground_truth": {
             "success": truth.get("success") if type(truth.get("success")) is bool else None,
             "evidence": [item for item in EVIDENCE if item in evidence] if isinstance(evidence, list) else [],
+            "attack_type": _identifier(truth.get("attack_type")) or attack_type,
         },
         "labels": {
-            # sqli_family 优先取标签，缺失时回退到 payload.family。
-            "sqli_family": _identifier(labels.get("sqli_family") or payload.get("family")),
+            "attack_type": attack_type,
+            "family": family,
+            # 保留旧字段供现有前端/导出读取；新代码优先使用 labels.family。
+            "sqli_family": family,
             "evaded": labels.get("evaded") if type(labels.get("evaded")) is bool else None,
             "is_attack": is_attack,
         },

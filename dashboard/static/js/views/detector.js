@@ -311,8 +311,8 @@ function renderModelCheck() {
   );
   if (modelCheck.inference) {
     const { label, score, model_version, latency_ms } = modelCheck.inference;
-    // 后端探测返回的标签 sqli 对应 SQLi，其余（通常为 benign）统一展示为“正常”。
-    const verdict = label === "sqli" ? "SQLi" : "正常";
+    // 攻击类型标签展示攻击名，benign 展示“正常”；未知标签原样展示。
+    const verdict = label === "sqli" ? "SQLi" : label && label !== "benign" ? label : "正常";
     host.append(el("span", [model_version, `探测判定 ${verdict} · ${Number(score).toFixed(3)}`, `${latency_ms} ms`].filter(Boolean).join(" · ")));
   }
   if (modelCheck.health) {

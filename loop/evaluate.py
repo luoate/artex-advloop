@@ -9,6 +9,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
+
 
 @dataclass(slots=True)
 class BinaryMetrics:
@@ -62,16 +64,33 @@ class BinaryMetrics:
         }
 
 
-def binary_metrics(samples: list[dict]) -> BinaryMetrics:
+def _sample_attack_type(sample: dict, attack_type: str | None = None) -> str:
+    """确定样本的攻击类型：显式参数优先，其次 labels/sample 字段，缺省 SQLi。"""
+    if attack_type:
+        return attack_type
+    labels = sample.get("labels") or {}
+    value = labels.get("attack_type") or sample.get("attack_type")
+    return value if isinstance(value, str) and value else DEFAULT_ATTACK_TYPE
+
+
+def _sample_family(sample: dict) -> str:
+    """读取样本技术家族：优先 labels.family，其次兼容旧字段与 payload.family。"""
+    labels = sample.get("labels") or {}
+    payload = sample.get("payload") or {}
+    return labels.get("family") or labels.get("sqli_family") or payload.get("family", "unknown")
+
+
+def binary_metrics(samples: list[dict], attack_type: str | None = None) -> BinaryMetrics:
     """根据样本中的真值标签与检测器预测计算混淆矩阵。
 
     参数：
       samples: 样本字典列表。每个样本读取：
         - labels.is_attack 作为真实是否为攻击；
-        - prediction.label 是否等于 "sqli" 作为预测为正类。
+        - prediction.label 是否等于该攻击类型的正类标签（默认 sqli）。
+      attack_type: 可选攻击类型；缺省时逐样本取 labels.attack_type，否则 SQLi。
     返回：
-      BinaryMetrics 实例。缺失 labels/prediction 字段时按假值处理
-      （真值为假、预测非 sqli），不会抛出异常。
+      BinaryMetrics 实例。缺失 labels/prediction 字段时按假值处理，
+      不会抛出异常。
     注意：
       total 取 len(samples)，即所有传入样本都计入四类之一。
     """
@@ -80,7 +99,7 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
         labels = sample.get("labels") or {}
         prediction = sample.get("prediction") or {}
         truth = bool(labels.get("is_attack", False))
-        predicted = prediction.get("label") == "sqli"
+        predicted = is_positive_label(prediction.get("label"), _sample_attack_type(sample, attack_type))
         if truth and predicted:
             tp += 1
         elif truth and not predicted:
@@ -92,12 +111,13 @@ def binary_metrics(samples: list[dict]) -> BinaryMetrics:
     return BinaryMetrics(total=len(samples), tp=tp, fp=fp, tn=tn, fn=fn)
 
 
-def recall_by_family(samples: list[dict]) -> dict[str, dict]:
-    """按 SQL 注入技术家族分组统计样本数与召回率。
+def recall_by_family(samples: list[dict], attack_type: str | None = None) -> dict[str, dict]:
+    """按攻击技术家族分组统计样本数与召回率。
 
     参数：
-      samples: 样本字典列表。家族优先取 labels.sqli_family，
+      samples: 样本字典列表。家族优先取 labels.family（兼容 sqli_family），
                其次取 payload.family，都缺失时归入 "unknown"。
+      attack_type: 可选攻击类型，传给 binary_metrics。
     返回：
       形如 {family: {"n": 样本数, "recall": 四舍五入后的召回率}} 的字典。
     说明：
@@ -106,27 +126,28 @@ def recall_by_family(samples: list[dict]) -> dict[str, dict]:
     """
     buckets: dict[str, list[dict]] = defaultdict(list)
     for sample in samples:
-        family = (sample.get("labels") or {}).get("sqli_family") or (sample.get("payload") or {}).get("family", "unknown")
+        family = _sample_family(sample)
         buckets[family].append(sample)
 
     result: dict[str, dict] = {}
     for family, items in buckets.items():
-        metrics = binary_metrics(items)
+        metrics = binary_metrics(items, attack_type)
         result[family] = {"n": len(items), "recall": round(metrics.recall, 4)}
     return result
 
 
-def evasion_stats(samples: list[dict]) -> dict:
-    """统计成功注入中被检测器放过的逃逸情况。
+def evasion_stats(samples: list[dict], attack_type: str | None = None) -> dict:
+    """统计成功攻击中被检测器放过的逃逸情况。
 
     参数：
       samples: 样本字典列表。读取 ground_truth.success 判断真实攻击是否成功，
-               prediction.label 判断检测器是否识别为 sqli。
+               prediction.label 判断检测器是否识别为该攻击类型。
+      attack_type: 可选攻击类型；缺省时逐样本取 labels/ground_truth 类型。
     返回：
       {
         "successful_attempts": 实际注入成功的请求样本数（按请求计，保留逐字符盲注明细）,
         "successful_techniques": 去重后的成功注入组合数（方法/路径/参数/技术族），
-        "evaded": 成功且 prediction.label != "sqli" 的样本数,
+        "evaded": 成功且检测器未判为当前攻击类型的样本数,
         "evasion_rate": evaded / successful_attempts（无成功样本时为 0.0，保留 4 位小数）
       }
     说明：
@@ -138,7 +159,10 @@ def evasion_stats(samples: list[dict]) -> dict:
     evaded = [
         s
         for s in successful
-        if (s.get("prediction") or {}).get("label") != "sqli"
+        if not is_positive_label(
+            (s.get("prediction") or {}).get("label"),
+            _sample_attack_type(s, attack_type),
+        )
     ]
     techniques = {_success_group(sample) for sample in successful}
     return {
@@ -158,8 +182,7 @@ def _success_group(sample: dict) -> tuple[str, str, str, str]:
     raw_url = request.get("url") or request.get("route") or ""
     path = urlsplit(raw_url).path if isinstance(raw_url, str) else ""
     payload = sample.get("payload") or {}
-    labels = sample.get("labels") or {}
-    family = labels.get("sqli_family") or payload.get("family") or "unknown"
+    family = _sample_family(sample)
     return (
         str(request.get("method") or "").upper(),
         path,

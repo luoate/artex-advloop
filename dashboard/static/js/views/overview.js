@@ -659,6 +659,12 @@ const LAB_LABELS = {
   "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA",
   "juice-shop": "Juice Shop", bwapp: "bWAPP", vulnado: "Vulnado",
 };
+/** 攻击类型 ID 到展示名称的兜底映射；后端 /api/state 返回的名称优先。 */
+const ATTACK_TYPE_LABELS = {
+  sqli: "SQL 注入", xss: "跨站脚本", command_injection: "命令注入", ssrf: "服务端请求伪造",
+  xxe: "XML 外部实体注入", path_traversal: "路径穿越", file_upload: "文件上传",
+  nosql: "NoSQL 注入", ssti: "服务端模板注入", csrf: "跨站请求伪造",
+};
 
 /**
  * 解析实验的靶场标识与安全等级。
@@ -678,6 +684,17 @@ function campaignLabIdentity(campaign) {
  * @param {object} campaign 实验记录（含 lab_id 与 config）。
  * @returns {string} 供界面展示的靶场名称，缺失时返回 "—"。
  */
+function campaignAttackType(campaign) {
+  const config = campaign?.config || {};
+  return config.attack_type || campaign?.attack_type || "sqli";
+}
+
+function attackTypeLabel(campaign) {
+  const id = campaignAttackType(campaign);
+  const known = (stateData().attack_types || []).find((item) => item.id === id);
+  return known?.display_name || ATTACK_TYPE_LABELS[id] || id;
+}
+
 function campaignLabLabel(campaign) {
   const config = campaign?.config || {};
   const rawLabId = config.lab_id || campaign?.lab_id || "";
@@ -760,6 +777,7 @@ function renderCampaign(campaign) {
     campaign.target, llm.provider, llm.model, llm.reasoning_effort,
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
+    campaignAttackType(campaign),
   ]);
   if (kvSignature !== campaignKvSignature) {
     campaignKvSignature = kvSignature;
@@ -774,6 +792,7 @@ function renderCampaign(campaign) {
       rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
       // 靶场名称统一由 campaignLabLabel 生成：本地友好名、DVWA/bWAPP 等级、远程 Vulfocus 均一致展示
       rows.push(["靶场", campaignLabLabel(campaign)]);
+      rows.push(["攻击类型", attackTypeLabel(campaign)]);
       if (securityLevel) rows.push(["难度", securityLevel]);
       rows.push(["目标", campaign.target || "—"]);
       if (llm.provider || llm.model) {

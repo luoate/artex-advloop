@@ -17,6 +17,7 @@ from dataclasses import replace
 
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
 
 
 def load_records(path: str) -> list[dict]:
@@ -67,10 +68,11 @@ def classify_family(hits: list[str]) -> str:
     return "unknown"
 
 
-def extract_payloads(records: list[dict], detector: RulesDetector | None = None) -> list[dict]:
-    """从网关记录中提取被判为 SQLi 的具体载荷（候选片段）。
+def extract_payloads(records: list[dict], detector: RulesDetector | None = None,
+                     attack_type: str = DEFAULT_ATTACK_TYPE) -> list[dict]:
+    """从网关记录中提取被判为指定攻击类型（默认 SQLi）的具体载荷。
 
-    该过程刻意保持保守：只从检测器标记为 sqli 的请求中挖掘。
+    该过程刻意保持保守：只从检测器标记为正类的请求中挖掘。
     记录本身已带有检测结果，因此直接复用。
     """
     detector = detector or RulesDetector()
@@ -80,8 +82,9 @@ def extract_payloads(records: list[dict], detector: RulesDetector | None = None)
 
     for record in records:
         detection = record.get("detection") or {}
-        if detection.get("label") != "sqli":
-            # 非 SQLi 请求不参与载荷挖掘。
+        record_type = detection.get("attack_type") or attack_type
+        if not is_positive_label(detection.get("label"), record_type):
+            # 非目标攻击类型请求不参与载荷挖掘。
             continue
 
         query = record.get("query") or {}
@@ -106,8 +109,8 @@ def extract_payloads(records: list[dict], detector: RulesDetector | None = None)
         for candidate in normalized.candidates:
             # 构造只包含当前候选的副本，单独调用规则检测器验证。
             result = detector.detect(replace(normalized, candidates=[candidate]))
-            if result.label != "sqli":
-                # 整条请求虽被判为 sqli，但单个候选未必命中，跳过。
+            if not is_positive_label(result.label, record_type):
+                # 整条请求虽被判为正类，但单个候选未必命中，跳过。
                 continue
             key = f"{record.get('path')}|{candidate.location}|{candidate.name}|{candidate.decoded}"
             if key in seen:
@@ -125,6 +128,7 @@ def extract_payloads(records: list[dict], detector: RulesDetector | None = None)
                     "param": candidate.name,
                     "raw": candidate.raw,
                     "decoded": candidate.decoded,
+                    "attack_type": record_type,
                     "family": classify_family(result.hits),
                     "hits": result.hits,
                     "score": result.score,

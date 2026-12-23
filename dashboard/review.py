@@ -11,7 +11,7 @@
 - dashboard/read_views.py：复用其证据枚举、HTTP 方法集合、payload 位置枚举
   以及 ``_object``/``_number``/``_identifier``/``_payload_text``/``_route``
   等字段规范化工具；
-- loop.archive：提供合法标签集合 ``LABELS``、标签来源 ``LABEL_SOURCES`` 与
+- loop.archive：提供合法标签来源 ``LABEL_SOURCES`` 与
   统计报告函数 ``detection_report``；
 - dashboard/server.py：``review_page`` / ``reviewed_rows`` /
   ``reviewed_selection`` / ``review_summary`` 被评审、导出、标注与数据集
@@ -34,14 +34,15 @@ from dashboard.annotations import decisions, fingerprint, revision, source_finge
 from dashboard.read_views import (
     EVIDENCE, METHODS, PAYLOAD_LOCATIONS, _identifier, _number, _object, _payload_text, _route,
 )
-from loop.archive import LABEL_SOURCES, LABELS, detection_report
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, labels_for
+from loop.archive import LABEL_SOURCES, detection_report
 
 
 def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     """把归档中的一条原始样本规范化为评审投影行。
 
     处理要点：
-    - 标签合法性：``request_label`` 必须在 LABELS 中、``label_source`` 必须在
+    - 标签合法性：``request_label`` 必须属于该攻击类型的合法标签、``label_source`` 必须在
       LABEL_SOURCES 中、``label_version`` 为非空字符串，否则统一视为 unknown；
     - 预测合法性：prediction 的 label 必须合法且没有 error，否则置 None；
     - 网关动作：读取样本记录的 gateway_action，非法值统一为 unknown；
@@ -52,16 +53,23 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     - ``undetected`` 仅表示检测器判为 benign（见下方行内注释）。
     """
     request = _object(sample.get("request"))
+    labels = _object(sample.get("labels"))
+    prediction = _object(sample.get("prediction"))
+    truth = _object(sample.get("ground_truth"))
+    attack_type = _identifier(
+        labels.get("attack_type") or sample.get("attack_type")
+        or prediction.get("attack_type") or truth.get("attack_type")
+    ) or DEFAULT_ATTACK_TYPE
+    allowed_labels = labels_for(attack_type)
     label = sample.get("request_label")
     source, version = sample.get("label_source"), sample.get("label_version")
     # 三项元数据必须同时合法，否则整组标签视为未知，避免部分字段造成误导。
-    if (label not in LABELS or source not in LABEL_SOURCES
+    if (label not in allowed_labels or source not in LABEL_SOURCES
             or not isinstance(version, str) or not version.strip()):
         label, source, version = "unknown", None, None
 
-    prediction = _object(sample.get("prediction"))
     answer = prediction.get("label")
-    if answer not in LABELS or prediction.get("error") is not None:
+    if answer not in allowed_labels or prediction.get("error") is not None:
         answer = None
 
     status = sample.get("server_status")
@@ -71,7 +79,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     if action not in ("blocked", "forwarded", "forward_error"):
         action = "unknown"
 
-    truth = _object(sample.get("ground_truth"))
     keys = truth.get("evidence")
     # 只保留预定义枚举中的证据类型，并按 EVIDENCE 的固定顺序输出。
     evidence = [key for key in EVIDENCE if key in keys] if isinstance(keys, list) else []
@@ -95,12 +102,13 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "_fingerprint": fingerprint(sample),
         "_source_digest": source_fingerprint(sample),
         "request_id": _identifier(sample.get("request_id")),
+        "attack_type": attack_type,
         "method": method if isinstance(method, str) and method in METHODS else "",
         "route": _route(request.get("route") or request.get("url"), paths),
         "payload": {
             "raw": raw_payload,
             "decoded": decoded_payload,
-            "family": _identifier(payload.get("family")),
+            "family": _identifier(payload.get("family") or labels.get("family") or labels.get("sqli_family")),
             "parameter": _identifier(payload.get("param")),
             "location": location if location in PAYLOAD_LOCATIONS else None,
         },
@@ -184,14 +192,16 @@ def _snapshot(path: Path, campaign_id: str, paths: frozenset[str], stamp: str) -
                            and row["prediction"]["label"] is not None)
     # detection_report 只统计可唯一识别的样本，避免重复 ID 重复计数。
     unique = [row for row in rows if row["identifiable"]]
+    attack_type = next((row.get("attack_type") for row in rows if row.get("attack_type")), DEFAULT_ATTACK_TYPE)
     return rows, {
         "present": stamp != "missing",
         "total": len(rows),
         "conflicts": conflicts,
         "ambiguous": len(rows) - len(unique),
+        "attack_type": attack_type,
         "evidence": sum(row["has_evidence"] for row in rows),
         "pending": sum(row["request_label"] == "unknown" for row in rows),
-        "detection": detection_report(unique),
+        "detection": detection_report(unique, attack_type),
     }
 
 
@@ -270,7 +280,9 @@ def _select_rows(rows: list[dict], *, route: str = "", query: str = "", category
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
         "success": lambda row: row["server_outcome"] == "success",
-        "detected": lambda row: row["prediction"]["label"] == "sqli",
+        "detected": lambda row: is_positive_label(
+            row["prediction"]["label"], row.get("attack_type") or DEFAULT_ATTACK_TYPE,
+        ),
     }
     scoped = [row for row in visible
               if (not route or (row["route"] or "unavailable") == route)

@@ -29,6 +29,7 @@ from gateway.config import GatewayConfig, read_dynamic_upstream
 from gateway.detector import Detector
 from gateway.detector.hot import DetectorRuntime, build_detector
 from gateway.normalize import normalize_request
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
 
 # block 模式下命中 SQL 注入规则时返回给客户端的固定响应体。
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway (SQLi)."
@@ -261,6 +262,7 @@ def _detection_headers(request_id: str, detection) -> dict[str, str]:
     return {
         "x-gt-request-id": request_id,
         "x-gt-label": detection.label,
+        "x-gt-attack-type": getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE,
         "x-gt-score": f"{detection.score:.4f}",
         "x-gt-detector": detection.detector_name,
         "x-gt-detector-version": detection.detector_version,
@@ -374,12 +376,15 @@ async def proxy(path: str, request: Request) -> Response:
         detection = await asyncio.to_thread(detector.detect, normalized)
     record["detection"] = detection.as_dict()
 
-    # 仅在 block 模式且判定为 sqli 时拦截；observe 模式下命中也会继续转发并记录。
-    if config.mode == "block" and detection.label == "sqli":
+    # 仅在 block 模式且检测器判定为已启用攻击类型时拦截；observe 模式命中也会记录。
+    attack_types = tuple(getattr(config, "attack_types", ()) or (DEFAULT_ATTACK_TYPE,))
+    detection_type = getattr(detection, "attack_type", DEFAULT_ATTACK_TYPE) or DEFAULT_ATTACK_TYPE
+    positive = detection_type in attack_types and is_positive_label(detection.label, detection_type)
+    if config.mode == "block" and positive:
         record["blocked"] = True
         _record(record)
         return JSONResponse(
-            {"blocked": True, "request_id": record["request_id"], "reason": "sqli"},
+            {"blocked": True, "request_id": record["request_id"], "reason": detection_type},
             status_code=403,
             headers=_detection_headers(record["request_id"], detection),
         )

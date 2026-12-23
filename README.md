@@ -576,6 +576,7 @@ artex-advloop/
 - [docs/model-profiles.md](docs/model-profiles.md)：`config/models.json` 字段、统一协议与模型接入流程
 - [docs/deployment-roadmap.md](docs/deployment-roadmap.md)：跨环境部署改造方案与实施状态
 - [docs/lab-candidates.md](docs/lab-candidates.md)：候选靶场清单与接入建议
+- [docs/multi-attack-platform-design.md](docs/multi-attack-platform-design.md)：从 SQLi 扩展到多攻击类型 Web 靶场的平台设计
 - [labs/README.md](labs/README.md)：六个靶场的入口覆盖、真值机制与维护说明
 
 ## 使用边界与安全

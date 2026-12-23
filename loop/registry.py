@@ -29,7 +29,14 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from loop.archive import LABELS, detection_report, read_archive
+from groundtruth.attack_types import (
+    DEFAULT_ATTACK_TYPE,
+    get_attack_type,
+    labels_for,
+    normalize_attack_type,
+    attack_type_ids,
+)
+from loop.archive import detection_report, read_archive
 
 # 允许的数据集切分名称。
 SPLITS = ("train", "validation", "evaluation")
@@ -39,6 +46,38 @@ ERRORS = ("timeout", "unavailable", "invalid_response")
 BASELINES = ("http-baseline-rules-v0", "text-baseline-rules-v0")
 # compare 时计算差值的指标键列表。
 METRICS = ("recall", "precision", "fpr", "valid_prediction_coverage", "end_to_end_detection_rate", "p95_ms")
+
+
+def _row_attack_type(row: dict) -> str:
+    """读取记录的攻击类型，缺省归一化为 SQLi。"""
+    try:
+        return normalize_attack_type(row.get("attack_type"))
+    except ValueError:
+        return DEFAULT_ATTACK_TYPE
+
+
+def _known_labels() -> set[str]:
+    """所有已登记攻击类型可用的独立标签集合（含 benign）。"""
+    return {label for kind in attack_type_ids() for label in labels_for(kind)}
+
+
+def _doc_attack_type(doc: dict) -> str:
+    """从数据集文档推断主攻击类型：优先顶层字段，其次正样本标签。"""
+    raw = doc.get("attack_type")
+    if isinstance(raw, str) and raw != "mixed":
+        try:
+            return normalize_attack_type(raw)
+        except ValueError:
+            pass
+    for row in doc.get("records", []):
+        if row.get("request_label") != "benign":
+            kind = row.get("attack_type")
+            if isinstance(kind, str):
+                try:
+                    return normalize_attack_type(kind)
+                except ValueError:
+                    continue
+    return DEFAULT_ATTACK_TYPE
 
 
 class VersionConflict(ValueError):
@@ -193,14 +232,18 @@ def _freeze(db, version: str, feature: str, environment: str, records: list[dict
         raise ValueError("没有已独立标注且标识唯一的记录")
     ids = set()
     assignments = {}
+    normalized_records = []
     for row in records:
         rid = _token(row["request_id"], "请求 ID")
         if rid in ids:
             raise ValueError("数据集存在重复请求 ID")
         ids.add(rid)
         split = row["split"]
-        if split not in SPLITS or row["request_label"] not in LABELS:
+        kind = _row_attack_type(row)
+        if split not in SPLITS or row["request_label"] not in labels_for(kind):
             raise ValueError("切分或独立标签无效")
+        row = {**row, "attack_type": kind}
+        normalized_records.append(row)
         # 一个请求同时绑定来源组、轮次、请求本身（以及可选的源内容摘要）四个维度，
         # 任一维度曾出现在其他切分都不允许，防止同组样本泄漏到评估集。
         identities = ["group:" + row["group"], "campaign:" + row["campaign_id"], "request:" + rid]
@@ -209,6 +252,15 @@ def _freeze(db, version: str, feature: str, environment: str, records: list[dict
         for identity in identities:
             if assignments.setdefault(identity, split) != split:
                 raise VersionConflict("同一来源组或轮次不能跨集合")
+    records = normalized_records
+    positive_types = {
+        row.get("attack_type") or DEFAULT_ATTACK_TYPE
+        for row in records if row["request_label"] != "benign"
+    }
+    dataset_attack_type = (
+        next(iter(positive_types)) if len(positive_types) == 1
+        else "mixed" if positive_types else DEFAULT_ATTACK_TYPE
+    )
     # 先把本批身份放入临时表，再与历史 assignments 比对是否存在切分不一致。
     db.execute("CREATE TEMP TABLE proposed(identity TEXT PRIMARY KEY, split TEXT NOT NULL)")
     db.executemany("INSERT INTO proposed VALUES (?,?)", assignments.items())
@@ -219,11 +271,12 @@ def _freeze(db, version: str, feature: str, environment: str, records: list[dict
     # 排序保证内容摘要与插入顺序无关。
     records = sorted(records, key=lambda row: row["request_id"])
     doc = {"schema_version": 1, "dataset_version": version, "feature_version": feature,
-           "environment": environment, "provenance": provenance, "records": records}
+           "environment": environment, "attack_type": dataset_attack_type,
+           "provenance": provenance, "records": records}
     content = _encode(doc)
     counts = Counter(r["split"] for r in records)
     # 只统计评估切分中的正样本/负样本数，用于元数据快速概览。
-    positives = sum(r["request_label"] == "sqli" and r["split"] == "evaluation" for r in records)
+    positives = sum(r["request_label"] != "benign" and r["split"] == "evaluation" for r in records)
     meta = {k: v for k, v in doc.items() if k != "records"}
     meta.update(dataset_digest=sha256(content).hexdigest(), created_at=_now(),
                 counts={k: counts[k] for k in SPLITS}, excluded=excluded,
@@ -260,7 +313,7 @@ def freeze_reviews(root: Path, version: str, feature: str, environment: str, par
       ValueError     : 某轮无有效标注；缺少某切分；某切分未同时包含 sqli 与 benign；
                        标识符非法。
     过滤规则：
-      - 只保留 identifiable 为真且 request_label 属于 LABELS 的行，其余计入 excluded；
+      - 只保留 identifiable 为真且 request_label 属于对应攻击类型合法标签的行，其余计入 excluded；
       - 对带 _source_digest 的请求内容做全局去重：
           已有相同摘要且标签一致 -> 视为重复，计入 excluded 并跳过；
           已有相同摘要但标签不同 -> 抛 VersionConflict（内容相同却真值矛盾）；
@@ -280,7 +333,10 @@ def freeze_reviews(root: Path, version: str, feature: str, environment: str, par
             raise VersionConflict("同一轮次只能选择一次")
         seen.add(cid)
         group = _token(part["group"], "来源组")
-        valid = [row for row in part["rows"] if row["identifiable"] and row["request_label"] in LABELS]
+        valid = [
+            row for row in part["rows"]
+            if row["identifiable"] and row["request_label"] in labels_for(_row_attack_type(row))
+        ]
         if not valid:
             raise ValueError(f"{cid} 尚无标识唯一的独立标注，请先复核")
         excluded += len(part["rows"]) - len(valid)
@@ -298,6 +354,7 @@ def freeze_reviews(root: Path, version: str, feature: str, environment: str, par
             records.append({
                 "campaign_id": cid, "group": group, "split": split, "lab_id": part["lab_id"],
                 "request_id": row["request_id"], "request_label": row["request_label"],
+                "attack_type": _row_attack_type(row),
                 "label_source": row["label_source"], "label_version": row["label_version"],
                 "source_digest": row["_source_digest"],
             })
@@ -306,8 +363,9 @@ def freeze_reviews(root: Path, version: str, feature: str, environment: str, par
         rows = [row for row in records if row["split"] == split]
         if not rows:
             raise ValueError(f"数据集必须包含 {split} 集")
-        if {row["request_label"] for row in rows} != set(LABELS):
-            raise ValueError(f"{split} 集需要同时包含 SQLi 与正常请求")
+        labels = {row["request_label"] for row in rows}
+        if "benign" not in labels or not any(label != "benign" for label in labels):
+            raise ValueError(f"{split} 集需要同时包含攻击类型与正常请求")
     with _database(root, write=True) as db:
         return _freeze(db, version, feature, environment, records, provenance="reviewed", excluded=excluded)
 
@@ -351,8 +409,17 @@ def training_input(root: Path, version: str, config: str) -> dict:
     with _database(root) as db:
         doc, meta = _dataset(db, version)
     result = {k: meta[k] for k in ("dataset_version", "dataset_digest", "feature_version")}
+    positive_types = sorted({
+        row.get("attack_type") or DEFAULT_ATTACK_TYPE
+        for row in doc.get("records", []) if row.get("request_label") != "benign"
+    })
+    if not positive_types:
+        positive_types = [_doc_attack_type(doc)]
+    label_definition = {"benign": "正常请求"}
+    for kind in positive_types:
+        label_definition[kind] = "SQLi 请求" if kind == DEFAULT_ATTACK_TYPE else f"{get_attack_type(kind).display_name} 请求"
     result.update(training_config_ref=_token(config, "训练配置编号"), schema_version=1,
-                  label_definition={"benign": "正常请求", "sqli": "SQLi 请求"})
+                  label_definition=label_definition)
     for split in ("train", "validation"):
         rows = [r for r in doc["records"] if r["split"] == split]
         if not rows:
@@ -390,7 +457,8 @@ def prediction_template(root: Path, version: str) -> dict:
             "predictions": [{"request_id": row["request_id"], "score": None} for row in _test_rows(doc)]}
 
 
-def _predictions(rows: list[dict], submitted, threshold: float) -> dict:
+def _predictions(rows: list[dict], submitted, threshold: float,
+                 attack_type: str | None = None) -> dict:
     """校验提交的预测列表并按阈值派生标签，返回按 request_id 索引的结果字典。
 
     参数：
@@ -434,7 +502,8 @@ def _predictions(rows: list[dict], submitted, threshold: float) -> dict:
         else:
             score = _number(item.get("score"), 1, "score")
             # 标签严格由阈值派生，防止提交方自定义标签与分数口径不一致。
-            label = "sqli" if score >= threshold else "benign"
+            positive = attack_type or _row_attack_type(rows[0]) if rows else DEFAULT_ATTACK_TYPE
+            label = positive if score >= threshold else "benign"
             if item.get("label", label) != label:
                 raise ValueError("判定与声明的分数阈值不一致")
         results[rid] = dict(label=label, error=error, score=score, latency_ms=latency)
@@ -496,20 +565,27 @@ def _record(db, doc: dict, meta: dict, data: dict) -> dict:
         if train["feature_version"] != doc["feature_version"] or not any(r["split"] == "train" for r in train["records"]):
             raise ValueError("训练集没有训练切分或特征版本不兼容")
     rows = _test_rows(doc)
-    predictions = _predictions(rows, data.get("predictions"), info["threshold"])
+    attack_type = _doc_attack_type(doc)
+    predictions = _predictions(rows, data.get("predictions"), info["threshold"], attack_type)
     items = []
     groups = defaultdict(list)
     for row in rows:
-        item = {"request_label": row["request_label"], "prediction": predictions[row["request_id"]]}
+        item = {
+            "request_label": row["request_label"],
+            "attack_type": row.get("attack_type") or attack_type,
+            "prediction": predictions[row["request_id"]],
+        }
         items.append(item)
         groups[row["lab_id"]].append(item)
-    metrics = detection_report(items)
+    metrics = detection_report(items, attack_type)
     # 只有提供了 latency_ms 的样本参与 p95 与 measured 统计。
     times = sorted(p["latency_ms"] for p in predictions.values() if p["latency_ms"] is not None)
     metrics.update(p95_ms=times[math.ceil(0.95 * len(times)) - 1] if times else None, measured=len(times))
     errors = Counter(p["error"] for p in predictions.values() if p["error"])
-    summary = {**_binding(meta), "detector": info, "recorded_at": _now(), "metrics": metrics,
-               "errors": dict(errors), "by_lab": {k: detection_report(v) for k, v in groups.items()}}
+    summary = {**_binding(meta), "attack_type": attack_type, "detector": info,
+               "recorded_at": _now(), "metrics": metrics,
+               "errors": dict(errors),
+               "by_lab": {k: detection_report(v, attack_type) for k, v in groups.items()}}
     payload = _encode(predictions)
     # 检测器身份由名称/版本/阈值构成，配合 UNIQUE(dataset, detector) 防止重复评估覆盖。
     identity = json.dumps([info["name"], info["version"], info["threshold"]])

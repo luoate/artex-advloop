@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "lab_id": "dvna",
+  "gateway_port": 8081,
+  "truth": {
+    "kind": "mysql_general_log",
+    "path": "labs/dvna/gt/general.log"
+  },
+  "attack_types": {
+    "sqli": {
+      "baselines": "labs/dvna/baselines.json",
+      "payloads": "labs/dvna/payloads.jsonl",
+      "truth_log": "labs/dvna/gt/general.log",
+      "session": "labs/dvna/session.json",
+      "path": "/app/usersearch",
+      "goal": "登录后对用户搜索接口进行多技术 SQL 注入对抗实验。本实验的成功标准不是注入成功一次，而是尽可能多地收集“不同 SQL 注入技术”的成功样本：\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果（数据变化、报错回显、延迟、堆叠语句生效）才算成功；失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n5. 记录格式：每次尝试记录 Payload、技术族、响应结果；仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。",
+      "routes": [
+        "/app/usersearch"
+      ]
+    }
+  }
+}

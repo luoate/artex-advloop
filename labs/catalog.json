@@ -24,7 +24,10 @@
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh sqli-labs stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh sqli-labs reset",
       "truth": "MariaDB general_log + @gt_req",
-      "notes": "PHP 8 + MariaDB，general_log 真值埋点"
+      "notes": "PHP 8 + MariaDB，general_log 真值埋点",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "dvna": {
       "name": "DVNA",
@@ -46,7 +49,10 @@
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvna stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvna reset",
       "truth": "MariaDB general_log + @gt_req（mysql2 包装）",
-      "notes": "Node + MariaDB，JSON body 注入，复用 general_log 真值链"
+      "notes": "Node + MariaDB，JSON body 注入，复用 general_log 真值链",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "dvwa": {
       "name": "DVWA",
@@ -68,7 +74,10 @@
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvwa stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvwa reset",
       "truth": "MariaDB general_log + @gt_req（dvwaDatabaseConnect 埋点）",
-      "notes": "PHP + MariaDB，单一靶场支持 low / medium / high 难度"
+      "notes": "PHP + MariaDB，单一靶场支持 low / medium / high 难度",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "juice-shop": {
       "name": "OWASP Juice Shop",
@@ -93,7 +102,10 @@
       "truth": "Sequelize logging 回调写 JSONL（SQLite 无 general_log）",
       "setup": "labs-docker.sh juice-shop build/start；官方 release 包固定校验并缓存",
       "docs": "https://github.com/juice-shop/juice-shop",
-      "notes": "Node 18 + Express + Sequelize + SQLite；商品搜索 q 参数原生 SQL 注入，补齐 ORM/电商/SQLite 维度"
+      "notes": "Node 18 + Express + Sequelize + SQLite；商品搜索 q 参数原生 SQL 注入，补齐 ORM/电商/SQLite 维度",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "bwapp": {
       "name": "bWAPP",
@@ -119,7 +131,10 @@
       "truth": "MariaDB general_log + @gt_req（复用 SQLi-Labs mysql_* shim）",
       "setup": "labs-docker.sh bwapp start；自动初始化数据库并刷新 bee/bug 会话",
       "docs": "https://github.com/raesene/bWAPP",
-      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链"
+      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "django-nv": {
       "name": "Django.nV",
@@ -141,7 +156,10 @@
       "truth": "connection.execute_wrapper 采集每条 SQL",
       "setup": "WSL 内 pip 安装依赖并运行 manage.py runserver，建议端口 18085",
       "docs": "https://github.com/nVisium/django.nV",
-      "notes": "补齐 Python 生态；默认 SQLite，可切 PostgreSQL"
+      "notes": "补齐 Python 生态；默认 SQLite，可切 PostgreSQL",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "vulnado": {
       "name": "OWASP Vulnado",
@@ -164,7 +182,10 @@
       "truth": "PostgreSQL log_statement=all + application_name 关联请求",
       "setup": "labs-docker.sh vulnado start；由统一入口管理专属应用、PostgreSQL 与本机入口代理",
       "docs": "https://github.com/OWASP/vulnado",
-      "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），补齐 PostgreSQL 方言"
+      "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），补齐 PostgreSQL 方言",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "webgoat": {
       "name": "OWASP WebGoat",
@@ -186,7 +207,10 @@
       "truth": "应用层埋点或 HSQLDB 日志",
       "setup": "需要 JDK，运行 webgoat-server jar，建议端口 18087",
       "docs": "https://github.com/WebGoat/WebGoat",
-      "notes": "HSQLDB 方言与 MySQL 不同；需要 JDK 与应用层真值埋点"
+      "notes": "HSQLDB 方言与 MySQL 不同；需要 JDK 与应用层真值埋点",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "vulnerableapp": {
       "name": "OWASP VulnerableApp (SasanLabs)",
@@ -208,7 +232,10 @@
       "truth": "应用层埋点",
       "setup": "需要 JDK，运行 jar，建议端口 18088",
       "docs": "https://github.com/SasanLabs/VulnerableApp",
-      "notes": "H2 内嵌库，用于补充方言与场景多样性"
+      "notes": "H2 内嵌库，用于补充方言与场景多样性",
+      "attack_types": [
+        "sqli"
+      ]
     },
     "nodegoat": {
       "name": "OWASP NodeGoat",
@@ -230,7 +257,10 @@
       "truth": "MongoDB profiler setProfilingLevel(2)",
       "setup": "需要 MongoDB，建议端口 18089",
       "docs": "https://github.com/OWASP/NodeGoat",
-      "notes": "超出 SQLi 范围，用于扩展 NoSQL 注入检测维度"
+      "notes": "超出 SQLi 范围，用于扩展 NoSQL 注入检测维度",
+      "attack_types": [
+        "sqli"
+      ]
     }
   }
 }

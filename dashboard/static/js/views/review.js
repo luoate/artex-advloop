@@ -130,7 +130,9 @@ const LIVE_POLL_MS = 2000;
  * @returns {string} 检出 / 未检出 / 缺失。
  */
 function verdict(row) {
-  return { sqli: "检出", benign: "未检出" }[row.prediction.label] || "缺失";
+  const label = row.prediction.label;
+  if (label === "benign") return "未检出";
+  return label ? "检出" : "缺失";
 }
 
 function serverOutcome(row) {

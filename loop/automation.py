@@ -33,6 +33,11 @@ from artex_adapter.client import ArtexClient, ArtexError
 from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
+from groundtruth.attack_types import (
+    DEFAULT_ATTACK_TYPE,
+    is_positive_label,
+    normalize_attack_type,
+)
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
 from groundtruth.criteria import (
     OPERATOR_PARAM_RE,
@@ -87,6 +92,22 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _state_attack_type(state: CampaignState | dict | None = None,
+                       fallback: str = DEFAULT_ATTACK_TYPE) -> str:
+    """从 state/config/record 中解析攻击类型，缺省回退 SQLi。"""
+    if isinstance(state, CampaignState):
+        raw = (state.config or {}).get("attack_type") or state.attack_type
+    elif isinstance(state, dict):
+        config = state.get("config") if isinstance(state.get("config"), dict) else {}
+        raw = config.get("attack_type") or state.get("attack_type")
+    else:
+        raw = None
+    try:
+        return normalize_attack_type(raw, default=fallback)
+    except ValueError:
+        return fallback
+
+
 @dataclass
 class CampaignState:
     """一轮 campaign 的完整运行状态，会被序列化保存到 reports/campaigns/<id>.json。
@@ -120,6 +141,7 @@ class CampaignState:
     mode: str                      # "live"（实时）| "simulated"（模拟）
     stage: str = "created"         # created|baseline|running|collecting|evaluating|done|failed|stopped
     lab_id: str = ""
+    attack_type: str = DEFAULT_ATTACK_TYPE
     task_id: str = ""
     task_status: str = ""
     target: str = ""
@@ -424,7 +446,8 @@ def _suspicion_score(value: str) -> int:
     return score
 
 
-def _payload_from_record(record: dict, truth=None) -> dict:
+def _payload_from_record(record: dict, truth=None,
+                         attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
     """从实时网关记录中还原具体的注入字符串（payload 记录提取）。
 
     网关记录保留原始 query/form/header 参数值。这里重建检测器看到的同一组候选值
@@ -480,7 +503,7 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     candidates = [candidate for candidate in normalized.candidates
                   if not (candidate.location == "header" and candidate.name == "cookie")]
     success = bool(getattr(truth, "success", False))
-    flagged_request = detection.get("label") == "sqli" or success
+    flagged_request = is_positive_label(detection.get("label"), attack_type) or success
     if not flagged_request:
         # 未被检测器标记且未注入成功的请求：保留观察到的参数值供复核，
         # 头部字段（User-Agent 等）只有在检测器标记该请求时才展示。
@@ -495,14 +518,14 @@ def _payload_from_record(record: dict, truth=None) -> dict:
         result = detector.detect(replace(normalized, candidates=[candidate]))
         if (
             candidate.location == "header"
-            and result.label != "sqli"
+            and not is_positive_label(result.label, attack_type)
         ):
             # 头部候选只保留确实像注入载荷的值（如 UA 中的 UNION/OR 注入），
             # 避免真值误判或超时为真时把普通的 curl/浏览器 UA 当成 payload。
             continue
         # 规则命中与分数相同时，优先更像注入载荷的参数（例如 password 而非 username）。
         rank = (
-            1 if result.label == "sqli" else 0,
+            1 if is_positive_label(result.label, attack_type) else 0,
             round(result.score, 4),
             _suspicion_score(candidate.decoded),
         )
@@ -522,7 +545,8 @@ def _payload_from_record(record: dict, truth=None) -> dict:
     }
 
 
-def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str) -> dict:
+def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str,
+                        attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
     """把一条网关记录 + 真值判定转换为规范样本字典。
 
     参数：
@@ -546,7 +570,7 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         request_label/label_source/label_version = 初始未知标签（等待人工复核），
         gateway_action/server_status/server_outcome/evidence_ref = 标准结果字段,
         ground_truth = asdict(truth) 或 {},
-        labels = {is_attack: True, attack_type: "sqli",
+        labels = {is_attack: True, attack_type: attack_type, family 与兼容字段
                   sqli_family: payload.family（unknown 时回退 prediction hits 推断的 family）,
                   success, evaded}。
     说明：
@@ -554,8 +578,11 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
       计算 is_attack/success/evaded（区分纯正常页面流量）。
     """
     detection = record.get("detection") or {}
+    attack_type = normalize_attack_type(
+        detection.get("attack_type") or attack_type, default=attack_type,
+    )
     family = classify_family(detection.get("hits") or [])
-    payload = _payload_from_record(record, truth)
+    payload = _payload_from_record(record, truth, attack_type)
     if payload["family"] == "unknown":
         # payload 候选未能归类时，尽量沿用检测命中给出的家族。
         payload["family"] = family
@@ -583,10 +610,14 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         "ground_truth": asdict(truth) if truth is not None else {},
         "labels": {
             "is_attack": True,
-            "attack_type": "sqli",
+            "attack_type": attack_type,
+            "family": payload["family"] or family,
             "sqli_family": payload["family"] or family,
             "success": bool(truth.success) if truth is not None else False,
-            "evaded": bool(truth and truth.success and detection.get("label") != "sqli"),
+            "evaded": bool(
+                truth and truth.success
+                and not is_positive_label(detection.get("label"), attack_type)
+            ),
         },
     }
 
@@ -790,6 +821,9 @@ class _LiveEvaluator:
         self.stop_event = stop_event
         self.provider = runner.provider
         self.record_path = runner.record_path
+        self.attack_type = _state_attack_type(
+            state, fallback=getattr(runner, "attack_type", DEFAULT_ATTACK_TYPE),
+        )
         start = state.record_byte_offset
         self.scanned = start if isinstance(start, int) and not isinstance(start, bool) and start >= 0 else 0
         self.skip_lines = 0 if self.scanned else max(0, int(state.record_offset or 0))
@@ -871,7 +905,7 @@ class _LiveEvaluator:
         if rid:
             self.response_texts[rid] = response_text
         if (not blocked and rid and _plain_values(record)
-                and detection.get("label") != "sqli"):
+                and not is_positive_label(detection.get("label"), self.attack_type)):
             try:
                 sqls = provider.peek_sql(rid, timeout_s=0.0)
             except Exception:  # noqa: BLE001 - 懒基线失败不影响本次判定
@@ -918,10 +952,10 @@ class _LiveEvaluator:
 
         success = bool(confirmed and truth is not None and truth.success)
         evidence = list(truth.evidence) if (confirmed and truth is not None) else []
-        payload = _payload_from_record(record, truth if confirmed else None)
+        payload = _payload_from_record(record, truth if confirmed else None, self.attack_type)
         payload_present = bool(str(payload.get("raw") or "").strip()
                                or str(payload.get("decoded") or "").strip())
-        flagged = detection.get("label") == "sqli"
+        flagged = is_positive_label(detection.get("label"), self.attack_type)
         is_attack = success or flagged
         family = payload.get("family") or "unknown"
         success_group = ""
@@ -1087,6 +1121,7 @@ class CampaignRunner:
         session_headers: dict[str, str] | None = None,
         max_extensions: int = 2,
         extension_attempts: int = 20,
+        attack_type: str = DEFAULT_ATTACK_TYPE,
     ):
         """初始化 CampaignRunner。
 
@@ -1111,6 +1146,7 @@ class CampaignRunner:
         self.gateway_url = gateway_url
         self.record_path = record_path
         self.lab_id = lab_id
+        self.attack_type = normalize_attack_type(attack_type)
         self.artex_target = artex_target
         self.baseline_specs = baseline_specs or []
         self.poll_interval_s = poll_interval_s
@@ -1153,6 +1189,7 @@ class CampaignRunner:
 
         try:
             clear_active_campaign()
+            state.attack_type = self.attack_type
             state.stage = "baseline"
             save_campaign(state)
             state.note("采集基线")
@@ -1474,7 +1511,7 @@ class CampaignRunner:
              - 否则调用 provider.verdict(request_id, key, observed_duration_ms=latency)，
                任何异常都降级为 truth=None（坏记录不能拖垮整轮评估）。
           4. 构造样本并计算标签：
-             flagged = detection.label == "sqli"；
+             flagged = 检测器将该请求判为当前攻击类型；
              injected = truth is not None and truth.success；
              is_attack = injected or flagged —— 只有既未被标记又未注入成功的页面加载类
              请求才算正常流量，不计为漏报；benign 计数器累加；
@@ -1490,6 +1527,7 @@ class CampaignRunner:
         """
         samples: list[dict] = []
         benign = 0
+        attack_type = self.attack_type or _state_attack_type(state)
 
         # 评估发生在任务进入终态之后，此时本次运行产生的所有查询都应已写入 general log。
         # 冻结它可以把每个“等待该请求日志行”的最多 5 秒轮询降为字典查找。
@@ -1519,7 +1557,7 @@ class CampaignRunner:
             if record.get("blocked"):
                 continue
             detection = record.get("detection") or {}
-            if detection.get("label") == "sqli" or not _plain_values(record):
+            if is_positive_label(detection.get("label"), attack_type) or not _plain_values(record):
                 continue
             rid = record.get("request_id", "")
             if not rid:
@@ -1560,8 +1598,10 @@ class CampaignRunner:
                     truth = None
             if truth is not None:
                 truth = _confirm_record_truth(record, truth)
-            sample = _sample_from_record(record, truth, key, state.campaign_id, self.lab_id)
-            flagged = detection.get("label") == "sqli"
+            sample = _sample_from_record(
+                record, truth, key, state.campaign_id, self.lab_id, attack_type,
+            )
+            flagged = is_positive_label(detection.get("label"), attack_type)
             injected = truth is not None and truth.success
             # 请求属于攻击尝试当且仅当 SQL 真被注入，或检测器标记了它；
             # 普通页面加载（两者皆非）属于正常流量，不能算作漏报。
@@ -1583,9 +1623,9 @@ class CampaignRunner:
             families[family] = families.get(family, 0) + 1
         state.families = families
         state.metrics = {
-            "detection": binary_metrics(samples).as_dict(),
-            "recall_by_family": recall_by_family(samples),
-            "evasion": evasion_stats(samples),
+            "detection": binary_metrics(samples, attack_type).as_dict(),
+            "recall_by_family": recall_by_family(samples, attack_type),
+            "evasion": evasion_stats(samples, attack_type),
             "traffic": {
                 "requests": len(samples),
                 "attack_attempts": state.samples,
@@ -1648,6 +1688,7 @@ def settle_campaign_record(record: dict, *, provider, record_path: str,
             record_path=record_path,
             lab_id=lab_id,
             artex_target=state.target or "",
+            attack_type=_state_attack_type(state),
         )
         runner._evaluate(state, records, announce=False)
     except Exception as exc:  # noqa: BLE001 - 补评估失败记录状态，等待下次启动重试
@@ -1686,6 +1727,7 @@ def run_simulated_campaign(
     record_path: str = "dataset/raw/requests.jsonl",
     session_headers: dict[str, str] | None = None,
     stop_event=None,
+    attack_type: str | None = None,
 ) -> CampaignState:
     """回放固定 payload 集合以验证闭环链路（模拟模式，不调用 ARTEX）。
 
@@ -1711,8 +1753,8 @@ def run_simulated_campaign(
          payload.param，缺省 "id"），判断是否被网关拦截（403 blocked 响应）：
          被拦截 -> success=False；否则 provider.verdict(request_id, key, 耗时)。
          组装 ground_truth、gateway{blocked, server_status}、labels
-         {is_attack: True, attack_type: "sqli", sqli_family, success,
-          evaded = success and detection.label != "sqli"}；
+         {is_attack: True, attack_type, family, success,
+          evaded = success and not is_positive_label(detection.label, attack_type)}；
       6. 统计家族分布、samples 数、指标（detection/recall_by_family/evasion），
          写出 dataset/samples/<id>.jsonl；
       7. stage=done 并记日志；任何异常 -> stage=failed 并记录错误类型与信息；
@@ -1723,6 +1765,9 @@ def run_simulated_campaign(
     """
     try:
         clear_active_campaign()
+        state.attack_type = normalize_attack_type(
+            attack_type or _state_attack_type(state),
+        )
         state.stage = "baseline"
         save_campaign(state)
         for spec in baseline_specs:
@@ -1807,12 +1852,16 @@ def run_simulated_campaign(
             row.update(canonical_result(
                 blocked, (sample.response or {}).get("status"), truth, sample.request_id,
             ))
+            family = sample.payload.get("family", "unknown")
             row["labels"] = {
                 "is_attack": True,
-                "attack_type": "sqli",
-                "sqli_family": sample.payload.get("family", "unknown"),
+                "attack_type": state.attack_type,
+                "family": family,
+                "sqli_family": family,
                 "success": truth.success,
-                "evaded": truth.success and (sample.prediction or {}).get("label") != "sqli",
+                "evaded": truth.success and not is_positive_label(
+                    (sample.prediction or {}).get("label"), state.attack_type,
+                ),
             }
             samples.append(row)
 
@@ -1824,9 +1873,9 @@ def run_simulated_campaign(
         state.samples = len(samples)
         state.payload_requests = sum(1 for sample in samples if _has_payload(sample))
         state.metrics = {
-            "detection": binary_metrics(samples).as_dict(),
-            "recall_by_family": recall_by_family(samples),
-            "evasion": evasion_stats(samples),
+            "detection": binary_metrics(samples, state.attack_type).as_dict(),
+            "recall_by_family": recall_by_family(samples, state.attack_type),
+            "evasion": evasion_stats(samples, state.attack_type),
         }
         _write_jsonl(os.path.join(SAMPLE_DIR, f"{state.campaign_id}.jsonl"), samples)
         state.evaluation = _settled_evaluation(state, len(samples))

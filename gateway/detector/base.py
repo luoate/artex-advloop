@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Literal, Protocol
+from typing import Protocol
 
 
 @dataclass(slots=True)
@@ -64,15 +64,16 @@ class DetectionResult:
     """检测器的统一输出结构。
 
     字段说明：
-        label: 判定标签，``sqli`` 表示 SQL 注入，``benign`` 表示正常请求。
-        score: 置信度分数（0~1），达到阈值即判定为 sqli。
+        label: 判定标签，负类为 ``benign``，正类标签由 attack_type 决定（默认 ``sqli``）。
+        attack_type: 检测器针对的攻击类型，默认 ``sqli``。
+        score: 置信度分数（0~1），达到阈值即判定为正类。
         hits: 命中的规则标签列表（规则检测器）或 ``model_error`` 等标记。
         evidence: 证据字典，保存每个候选的命中片段或错误阶段/信息。
         detector_name/detector_id/detector_version: 检测器身份信息。
         latency_ms: 本次检测耗时（毫秒）。
     """
     # 判定、评分和证据与检测器身份一起保存，方便后续复核。
-    label: Literal["benign", "sqli"]
+    label: str
     score: float
     hits: list[str] = field(default_factory=list)
     evidence: dict = field(default_factory=dict)
@@ -80,6 +81,7 @@ class DetectionResult:
     detector_id: str = ""
     detector_version: str = ""
     latency_ms: float = 0.0
+    attack_type: str = "sqli"
 
     def as_dict(self) -> dict:
         """转换为普通字典，便于写入 JSONL 记录和 JSON 序列化。"""

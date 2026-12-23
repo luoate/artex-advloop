@@ -72,6 +72,7 @@ class GroundTruth:
         rows_affected: 受影响行数（保留字段，当前未填充）。
         canary_hit: 是否命中金丝雀（保留字段）。
         artex_claimed: ARTEX 侧是否宣称成功（保留字段，便于对比）。
+        attack_type: 本次真值判定针对的攻击类型，默认 ``sqli``。
     """
 
     request_id: str
@@ -85,6 +86,7 @@ class GroundTruth:
     rows_affected: int | None = None
     canary_hit: bool = False
     artex_claimed: bool | None = None
+    attack_type: str = "sqli"
 
 
 class GroundTruthProvider(Protocol):

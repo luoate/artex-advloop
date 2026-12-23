@@ -26,6 +26,7 @@ import httpx
 from artex_adapter.capture import extract_payloads, family_histogram, load_records
 from artex_adapter.replay import ReplayHarness, write_samples
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
+from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, normalize_attack_type
 from groundtruth.criteria import confirm_truth, payload_candidates_from_sample
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 
@@ -300,7 +301,8 @@ def canonical_result(blocked: bool, status, truth, request_id: str) -> dict:
         "evidence_ref": ref,
     }
 
-def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id: str) -> dict:
+def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id: str,
+                        attack_type: str | None = None) -> dict:
     """为样本文件回填真值判定及 is_attack/success/evaded 等标签（原地覆盖写）。
 
     参数：
@@ -320,9 +322,9 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
       3. 否则调用 provider.verdict(request_id, key, observed_duration_ms=响应耗时)
          获得真值；传入实际耗时用于时间盲注类判定；
       4. 写入 ground_truth（dataclass 转 dict）与 gateway.blocked/server_status；
-      5. labels 固定 is_attack=True、attack_type="sqli"、sqli_family 取
-         payload.family（缺省 unknown）、success=truth.success；
-         evaded = 注入成功且 detection.label != "sqli"。
+      5. labels 固定 is_attack=True、attack_type 取样本/参数指定类型（默认 sqli）、
+         family 与兼容字段 sqli_family 取 payload.family（缺省 unknown）、
+         success=truth.success；evaded = 注入成功且检测器未判为该攻击类型。
     """
     samples = _load_samples(samples_path)
     # 样本中保存着回放响应正文；交给 provider 后，error_based（以及 canary）判定才有输入。
@@ -338,16 +340,22 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         key = sample_key(sample, lab_id)
         response = sample.get("response") or {}
         blocked = _blocked_response(sample)
+        labels = sample.setdefault("labels", {})
+        kind = normalize_attack_type(
+            attack_type or labels.get("attack_type") or sample.get("attack_type")
+            or DEFAULT_ATTACK_TYPE,
+        )
         if blocked:
             # 被拦截的请求从未到达靶场，general log 不会出现对应行；
             # 直接视为未注入成功，不进入等待/轮询。
-            truth = GroundTruth(request_id=sample["request_id"], success=False)
+            truth = GroundTruth(request_id=sample["request_id"], success=False, attack_type=kind)
         else:
             latency = response.get("duration_ms")
             truth = provider.verdict(sample["request_id"], key=key, observed_duration_ms=latency)
             truth = confirm_truth(
                 truth, payload_candidates_from_sample(sample.get("payload") or {})
             )
+            truth.attack_type = kind
         sample["ground_truth"] = asdict(truth)
         sample["request_label"] = "unknown"
         sample["label_source"] = None
@@ -355,15 +363,16 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         sample.update(canonical_result(
             blocked, response.get("status"), truth, sample.get("request_id") or "",
         ))
-        sample.setdefault("labels", {})
-        sample["labels"]["is_attack"] = True
-        sample["labels"]["attack_type"] = "sqli"
-        sample["labels"]["sqli_family"] = sample["payload"].get("family", "unknown")
-        sample["labels"]["success"] = truth.success
-        # 逃逸：真值确认注入成功，但检测器标签不是 sqli（漏检）。
-        sample["labels"]["evaded"] = truth.success and (
-            sample.get("prediction") or {}
-        ).get("label") != "sqli"
+        family = sample["payload"].get("family", "unknown")
+        labels["is_attack"] = True
+        labels["attack_type"] = kind
+        labels["family"] = family
+        labels["sqli_family"] = family
+        labels["success"] = truth.success
+        # 逃逸：真值确认攻击成功，但检测器未判为该攻击类型（漏检）。
+        labels["evaded"] = truth.success and not is_positive_label(
+            (sample.get("prediction") or {}).get("label"), kind,
+        )
     _write_samples(samples_path, samples)
     return {"samples": len(samples)}
 

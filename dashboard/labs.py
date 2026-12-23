@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -92,6 +93,7 @@ class LabSpec:
     setup: str = ""
     docs: str = ""
     priority: int | None = None
+    attack_types: tuple[str, ...] = ()
 
 
 def _wsl_script(script: str) -> list[str]:
@@ -149,9 +151,11 @@ def _spec_from_entry(lab_id: str, raw: dict) -> LabSpec:
     - ``entry_url`` 依次回退 entry_url → health_url → upstream；
     - ``status`` 未填写时：有 start_cmd 视为 integrated，否则 candidate；
     - ``scenarios`` 只保留字符串元素并转成 tuple；
-    - ``gateway_port`` 与 ``priority`` 必须为严格 int，否则 None。
+    - ``gateway_port`` 与 ``priority`` 必须为严格 int，否则 None；
+    - ``attack_types`` 只保留字符串元素并转成 tuple。
     """
     scenarios = raw.get("scenarios") or []
+    attack_types = raw.get("attack_types") or []
     port = raw.get("gateway_port")
     return LabSpec(
         lab_id=lab_id,
@@ -174,7 +178,56 @@ def _spec_from_entry(lab_id: str, raw: dict) -> LabSpec:
         setup=str(raw.get("setup") or ""),
         docs=str(raw.get("docs") or ""),
         priority=raw.get("priority") if type(raw.get("priority")) is int else None,
+        attack_types=tuple(str(item) for item in attack_types if isinstance(item, str)),
     )
+
+
+def _labs_root(root: str | Path | None = None) -> Path:
+    """返回 labs 目录；测试或调用方可通过 root 指定仓库根目录。"""
+    return Path(root) / "labs" if root is not None else LABS_ROOT
+
+
+def load_manifest(lab_id: str, root: str | Path | None = None) -> dict:
+    """读取单个靶场的 ``labs/<lab_id>/profile.json`` 清单；缺失或非法返回空字典。"""
+    if not isinstance(lab_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", lab_id):
+        return {}
+    path = _labs_root(root) / lab_id / "profile.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("lab_id") not in (None, lab_id):
+        return {}
+    attack_types = data.get("attack_types")
+    if not isinstance(attack_types, dict):
+        return {}
+    return data
+
+
+def load_manifests(root: str | Path | None = None) -> dict[str, dict]:
+    """加载所有靶场的 profile.json 清单，返回 ``{lab_id: manifest}``。"""
+    base = _labs_root(root)
+    manifests: dict[str, dict] = {}
+    try:
+        children = sorted(base.iterdir())
+    except OSError:
+        return manifests
+    for child in children:
+        if not child.is_dir():
+            continue
+        manifest = load_manifest(child.name, root=root)
+        if manifest:
+            manifests[child.name] = manifest
+    return manifests
+
+
+def lab_attack_types(lab_id: str, root: str | Path | None = None) -> dict[str, dict]:
+    """返回靶场清单中声明的攻击类型配置映射；无清单时返回空字典。"""
+    manifest = load_manifest(lab_id, root=root)
+    attack_types = manifest.get("attack_types")
+    return attack_types if isinstance(attack_types, dict) else {}
 
 
 def reload() -> None:
@@ -318,6 +371,7 @@ def list_catalog(*, force: bool = False) -> list[dict]:
             "framework": spec.framework,
             "database": spec.database,
             "scenarios": list(spec.scenarios),
+            "attack_types": list(spec.attack_types),
             "gateway_port": spec.gateway_port,
             "upstream": spec.upstream,
             "truth": spec.truth,

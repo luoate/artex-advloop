@@ -209,6 +209,7 @@ class HttpV1Adapter(ModelAdapter):
             "health": _health_summary(health_payload),
             "inference": {
                 "label": "sqli" if score >= threshold else "benign",
+                "attack_type": "sqli",
                 "score": score,
                 "model_version": version,
                 "latency_ms": latency_ms,

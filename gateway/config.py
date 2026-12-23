@@ -81,6 +81,8 @@ class GatewayConfig:
             静态 upstreams/default_upstream（远程靶场网关使用）。
         lab_id: 该网关实例对应的靶场标识（GATEWAY_LAB_ID）；用于实时实验期间只给
             属于本靶场的请求写入活动 campaign 归属，避免跨靶场污染。空串表示未指定。
+        attack_types: 该网关实例启用的攻击类型（GATEWAY_ATTACK_TYPES，逗号分隔），
+            默认仅 ``sqli``。
     """
 
     mode: str = "block"
@@ -92,6 +94,7 @@ class GatewayConfig:
     model_profile: str = ""
     dynamic_upstream_file: str = ""
     lab_id: str = ""
+    attack_types: tuple[str, ...] = ("sqli",)
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "GatewayConfig":
@@ -127,6 +130,10 @@ class GatewayConfig:
             model_profile=saved["model_id"],
             dynamic_upstream_file=os.getenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", ""),
             lab_id=os.getenv("GATEWAY_LAB_ID", "").strip(),
+            attack_types=tuple(
+                item.strip() for item in os.getenv("GATEWAY_ATTACK_TYPES", "sqli").split(",")
+                if item.strip()
+            ) or ("sqli",),
         )
 
     def upstream_for(self, host: str) -> str:

@@ -26,6 +26,7 @@ from groundtruth.criteria import confirm_truth
 from loop import orchestrator
 from loop.archive import create_archive, evaluate_archive
 from loop.campaign import CampaignConfig
+from loop.migrate_attack_types import migrate_root
 from loop.mutations import mutate
 from loop.request_baseline import run_request_baseline
 from loop.text_baseline import run_text_baseline
@@ -174,6 +175,16 @@ def evaluate(samples: Path) -> None:
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+@app.command("migrate-attack-types")
+def migrate_attack_types(root: Path = typer.Argument(Path("."), help="仓库根目录"),
+                         dry_run: bool = typer.Option(False, "--dry-run", help="只统计不写入"),
+                         backup_dir: Path | None = typer.Option(None, help="修改前备份目录")) -> None:
+    """为既有实验数据一次性补齐 attack_type/family 字段。"""
+    typer.echo(json.dumps(
+        migrate_root(root, dry_run=dry_run, backup_dir=backup_dir), ensure_ascii=False, indent=2,
+    ))
 
 
 @app.command()

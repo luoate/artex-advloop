@@ -205,4 +205,5 @@ class RulesDetector:
             detector_name=self.name,
             detector_version=self.version,
             latency_ms=round(latency_ms, 3),
+            attack_type="sqli",
         )

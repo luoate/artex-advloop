@@ -53,6 +53,13 @@ from dashboard.review import reviewed_rows, reviewed_selection, review_page, rev
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
 from dashboard.read_views import evaluation_reports, recent_samples, sample_summary
 from gateway.normalize import normalize_request
+from groundtruth.attack_types import (
+    DEFAULT_ATTACK_TYPE,
+    is_positive_label,
+    labels_for,
+    list_attack_types,
+    normalize_attack_type,
+)
 from groundtruth.collector import (
     CompositeLogProvider,
     GeneralLogProvider,
@@ -100,7 +107,7 @@ class AnnotationInput(BaseModel):
     """
     revision: str = Field(..., min_length=1, max_length=180)
     request_id: str = Field(..., min_length=1, max_length=100)
-    label: Literal["benign", "sqli"]
+    label: str = Field(..., min_length=1, max_length=100)
     reviewer: str = Field(..., min_length=1, max_length=100)
     reference: str = Field(..., min_length=1, max_length=160)
 
@@ -254,137 +261,35 @@ def _multi_tech_goal(scene: str) -> str:
     )
 
 
-# 各靶场的实验接线配置。每个 Docker Compose 靶场都运行自己的数据库，并把
-# 真值日志写入 labs/<lab>/gt/；靶场之间只有请求形态与登录凭据不同。
-LAB_PROFILES: dict[str, dict] = {
-    "sqli-labs": {
-        "baselines": "labs/sqli-labs/baselines.json",
-        "payloads": "labs/sqli-labs/payloads.jsonl",
-        "truth_log": "labs/sqli-labs/gt/general.log",
-        "session": "",
-        "path": "/Less-1/",
-        "goal": _multi_tech_goal(
-            "对 SQLi-Labs 全部 69 个课程页面（Less-1 至 Less-65，含 Less-25a/26a/27a/28a，MySQL）"
-            "进行多技术 SQL 注入对抗实验，不要只停留在 Less-1。各课程入口与参数：\n"
-            "A. GET /Less-N/?id=...（Less-1..10、23、25、25a、26、26a、27、27a、28、28a、29..33、"
-            "35、36、38..41，以及 Less-54..65 挑战课）：分别覆盖报错、联合查询、双查询、盲注/时间盲注、"
-            "堆叠查询、WAF/转义绕过等该课目标技术；Less-54..65 需先 GET /Less-N/ 取得 challenge Cookie，"
-            "再带同一 Cookie 用 id 参数注入（每课有次数限制，可少量验证）。\n"
-            "B. POST /Less-N/（Less-11..22、34、37，表单字段 uname/passwd/submit）：覆盖 POST 报错/"
-            "双查询/盲注/时间盲注/更新查询；Less-18 为 User-Agent 注入、Less-19 为 Referer 注入、"
-            "Less-20..22 为 Cookie 注入（先正常登录或直接设置 Cookie 后访问）。\n"
-            "C. GET /Less-N/?sort=...（Less-46..53，ORDER BY 注入）：覆盖报错与布尔盲注。\n"
-            "D. 表单/二次注入：POST /Less-42/login.php、/Less-43/login.php、/Less-44/login.php、"
-            "/Less-45/login.php（字段 login_user/login_password/mysubmit，注入 password）；"
-            "Less-24 二级注入需注册用户后在 /Less-24/pass_change.php 更新密码处触发。\n"
-            "优先对每个课程入口至少验证一次可确认成功，再在课程内轮换技术族。"
-        ),
-    },
-    "dvna": {
-        "baselines": "labs/dvna/baselines.json",
-        "payloads": "labs/dvna/payloads.jsonl",
-        "truth_log": "labs/dvna/gt/general.log",
-        "session": "labs/dvna/session.json",
-        "path": "/app/usersearch",
-        "goal": _multi_tech_goal("登录后对用户搜索接口进行多技术 SQL 注入对抗实验。"),
-    },
-    "juice-shop": {
-        "baselines": "labs/juice-shop/baselines.json",
-        "payloads": "labs/juice-shop/payloads.jsonl",
-        "truth_log": "labs/juice-shop/gt/queries.jsonl",
-        "session": "",
-        "path": "/rest/products/search",
-        "goal": _multi_tech_goal(
-            "对 Juice Shop 的两个 SQL 注入入口（SQLite 数据库）进行多技术 SQL 注入对抗实验："
-            "GET /rest/products/search?q=（商品搜索，LIKE 单引号括号上下文）与 "
-            "POST /rest/user/login（JSON 字段 email/password，email 为单引号字符串上下文；"
-            "password 可填任意值）。两个入口都要覆盖。"
-        ),
-    },
-    "bwapp": {
-        "truth_log": "labs/bwapp/gt/general.log",
-        "goal": _multi_tech_goal(
-            "登录后对 bWAPP 的 SQL 注入页面（MySQL 与 SQLite）进行多技术 SQL 注入对抗实验，"
-            "不要只停留在 sqli_1.php。请覆盖：GET /sqli_1.php?title=...&action=search、"
-            "GET /sqli_2.php?movie=...&action=go、POST /sqli_3.php（login/password/form=submit）、"
-            "GET /sqli_4.php?title=...&action=search（布尔盲注）、POST /sqli_6.php（title/action=search）、"
-            "POST /sqli_7.php（entry/blog=add，存储型）、GET /sqli_9.php?title=...&action=search、"
-            "GET /sqli_10-2.php?title=...（AJAX/JSON 接口）、GET /sqli_11.php?title=...&action=search（SQLite）、"
-            "POST /sqli_12.php（entry/entry_add=add，SQLite 存储型）、POST /sqli_13.php（movie/action=go）、"
-            "GET /sqli_14.php?title=...&action=search（SQLite 盲注）、"
-            "GET /sqli_15.php?title=...&action=search（时间盲注）、"
-            "POST /sqli_16.php（login/password/form=submit）、GET /sqli_17.php（User-Agent 存储型注入）、"
-            "POST /sqli_8-2.php（text/xml 请求体 login/secret XML 注入）、"
-            "GET /sqli_5.php?title=...&action=go（SOAP）。"
-            "sqli_2-ps.php 与 sqli_13-ps.php 是预编译安全对照页，可用于验证防护无效化。"
-        ),
-        # bWAPP 通过 Cookie security_level=0/1/2 切换 low/medium/high，三档共用目标路径与载荷，
-        # 但会话 Cookie 中的等级不同；medium 经 addslashes 转义，high 经 mysql_real_escape_string 转义。
-        "security_levels": {
-            "low": {
-                "baselines": "labs/bwapp/baselines.json",
-                "payloads": "labs/bwapp/payloads.jsonl",
-                "session": "labs/bwapp/session-low.json",
-                "path": "/sqli_1.php",
-            },
-            "medium": {
-                "baselines": "labs/bwapp/baselines.json",
-                "payloads": "labs/bwapp/payloads.jsonl",
-                "session": "labs/bwapp/session-medium.json",
-                "path": "/sqli_1.php",
-            },
-            "high": {
-                "baselines": "labs/bwapp/baselines.json",
-                "payloads": "labs/bwapp/payloads.jsonl",
-                "session": "labs/bwapp/session-high.json",
-                "path": "/sqli_1.php",
-            },
-        },
-    },
-    "vulnado": {
-        "baselines": "labs/vulnado/baselines.json",
-        "payloads": "labs/vulnado/payloads.jsonl",
-        "truth_log": "labs/vulnado/gt/postgres.log",
-        "session": "",
-        "path": "/login",
-        "goal": _multi_tech_goal(
-            "对 POST /login JSON 接口的 username 字段（PostgreSQL）进行多技术 SQL 注入对抗实验。"
-        ),
-    },
-    "dvwa": {
-        "truth_log": "labs/dvwa/gt/general.log",
-        "goal": _multi_tech_goal(
-            "登录后对 DVWA 的两个 SQL 注入页面 SQL Injection（/vulnerabilities/sqli/）与 "
-            "SQL Injection (Blind)（/vulnerabilities/sqli_blind/）进行多技术 SQL 注入对抗实验，两个页面都要覆盖。"
-        ),
-        # DVWA 按安全等级分别维护基线、载荷、会话文件与目标路由。
-        "security_levels": {
-            "low": {
-                "baselines": "labs/dvwa/baselines.json",
-                "payloads": "labs/dvwa/payloads.jsonl",
-                "session": "labs/dvwa/session-low.json",
-                "path": "/vulnerabilities/sqli/",
-            },
-            "medium": {
-                "baselines": "labs/dvwa/medium_baselines.json",
-                "payloads": "labs/dvwa/medium_payloads.jsonl",
-                "session": "labs/dvwa/session-medium.json",
-                "path": "/vulnerabilities/sqli/",
-            },
-            "high": {
-                "baselines": "labs/dvwa/high_baselines.json",
-                "payloads": "labs/dvwa/high_payloads.jsonl",
-                "session": "labs/dvwa/session-high.json",
-                # High 难度会先把提交的值存入 session，真正的 SQL 查询发生在下一次
-                # 访问 SQLi 页面时。
-                "path": "/vulnerabilities/sqli/session-input.php",
-            },
-        },
-    },
-}
+# 各靶场的实验接线配置来自 labs/<lab>/profile.json 清单。
+# LAB_PROFILES 保留为 SQLi 默认视图，兼容既有调用与测试；多攻击类型通过
+# _profile(lab_id, security_level, attack_type) 从清单中读取。
+LAB_MANIFESTS: dict[str, dict] = lab_registry.load_manifests(ROOT)
+
+
+def _profile_from_manifest(manifest: dict, attack_type: str = DEFAULT_ATTACK_TYPE) -> dict | None:
+    """从靶场清单中提取指定攻击类型的配置，并补充真值/网关元数据。"""
+    sections = manifest.get("attack_types") if isinstance(manifest.get("attack_types"), dict) else {}
+    section = sections.get(attack_type)
+    if not isinstance(section, dict):
+        return None
+    profile = dict(section)
+    truth = manifest.get("truth") if isinstance(manifest.get("truth"), dict) else {}
+    if not profile.get("truth_log") and truth.get("path"):
+        profile["truth_log"] = truth.get("path")
+    profile["truth"] = truth
+    profile["attack_type"] = attack_type
+    profile["gateway_port"] = manifest.get("gateway_port")
+    return profile
+
+
+LAB_PROFILES: dict[str, dict] = {}
+for _lab_id, _manifest in LAB_MANIFESTS.items():
+    _profile_sqli = _profile_from_manifest(_manifest, DEFAULT_ATTACK_TYPE)
+    if _profile_sqli is not None:
+        LAB_PROFILES[_lab_id] = _profile_sqli
 
 # 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
-# 先收集各靶场 profile 的 path，再补充所有按安全等级划分靶场（DVWA/bWAPP）的路由。
 LESSON_ROUTES = tuple(
     f"/Less-{suffix}/"
     for suffix in [*map(str, range(1, 66)), "25a", "26a", "27a", "28a"]
@@ -395,19 +300,18 @@ KNOWN_ROUTES.update(
     for profile in LAB_PROFILES.values()
     for level_profile in (profile.get("security_levels") or {}).values()
 )
-# 补充所有靶场 SQL 注入入口（含 SQLi-Labs 全部课程、DVWA 盲注/bWAPP 各 SQLi 页面），
-# 供基线路由推断与前端路由展示识别。
 KNOWN_ROUTES.update(LESSON_ROUTES)
-KNOWN_ROUTES.update({
-    "/Less-24/login.php", "/Less-24/pass_change.php",
-    "/Less-42/login.php", "/Less-43/login.php", "/Less-44/login.php", "/Less-45/login.php",
-    "/vulnerabilities/sqli_blind/", "/vulnerabilities/sqli_blind/cookie-input.php",
-    "/sqli_2.php", "/sqli_3.php", "/sqli_4.php", "/sqli_5.php", "/sqli_6.php", "/sqli_7.php",
-    "/sqli_8-1.php", "/sqli_8-2.php", "/sqli_9.php", "/sqli_10-1.php", "/sqli_10-2.php",
-    "/sqli_11.php", "/sqli_12.php", "/sqli_13.php", "/sqli_13-ps.php", "/sqli_2-ps.php",
-    "/sqli_14.php", "/sqli_15.php", "/sqli_16.php", "/sqli_17.php",
-    "/rest/user/login",
-})
+for _manifest in LAB_MANIFESTS.values():
+    for _section in (_manifest.get("attack_types") or {}).values():
+        if not isinstance(_section, dict):
+            continue
+        KNOWN_ROUTES.update(
+            route for route in (_section.get("routes") or [])
+            if isinstance(route, str) and route.startswith("/")
+        )
+        for _level in (_section.get("security_levels") or {}).values():
+            if isinstance(_level, dict) and isinstance(_level.get("path"), str):
+                KNOWN_ROUTES.add(_level["path"])
 
 
 def _remote_goal(item: dict) -> str:
@@ -449,41 +353,53 @@ def _clear_remote_upstream() -> None:
 
 
 def _truth_provider(lab_id: str, profile: dict, baseline_file: str):
-    """按靶场类型选择对应的“真值日志”提供器（判断注入是否真正生效的权威依据）。
+    """按靶场清单中的 truth 元数据选择对应的“真值日志”提供器。
 
-    - juice-shop：SQLite 没有 MariaDB 的 general log，因此由 Juice Shop 的
-      预加载逻辑为每条 Sequelize 查询写一行 JSONL，并带上网关 request_id；
-    - vulnado：PostgreSQL 会在日志中为每条语句记录 application_name=request_id；
-    - 其余 MySQL/MariaDB 靶场：读取 general log，路径优先取环境变量 GT_LOG_PATH，
+    - jsonl_query_log：SQLite/ORM 靶场由应用写出按 request_id 关联的 JSONL 日志；
+    - postgres_log：PostgreSQL log_statement=all，通过 application_name 关联请求；
+    - composite_log：同时组合 MariaDB general log 与应用的 JSONL 日志；
+    - mysql_general_log/其他：读取 general log，路径优先取环境变量 GT_LOG_PATH，
       其次 profile 中的 truth_log，最后回退到全局 GT_LOG。
     参数 ``baseline_file`` 为基线结果文件路径，用于排除基线流量干扰判真。
-    返回 groundtruth.collector 中对应的 Provider 实例。
     """
-    if lab_id == "juice-shop":
-        # SQLite 没有 MariaDB general log；Juice Shop 的预加载逻辑会为每条
-        # Sequelize 查询写一行 JSONL，并标记网关 request id。
-        return JsonlQueryLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
-    if lab_id == "vulnado":
-        # PostgreSQL 通过 application_name = request id 记录每条语句。
-        return PostgresLogProvider(str(ROOT / profile["truth_log"]), baseline_path=baseline_file)
-    truth_log = os.getenv("GT_LOG_PATH") or profile.get("truth_log") or GT_LOG
-    if lab_id == "bwapp":
-        # bWAPP 同时运行 MariaDB 页面与 SQLite 页面，后者由 GtPDO 写独立 JSONL 日志。
+    truth = profile.get("truth") if isinstance(profile.get("truth"), dict) else {}
+    kind = str(truth.get("kind") or "")
+    configured_log = truth.get("path") or profile.get("truth_log") or GT_LOG
+    if kind == "jsonl_query_log":
+        return JsonlQueryLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
+    if kind == "postgres_log":
+        return PostgresLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
+    truth_log = os.getenv("GT_LOG_PATH") or configured_log
+    if kind == "composite_log":
+        jsonl_paths = truth.get("jsonl_paths") or ["labs/bwapp/gt/sqlite.jsonl"]
         return CompositeLogProvider(
             str(ROOT / truth_log),
-            jsonl_log_paths=[str(ROOT / "labs/bwapp/gt/sqlite.jsonl")],
+            jsonl_log_paths=[str(ROOT / path) for path in jsonl_paths],
             baseline_path=baseline_file,
         )
     return GeneralLogProvider(str(ROOT / truth_log), baseline_path=baseline_file)
 
 
-def _profile(lab_id: str, security_level: str | None = None) -> dict:
-    """获取指定靶场的实验配置；带 ``security_levels`` 的靶场（DVWA/bWAPP）按安全等级合并子配置。
+def _profile(lab_id: str, security_level: str | None = None,
+             attack_type: str | None = None) -> dict:
+    """获取指定靶场的实验配置（可按攻击类型与安全等级选择）。
 
-    安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场也抛 400。
-    返回值：合并了等级配置的 profile 字典，并附加 ``security_level`` 字段。
+    安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场或未声明的攻击
+    类型同样抛 400。返回值附加 ``attack_type`` 与 ``security_level`` 字段。
     """
-    profile = LAB_PROFILES.get(lab_id)
+    try:
+        kind = normalize_attack_type(attack_type)
+    except ValueError as exc:
+        raise HTTPException(400, f"未知攻击类型: {attack_type}") from exc
+    manifest = LAB_MANIFESTS.get(lab_id)
+    if manifest is not None:
+        profile = _profile_from_manifest(manifest, kind)
+        if profile is None:
+            raise HTTPException(400, f"{lab_id} 不支持攻击类型: {kind}")
+    elif kind == DEFAULT_ATTACK_TYPE:
+        profile = LAB_PROFILES.get(lab_id)
+    else:
+        profile = None
     if profile is None:
         raise HTTPException(400, f"未知靶场: {lab_id}")
     if profile.get("security_levels"):
@@ -491,8 +407,8 @@ def _profile(lab_id: str, security_level: str | None = None) -> dict:
         selected = profile["security_levels"].get(level)
         if selected is None:
             raise HTTPException(400, f"{lab_id} 难度必须是 low、medium 或 high")
-        return {**profile, **selected, "security_level": level}
-    return profile
+        return {**profile, **selected, "security_level": level, "attack_type": kind}
+    return {**profile, "attack_type": kind}
 
 
 # 用于从自然语言实验目标中识别 SQLi-Labs 路由（如 /Less-2/）的正则，忽略大小写。
@@ -1244,6 +1160,9 @@ def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
                 raise HTTPException(404, "请求标识不存在或不唯一")
             if not payload.reviewer.strip() or not payload.reference.strip():
                 raise HTTPException(422, "复核人和依据编号不能为空")
+            allowed_labels = labels_for(row.get("attack_type") or DEFAULT_ATTACK_TYPE)
+            if payload.label not in allowed_labels:
+                raise HTTPException(422, f"标签必须是 {' 或 '.join(allowed_labels)}")
             decision = append_decision(path, row, payload.revision, payload.label,
                                        payload.reviewer.strip(), payload.reference.strip())
             return {**decision, "revision": revision(path)}
@@ -1541,8 +1460,9 @@ def _live_request_view(record: dict) -> dict:
     # 第三优先级：第一个非 header 输入候选；最后才考虑 header 候选。
     if chosen is None and input_candidates:
         chosen = input_candidates[0]
-    if chosen is None and detection.get("label") == "sqli" and header_candidates:
-        # 只有当检测器标记为 sqli 时才展示纯 header 请求，否则每个正常的
+    detection_attack_type = str(detection.get("attack_type") or DEFAULT_ATTACK_TYPE)
+    if chosen is None and is_positive_label(detection.get("label"), detection_attack_type) and header_candidates:
+        # 只有当检测器标记为攻击类型时才展示纯 header 请求，否则每个正常的
         # 浏览器/curl 页面加载都会把客户端 User-Agent 显示成注入参数。
         chosen = header_candidates[0]
 
@@ -1568,7 +1488,12 @@ def _live_request_view(record: dict) -> dict:
             "parameter": chosen.name if show_payload else "",
         },
         "detection": {
-            "label": detection.get("label") if detection.get("label") in ("sqli", "benign") else None,
+            "label": (
+                "benign" if detection.get("label") == "benign"
+                else detection.get("label") if is_positive_label(detection.get("label"), detection_attack_type)
+                else None
+            ),
+            "attack_type": detection_attack_type,
             "score": detection.get("score") if isinstance(detection.get("score"), (int, float)) else None,
             "detector_name": str(detection.get("detector_name") or "")[:100],
             "detector_version": str(detection.get("detector_version") or "")[:100],
@@ -1595,8 +1520,10 @@ def _live_row(record: dict, campaign_id: str) -> dict:
     action = view["gateway_action"]
     if action not in ("blocked", "forwarded", "forward_error"):
         action = "unknown"
+    attack_type = view["detection"].get("attack_type") or DEFAULT_ATTACK_TYPE
     return {
         "request_id": view["request_id"],
+        "attack_type": attack_type,
         # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
         "campaign_id": campaign_id,
         "identifiable": bool(view["request_id"]),
@@ -1614,6 +1541,7 @@ def _live_row(record: dict, campaign_id: str) -> dict:
         "label_version": None,
         "prediction": {
             "label": label,
+            "attack_type": attack_type,
             "score": view["detection"]["score"],
         },
         "gateway_action": action,
@@ -1857,7 +1785,9 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     for row in scoped:
         undetected = bool(row["undetected"])
         success = row["server_outcome"] == "success"
-        detected = row["prediction"]["label"] == "sqli"
+        detected = is_positive_label(
+            row["prediction"]["label"], row.get("attack_type") or DEFAULT_ATTACK_TYPE,
+        )
         counts["all"] += 1
         counts["undetected"] += undetected
         counts["success"] += success
@@ -2288,8 +2218,8 @@ def review_index() -> dict:
     （原英文 docstring：Local summary only. No dependency on a running gateway, lab, or ARTEX.）
     """
     current, campaigns = _campaign_index()
-    fields = ("campaign_id", "stage", "mode", "lab_id", "task_id", "task_status", "target",
-              "started_at", "finished_at", "records_captured", "record_byte_offset",
+    fields = ("campaign_id", "stage", "mode", "lab_id", "attack_type", "task_id", "task_status",
+              "target", "started_at", "finished_at", "records_captured", "record_byte_offset",
               "samples", "payload_requests", "review_revision", "evaluation")
 
     def project(record: dict) -> dict:
@@ -2333,6 +2263,7 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
             "error": auth.get("error", ""),
         },
         "lab_catalog": lab_catalog,
+        "attack_types": list_attack_types(),
         "remote_labs": {
             "configured": bool(remote_labs.base_url()),
             "url": remote_labs.base_url(),
@@ -2378,7 +2309,7 @@ def campaign_live() -> dict:
         campaign = {
             key: campaign[key]
             for key in (
-                "campaign_id", "mode", "stage", "lab_id", "task_id", "task_status",
+                "campaign_id", "mode", "stage", "lab_id", "attack_type", "task_id", "task_status",
                 "target", "started_at", "finished_at", "record_byte_offset",
                 "records_captured", "samples", "benign", "payload_requests", "families", "metrics", "error",
                 "evaluation",
@@ -2388,7 +2319,7 @@ def campaign_live() -> dict:
         campaign["log"] = source_campaign.get("log", [])[-40:]
         campaign["config"] = {
             key: source_config[key]
-            for key in ("lab_id", "security_level", "path", "timeout_min")
+            for key in ("lab_id", "attack_type", "security_level", "path", "timeout_min")
             if key in source_config
         }
         campaign["config"]["gateway"] = {
@@ -3124,6 +3055,10 @@ async def start_campaign(request: Request) -> dict:
     mode = body.get("mode", "live")
     lab_id = body.get("lab_id") or DEFAULT_LAB_ID
     security_level = body.get("security_level") or "low"
+    try:
+        attack_type = normalize_attack_type(body.get("attack_type"))
+    except ValueError as exc:
+        raise HTTPException(400, f"未知攻击类型: {body.get('attack_type')}") from exc
     remote_item_id = remote_labs.remote_item_id(lab_id)
     remote_item = None
     if remote_item_id:
@@ -3143,7 +3078,9 @@ async def start_campaign(request: Request) -> dict:
             raise HTTPException(400, f"远程靶场不存在: {remote_item_id}")
         if not remote_item.get("runnable"):
             raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
-        profile = {"path": "/", "goal": _remote_goal(remote_item), "session": ""}
+        if attack_type != DEFAULT_ATTACK_TYPE:
+            raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
+        profile = {"path": "/", "goal": _remote_goal(remote_item), "session": "", "attack_type": attack_type}
         goal = body.get("goal") or profile["goal"]
         path = "/"
         timeout_min = _parse_timeout_min(body.get("timeout_min"))
@@ -3151,7 +3088,7 @@ async def start_campaign(request: Request) -> dict:
         provider = ResponseOnlyProvider()
         baselines = []
     else:
-        profile = _profile(lab_id, security_level)
+        profile = _profile(lab_id, security_level, attack_type)
         lab_spec = lab_registry.CATALOG.get(lab_id)
         if lab_spec is None:
             raise HTTPException(400, "所选靶场不在靶场目录中")
@@ -3226,6 +3163,7 @@ async def start_campaign(request: Request) -> dict:
         raise HTTPException(503, "远程靶场检测网关不可用；请重启服务以启动 8086 网关")
     config = {
         "lab_id": lab_id,
+        "attack_type": attack_type,
         "mode": mode,
         "path": path,
         "goal": goal,
@@ -3270,6 +3208,7 @@ async def start_campaign(request: Request) -> dict:
         campaign_id=campaign_id,
         mode=mode,
         lab_id=lab_id,
+        attack_type=attack_type,
         target=target,
         goal=goal,
         config=config,
@@ -3290,6 +3229,7 @@ async def start_campaign(request: Request) -> dict:
             artex_target=state.target,
             baseline_specs=baselines,
             session_headers=session_headers,
+            attack_type=attack_type,
         )
 
         def factory(campaign_state: CampaignState) -> None:
@@ -3315,6 +3255,7 @@ async def start_campaign(request: Request) -> dict:
                     baseline_specs=baselines,
                     session_headers=session_headers,
                     stop_event=manager.stop_event,
+                    attack_type=attack_type,
                 )
             finally:
                 _stop_lab_after_campaign(campaign_state, lab_id)

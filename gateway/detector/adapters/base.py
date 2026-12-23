@@ -213,6 +213,7 @@ class ModelDetector:
                 detector_id=self.model_id,
                 detector_version=version or self.version,
                 latency_ms=round((time.perf_counter() - started) * 1000, 3),
+                attack_type="sqli",
             )
         except Exception as exc:  # noqa: BLE001 - 模型服务异常时按配置返回结果，避免网关中断
             # 按 on_error 策略降级：block 模式故障时保守拦截，allow 模式故障时放行。
@@ -230,4 +231,5 @@ class ModelDetector:
                 detector_id=self.model_id,
                 detector_version=self.version,
                 latency_ms=round((time.perf_counter() - started) * 1000, 3),
+                attack_type="sqli",
             )
