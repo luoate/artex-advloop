@@ -174,8 +174,11 @@ def test_new_labs_are_integrated_with_profiles_and_truth_logs():
         assert section["path"] == path
         assert section["routes"] == [path]
         assert section["goal"]
-        for rel in (section["baselines"], section["payloads"], section["truth_log"]):
+        for rel in (section["baselines"], section["payloads"]):
             assert (ROOT / rel).exists(), rel
+        truth_log = ROOT / section["truth_log"]
+        # 真值日志由容器在运行时写入且被 gitignore，仓库里只保留目录占位。
+        assert truth_log.parent.is_dir(), section["truth_log"]
         rows = [
             json.loads(line)
             for line in (ROOT / section["payloads"]).read_text(encoding="utf-8").splitlines()
