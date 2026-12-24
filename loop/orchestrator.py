@@ -328,7 +328,7 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
          获得真值；传入实际耗时用于时间盲注类判定；
       4. 写入 ground_truth（dataclass 转 dict）与 gateway.blocked/server_status；
       5. labels 固定 is_attack=True、attack_type 取样本/参数指定类型（默认 sqli）、
-         family 与兼容字段 sqli_family 取 payload.family（缺省 unknown）、
+         family 取 payload.family（缺省 unknown）、
          success=truth.success；evaded = 注入成功且检测器未判为该攻击类型。
     """
     samples = _load_samples(samples_path)
@@ -372,7 +372,6 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         labels["is_attack"] = True
         labels["attack_type"] = kind
         labels["family"] = family
-        labels["sqli_family"] = family
         labels["success"] = truth.success
         # 逃逸：真值确认攻击成功，但检测器未判为该攻击类型（漏检）。
         labels["evaded"] = truth.success and not is_positive_label(

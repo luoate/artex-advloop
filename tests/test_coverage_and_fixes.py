@@ -39,7 +39,7 @@ def test_evasion_stats_reports_deduplicated_techniques():
         return {
             "ground_truth": {"success": success},
             "prediction": {"label": "sqli" if detected else "benign"},
-            "labels": {"sqli_family": family, "success": success},
+            "labels": {"family": family, "success": success},
             "payload": {"param": param, "family": family},
             "request": {"method": "GET", "url": route},
         }

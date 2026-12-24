@@ -1,5 +1,6 @@
 """一次性数据迁移：为既有实验数据补齐 attack_type / family 字段。
 
+同时把历史字段 ``labels.sqli_family`` 合并到规范的 ``labels.family`` 并移除旧键。
 迁移范围为本地目录中的 campaign 记录、样本归档、原始网关记录与离线档案清单。
 所有写入均为幂等（已补齐的文件不会重复改写），并采用临时文件 + 原子替换。
 """
@@ -36,11 +37,13 @@ def migrate_sample(row: dict, attack_type: str = DEFAULT_ATTACK_TYPE) -> bool:
     for key, value in (
         ("attack_type", attack_type),
         ("family", family),
-        ("sqli_family", family),
     ):
         if labels.get(key) != value:
             labels[key] = value
             changed = True
+    if "sqli_family" in labels:
+        del labels["sqli_family"]
+        changed = True
     for key in ("ground_truth", "prediction"):
         obj = row.get(key)
         if isinstance(obj, dict) and not obj.get("attack_type"):

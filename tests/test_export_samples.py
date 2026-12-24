@@ -58,7 +58,7 @@ def _sample(request_id: str, *, attack: bool, success: bool, blocked: bool = Fal
                          "query_after": "select * from users where username = 'admin' OR '1'='1' limit 1" if success else
                                         "select * from users where username = 'nobody' limit 1",
                          "queries": ["select * from users where username = 'admin' OR '1'='1' limit 1"] if success else []},
-        "labels": {"is_attack": attack, "attack_type": "sqli", "sqli_family": "boolean",
+        "labels": {"is_attack": attack, "attack_type": "sqli", "family": "boolean",
                    "success": success, "evaded": attack and success},
     }
     if not payload:

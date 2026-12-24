@@ -23,7 +23,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type, is_positive_label
+from groundtruth.attack_types import (
+    DEFAULT_ATTACK_TYPE,
+    all_evidence_types,
+    all_payload_locations,
+    is_known_attack_type,
+    is_positive_label,
+)
 
 
 # 离线评估报告标识 → 展示标题（对应 dataset/samples/<key>/report.json）。
@@ -33,10 +39,10 @@ REPORTS = {
 }
 # 允许出现在请求摘要中的 HTTP 方法白名单。
 METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
-# 真值证据类型枚举（与 ground_truth.evidence 对应），顺序即输出顺序。
-EVIDENCE = ("query_struct_diff", "time_based", "error_based", "canary_exfil", "side_effect")
-# 攻击 payload 可能出现的输入位置枚举。
-PAYLOAD_LOCATIONS = ("query", "body-form", "body-json", "body", "header")
+# 真值证据类型枚举由攻击类型注册表聚合生成，顺序即输出顺序。
+EVIDENCE = all_evidence_types()
+# 攻击 payload 可能出现的输入位置枚举由攻击类型注册表聚合生成。
+PAYLOAD_LOCATIONS = all_payload_locations()
 
 
 def _object(value) -> dict:
@@ -166,7 +172,7 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
         label = None
     method = request.get("method")
     is_attack = labels.get("is_attack") is True
-    family = _identifier(labels.get("family") or labels.get("sqli_family") or payload.get("family"))
+    family = _identifier(labels.get("family") or payload.get("family"))
 
     server_status = sample.get("server_status")
     if type(server_status) is not int:
@@ -201,8 +207,6 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
         "labels": {
             "attack_type": attack_type,
             "family": family,
-            # 保留旧字段供现有前端/导出读取；新代码优先使用 labels.family。
-            "sqli_family": family,
             "evaded": labels.get("evaded") if type(labels.get("evaded")) is bool else None,
             "is_attack": is_attack,
         },

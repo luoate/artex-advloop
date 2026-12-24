@@ -74,10 +74,10 @@ def _sample_attack_type(sample: dict, attack_type: str | None = None) -> str:
 
 
 def _sample_family(sample: dict) -> str:
-    """读取样本技术家族：优先 labels.family，其次兼容旧字段与 payload.family。"""
+    """读取样本技术家族：优先 labels.family，其次 payload.family。"""
     labels = sample.get("labels") or {}
     payload = sample.get("payload") or {}
-    return labels.get("family") or labels.get("sqli_family") or payload.get("family", "unknown")
+    return labels.get("family") or payload.get("family") or "unknown"
 
 
 def binary_metrics(samples: list[dict], attack_type: str | None = None) -> BinaryMetrics:
@@ -115,8 +115,8 @@ def recall_by_family(samples: list[dict], attack_type: str | None = None) -> dic
     """按攻击技术家族分组统计样本数与召回率。
 
     参数：
-      samples: 样本字典列表。家族优先取 labels.family（兼容 sqli_family），
-               其次取 payload.family，都缺失时归入 "unknown"。
+      samples: 样本字典列表。家族优先取 labels.family，其次取 payload.family，
+               都缺失时归入 "unknown"。
       attack_type: 可选攻击类型，传给 binary_metrics。
     返回：
       形如 {family: {"n": 样本数, "recall": 四舍五入后的召回率}} 的字典。

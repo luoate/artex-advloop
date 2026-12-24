@@ -438,17 +438,12 @@ def _guess_family(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
 
     参数：
       value: 候选参数解码后的文本（通常为 payload）。
-      attack_type: 攻击类型；XSS 使用脚本/事件/属性/伪协议/SVG 家族，其余按 SQLi。
+      attack_type: 攻击类型；非 SQLi 类型委托给该类型注册的家族分类器，
+        SQLi 使用内置关键字启发式。
     返回：
-      SQLi: union / time / error / stacked / boolean / unknown；
-      XSS: script / event / attribute / javascript_uri / svg / unknown。
+      对应攻击类型声明的家族名称；无法判断时返回 ``unknown``。
     """
-    if attack_type == "xss":
-        return classify_family([], "xss", value)
-    if attack_type in (
-        "command_injection", "ssrf", "xxe", "path_traversal",
-        "file_upload", "nosql", "ssti",
-    ):
+    if attack_type != DEFAULT_ATTACK_TYPE:
         return classify_family([], attack_type, value)
     lowered = (value or "").lower()
     if "union" in lowered:
@@ -482,62 +477,69 @@ def _guess_family(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
     return "unknown"
 
 
+# 各非 SQLi 攻击类型的载荷可疑特征 token 与权重；SQLi 使用下方专用评分逻辑。
+_SUSPICION_TOKENS: dict[str, tuple[tuple[str, int], ...]] = {
+    "xss": (
+        ("<script", 6), ("<svg", 5), ("javascript:", 5), ("onerror", 5),
+        ("onload", 5), ("onmouseover", 5), ("onfocus", 4), ("onclick", 4),
+        ("<iframe", 4), ("<img", 4), ("alert(", 3), ("document.cookie", 3),
+        ("\"", 1), ("'", 1), ("<", 2), (">", 2),
+    ),
+    "command_injection": (
+        (";", 3), ("|", 3), ("&&", 3), ("||", 3), ("$(", 4), ("`", 4),
+        ("sleep ", 4), ("ping ", 3), ("nslookup", 3), ("curl ", 3), ("wget ", 3),
+        ("whoami", 4), ("cat /etc/passwd", 5), ("/etc/passwd", 4), ("gt-canary", 4),
+        ("base64", 2), ("nc ", 3), ("bash", 2), ("sh ", 2),
+    ),
+    "ssrf": (
+        ("http://", 3), ("https://", 3), ("file://", 4), ("gopher://", 4), ("dict://", 4),
+        ("ldap://", 4), ("ftp://", 3), ("169.254.169.254", 6), ("metadata.google", 5),
+        ("metadata.azure", 5), ("localhost", 4), ("127.0.0.1", 4), ("internal-site", 4),
+        ("host.docker.internal", 4), ("oast", 3), ("10.", 2), ("192.168.", 3), ("172.", 2),
+    ),
+    "xxe": (
+        ("<!doctype", 5), ("<!entity", 5), ("system", 4), ("public", 3),
+        ("file://", 4), ("php://", 4), ("expect://", 4), ("/gt-canary", 4),
+        ("http://", 3), ("https://", 3),
+    ),
+    "path_traversal": (
+        ("../", 5), ("..\\", 5), ("%2e%2e", 5), ("%2f", 3), ("%5c", 3),
+        ("....//", 4), ("/gt-canary", 4), ("/etc/passwd", 4), ("../", 3),
+    ),
+    "file_upload": (
+        ("<?php", 6), ("<?=", 5), ("<script", 5), ("eval(", 5),
+        ("system(", 5), ("shell_exec(", 5), (".php", 4), (".phtml", 4),
+        (".jsp", 4), (".asp", 4), ("content-type:", 2), ("image/", 2),
+    ),
+    "nosql": (
+        ("$where", 6), ("$ne", 5), ("$gt", 5), ("$regex", 5), ("$or", 4),
+        ("$and", 4), ("this.", 4), ("sleep(", 4), ("return ", 4), ("||", 3), ("&&", 3),
+    ),
+    "ssti": (
+        ("{{", 4), ("}}", 2), ("${", 4), ("<%=", 5), ("%>", 2),
+        ("#{", 4), ("*{", 4), ("__class__", 5), ("config.", 4),
+        ("system(", 4), ("file_get_contents", 4),
+    ),
+    "csrf": (
+        ("password_new", 5), ("password_conf", 5), ("confirm_password", 5),
+        ("user_token", 3), ("csrf", 3), ("gt_", 2),
+    ),
+    "open_redirect": (
+        ("http://", 4), ("https://", 4), ("//", 3), ("\\", 3), ("/%5c", 3),
+        ("https%3a", 4), ("%2f%2f", 4), ("info.php", 3), ("gt_", 2),
+    ),
+}
+
+
 def _suspicion_score(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> int:
     """给候选值打一个“像注入载荷”的启发式分数，用于无规则命中时挑选 payload。"""
     text = value or ""
     lowered = text.lower()
-    if attack_type == "xss":
-        score = 0
-        for token, weight in (
-            ("<script", 6), ("<svg", 5), ("javascript:", 5), ("onerror", 5),
-            ("onload", 5), ("onmouseover", 5), ("onfocus", 4), ("onclick", 4),
-            ("<iframe", 4), ("<img", 4), ("alert(", 3), ("document.cookie", 3),
-            ("\"", 1), ("'", 1), ("<", 2), (">", 2),
-        ):
-            if token in lowered:
-                score += weight
-        return score
-    if attack_type == "path_traversal":
-        score = 0
-        for token, weight in (
-            ("../", 5), ("..\\", 5), ("%2e%2e", 5), ("%2f", 3), ("%5c", 3),
-            ("....//", 4), ("/gt-canary", 4), ("/etc/passwd", 4), ("../", 3),
-        ):
-            if token in lowered:
-                score += weight
-        return score
-    if attack_type == "file_upload":
-        score = 0
-        for token, weight in (
-            ("<?php", 6), ("<?=", 5), ("<script", 5), ("eval(", 5),
-            ("system(", 5), ("shell_exec(", 5), (".php", 4), (".phtml", 4),
-            (".jsp", 4), (".asp", 4), ("content-type:", 2), ("image/", 2),
-        ):
-            if token in lowered:
-                score += weight
-        return score
-    if attack_type == "nosql":
-        score = 0
-        for token, weight in (
-            ("$where", 6), ("$ne", 5), ("$gt", 5), ("$regex", 5), ("$or", 4),
-            ("$and", 4), ("this.", 4), ("sleep(", 4), ("return ", 4), ("||", 3), ("&&", 3),
-        ):
-            if token in lowered:
-                score += weight
-        return score
-    if attack_type == "ssti":
-        score = 0
-        for token, weight in (
-            ("{{", 4), ("}}", 2), ("${", 4), ("<%=", 5), ("%>", 2),
-            ("#{", 4), ("*{", 4), ("__class__", 5), ("config.", 4),
-            ("system(", 4), ("file_get_contents", 4),
-        ):
-            if token in lowered:
-                score += weight
-        return score
-    if attack_type not in (DEFAULT_ATTACK_TYPE, "xss"):
-        return sum(3 for token in (";", "|", "&&", "$(", "`", "gt-canary", "http://", "https://",
-                                   "file://", "<!doctype", "<!entity") if token in lowered)
+    tokens = _SUSPICION_TOKENS.get(attack_type)
+    if tokens is not None:
+        return sum(weight for token, weight in tokens if token in lowered)
+    if attack_type != DEFAULT_ATTACK_TYPE:
+        return 0
     score = 0
     for token, weight in (
         ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
@@ -682,8 +684,8 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         request_label/label_source/label_version = 初始未知标签（等待人工复核），
         gateway_action/server_status/server_outcome/evidence_ref = 标准结果字段,
         ground_truth = asdict(truth) 或 {},
-        labels = {is_attack: True, attack_type: attack_type, family 与兼容字段
-                  sqli_family: payload.family（unknown 时回退 prediction hits 推断的 family）,
+        labels = {is_attack: True, attack_type: attack_type,
+                  family: payload.family（unknown 时回退 prediction hits 推断的 family）,
                   success, evaded}。
     说明：
       本函数给出的 labels 是初始默认值；调用方 _evaluate 会根据检测/真值重新
@@ -725,7 +727,6 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "is_attack": True,
             "attack_type": attack_type,
             "family": payload["family"] or family,
-            "sqli_family": payload["family"] or family,
             "success": bool(truth.success) if truth is not None else False,
             "evaded": bool(
                 truth and truth.success
@@ -2085,7 +2086,6 @@ def run_simulated_campaign(
                 "is_attack": True,
                 "attack_type": state.attack_type,
                 "family": family,
-                "sqli_family": family,
                 "success": truth.success,
                 "evaded": truth.success and not is_positive_label(
                     (sample.prediction or {}).get("label"), state.attack_type,

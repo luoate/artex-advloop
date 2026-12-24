@@ -52,8 +52,74 @@ def test_attack_type_registry_exposes_metadata_and_labels():
     listed = list_attack_types()
     assert [item["id"] for item in listed] == list(attack_type_ids())
     assert all(isinstance(item["families"], list) for item in listed)
+    assert all(item["evidence_types"] and isinstance(item["evidence_types"], list) for item in listed)
+    assert all(item["payload_locations"] and isinstance(item["payload_locations"], list) for item in listed)
     assert ATTACK_TYPES["command_injection"].truth_verifier == "command_log"
     assert json.loads(json.dumps(listed))[0]["id"] == "sqli"
+
+
+def test_registry_evidence_and_payload_locations_drive_review_enums():
+    from groundtruth.attack_types import (
+        all_evidence_types,
+        all_payload_locations,
+        attack_type_evidence_types,
+        attack_type_payload_locations,
+    )
+
+    assert read_views.EVIDENCE == all_evidence_types()
+    assert read_views.PAYLOAD_LOCATIONS == all_payload_locations()
+    for kind in attack_type_ids():
+        assert set(attack_type_evidence_types(kind)) <= set(read_views.EVIDENCE)
+        assert set(attack_type_payload_locations(kind)) <= set(read_views.PAYLOAD_LOCATIONS)
+    assert {"xss_reflected", "redirect_location", "state_change"} <= set(read_views.EVIDENCE)
+    assert {"xml", "file-upload", "browser"} <= set(read_views.PAYLOAD_LOCATIONS)
+
+    sample = {
+        "campaign_id": "c-xss", "lab_id": "example", "request_id": "r-1",
+        "attack_type": "xss",
+        "request": {"method": "POST", "route": "/search"},
+        "payload": {"raw": "<script>alert(1)</script>", "decoded": "<script>alert(1)</script>",
+                    "family": "script", "location": "xml", "param": "q"},
+        "labels": {"is_attack": True, "attack_type": "xss", "family": "script"},
+        "prediction": {"label": "xss", "score": 0.9, "attack_type": "xss"},
+        "ground_truth": {"success": True, "evidence": ["xss_reflected"], "attack_type": "xss"},
+        "gateway_action": "forwarded", "server_outcome": "success",
+        "evidence_ref": "groundtruth:r-1", "server_status": 200,
+    }
+    summary = read_views.sample_summary(sample, {"/search"})
+    assert summary["ground_truth"]["evidence"] == ["xss_reflected"]
+    assert summary["payload"]["location"] == "xml"
+    assert "sqli_family" not in summary["labels"]
+    row = review._review_row(sample, frozenset({"/search"}))
+    assert row["evidence"] == ["xss_reflected"]
+    assert row["payload"]["location"] == "xml"
+
+
+def test_automation_family_and_suspicion_cover_all_attack_types():
+    cases = (
+        ("sqli", "1' UNION SELECT 1-- ", "union"),
+        ("xss", "<script>alert(1)</script>", "script"),
+        ("command_injection", "127.0.0.1; cat /etc/passwd", "separator"),
+        ("ssrf", "http://169.254.169.254/latest/meta-data/", "cloud_metadata"),
+        ("xxe", '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>', "file_read"),
+        ("path_traversal", "../../etc/passwd", "relative"),
+        ("file_upload", "<?php system($_GET['c']); ?>", "webshell"),
+        ("nosql", '{"$where": "this.a"}', "javascript"),
+        ("ssti", "{{7*7}}", "arithmetic"),
+        ("csrf", "password_new=gt_csrf1234&password_conf=gt_csrf1234&Change=Change", "state_change"),
+        ("open_redirect", "https://evil.example/gt_ab12", "absolute_url"),
+    )
+    for kind, value, family in cases:
+        assert automation._guess_family(value, kind) == family, kind
+        assert automation._suspicion_score(value, kind) > 0, kind
+
+
+def test_migration_moves_legacy_sqli_family_to_family():
+    row = {"labels": {"is_attack": True, "sqli_family": "boolean"}}
+    assert migrate_attack_types.migrate_sample(row)
+    assert row["labels"]["family"] == "boolean"
+    assert "sqli_family" not in row["labels"]
+    assert not migrate_attack_types.migrate_sample(row)
 
 
 def test_detection_and_ground_truth_defaults_carry_attack_type():
@@ -288,7 +354,7 @@ def test_review_and_summary_support_xss_samples(tmp_path):
     assert summary["prediction"]["attack_type"] == "xss"
     assert summary["labels"]["attack_type"] == "xss"
     assert summary["labels"]["family"] == "reflected"
-    assert summary["labels"]["sqli_family"] == "reflected"
+    assert "sqli_family" not in summary["labels"]
     assert summary["prediction"]["label"] == "xss"
 
     row = review._review_row(sample, frozenset({"/search"}))
@@ -329,7 +395,8 @@ def test_automation_sample_metrics_follow_attack_type(tmp_path, monkeypatch):
     runner._evaluate(state, [record])
     sample = json.loads((tmp_path / "c-xss.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert sample["labels"]["attack_type"] == "xss"
-    assert sample["labels"]["family"] == sample["labels"]["sqli_family"]
+    assert sample["labels"]["family"] == "unknown"
+    assert "sqli_family" not in sample["labels"]
     assert sample["ground_truth"]["attack_type"] == "xss"
     assert sample["labels"]["family"] == "unknown"
     assert state.metrics["detection"]["tp"] == 1
@@ -375,8 +442,9 @@ def test_migration_is_dry_run_safe_and_idempotent(tmp_path):
     migrated_sample = json.loads(samples.read_text(encoding="utf-8").splitlines()[0])
     assert migrated_sample["attack_type"] == "sqli"
     assert migrated_sample["labels"] | {} == {
-        "is_attack": True, "attack_type": "sqli", "family": "union", "sqli_family": "union",
+        "is_attack": True, "attack_type": "sqli", "family": "union",
     }
+    assert "sqli_family" not in migrated_sample["labels"]
     assert migrated_sample["prediction"]["attack_type"] == "sqli"
     assert migrated_sample["ground_truth"]["attack_type"] == "sqli"
     assert json.loads(raw.read_text(encoding="utf-8").splitlines()[0])["detection"]["attack_type"] == "sqli"

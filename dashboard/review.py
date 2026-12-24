@@ -109,7 +109,7 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         "payload": {
             "raw": raw_payload,
             "decoded": decoded_payload,
-            "family": _identifier(payload.get("family") or labels.get("family") or labels.get("sqli_family")),
+            "family": _identifier(payload.get("family") or labels.get("family")),
             "parameter": _identifier(payload.get("param")),
             "location": location if location in PAYLOAD_LOCATIONS else None,
         },
