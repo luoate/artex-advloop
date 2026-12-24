@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from groundtruth.baseline_store import TextBaselineMixin
 from groundtruth.canary_store import CanaryStore
 from groundtruth.collector import GroundTruth, decode_response_text
 from groundtruth.criteria import confirm_truth, request_candidates
@@ -18,8 +19,6 @@ from groundtruth.side_channel import (
     looks_like_xxe,
 )
 from groundtruth.xss import extract_markers
-
-_MAX_BASELINE_CHARS = 200_000
 
 
 def _candidate_values(candidate) -> tuple[str, str, str]:
@@ -45,7 +44,7 @@ def _tokens_for(candidates: list) -> list[str]:
     return tokens
 
 
-class _SideChannelProvider:
+class _SideChannelProvider(TextBaselineMixin):
     """侧信道验证器公共实现（兼容 GroundTruthProvider 与 TruthVerifier 接口）。"""
 
     attack_type = ""
@@ -62,10 +61,9 @@ class _SideChannelProvider:
     ):
         self.response_lookup = response_lookup or (lambda request_id: "")
         self.candidates_lookup = candidates_lookup or (lambda request_id: [])
-        self.baseline_path = baseline_path
+        self._init_text_baselines(baseline_path)
         self.oast_collector = oast_collector
         self.canary_store = canary_store
-        self._baselines: dict[str, str] = {}
         self.settled = False
 
     # ---- 兼容 GroundTruthProvider ---- #
@@ -73,33 +71,8 @@ class _SideChannelProvider:
         self.settled = True
         return {}
 
-    def baseline(self, lab_id: str, endpoint: str) -> dict:
-        return {"baseline": True} if endpoint in self._baselines else {}
-
-    def has_baseline(self, key: str) -> bool:
-        return key in self._baselines
-
     def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
         return []
-
-    def capture_baseline_response(self, key: str, text: str) -> None:
-        if key and isinstance(text, str) and key not in self._baselines:
-            self._baselines[key] = text[:_MAX_BASELINE_CHARS]
-
-    def capture_baseline(self, key: str, request_id: str, *, timeout_s: float = 5.0,
-                         observed_duration_ms: float | None = None) -> None:
-        text = ""
-        try:
-            text = self.response_lookup(request_id) or ""
-        except Exception:  # noqa: BLE001
-            text = ""
-        if text:
-            self.capture_baseline_response(key, text)
-        return None
-
-    def _observe_baseline(self, key: str | None, text: str) -> None:
-        if key and text and key not in self._baselines:
-            self._baselines[key] = text[:_MAX_BASELINE_CHARS]
 
     def _baseline_same(self, key: str | None, text: str) -> bool:
         baseline = self._baselines.get(key or "", "")

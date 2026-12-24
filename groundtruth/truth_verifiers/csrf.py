@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 
 from groundtruth import browser
+from groundtruth.baseline_store import TextBaselineMixin
 from groundtruth.collector import GroundTruth
 from groundtruth.criteria import confirm_truth
 from groundtruth.side_channel import looks_like_csrf_candidate
@@ -41,7 +42,7 @@ def _password_value(candidates: list) -> tuple[str, str, str]:
     return fallback
 
 
-class CsrfStateChangeProvider:
+class CsrfStateChangeProvider(TextBaselineMixin):
     """CSRF 状态变化真值验证器（浏览器登录检查）。"""
 
     attack_type = "csrf"
@@ -60,12 +61,11 @@ class CsrfStateChangeProvider:
     ):
         self.response_lookup = response_lookup or (lambda request_id: "")
         self.candidates_lookup = candidates_lookup or (lambda request_id: [])
-        self.baseline_path = baseline_path
+        self._init_text_baselines(baseline_path)
         self.state_verification = dict(state_verification or {})
         self.state_proof_lookup = state_proof_lookup
         self.browser_runner = browser_runner
         self.restore_runner = restore_runner
-        self._baselines: dict[str, str] = {}
         self._cache: dict[str, GroundTruth] = {}
         self._lock = threading.Lock()
         self.settled = False
@@ -75,28 +75,8 @@ class CsrfStateChangeProvider:
         self.settled = True
         return {}
 
-    def baseline(self, lab_id: str, endpoint: str) -> dict:
-        return {"baseline": True} if endpoint in self._baselines else {}
-
-    def has_baseline(self, key: str) -> bool:
-        return key in self._baselines
-
     def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
         return []
-
-    def capture_baseline_response(self, key: str, text: str) -> None:
-        if key and isinstance(text, str) and key not in self._baselines:
-            self._baselines[key] = text[:200_000]
-
-    def capture_baseline(self, key: str, request_id: str, *, timeout_s: float = 5.0,
-                         observed_duration_ms: float | None = None) -> None:
-        try:
-            text = self.response_lookup(request_id) or ""
-        except Exception:  # noqa: BLE001
-            text = ""
-        if text:
-            self.capture_baseline_response(key, text)
-        return None
 
     def _failure(self, request_id: str, reason: str, **details) -> GroundTruth:
         return GroundTruth(
@@ -140,8 +120,7 @@ class CsrfStateChangeProvider:
         if cached is not None:
             return cached
         if not any(looks_like_csrf_candidate(candidate) for candidate in candidates or []):
-            if key and text and key not in self._baselines:
-                self._baselines[key] = text[:200_000]
+            self._observe_baseline(key, text)
             return GroundTruth(
                 request_id=request_id, success=False, evidence=[], confidence="low",
                 attack_type=self.attack_type,

@@ -183,6 +183,8 @@ dashboard/server.py
 - 泛化 `loop/reevaluate.py` 的基线恢复逻辑，按攻击类型处理，不再只认 `baseline_sql`；
 - 为全部 11 种类型补“采集 → 持久化 → 重载 → 判真”测试。
 
+> 状态（2026-12-24）：已完成。`groundtruth/baseline_store.py` 提供 `schema_version=2`、按 `attack_type` 分区的原子基线存储与 `TextBaselineMixin`，SQLi 与全部非 SQLi 验证器共享持久化基线；`groundtruth/truth_verifiers/factory.py` 按 `truth_verifier` 注册并构造提供器，`dashboard/server.py:_truth_provider` 仅转发参数；`loop/reevaluate.py` 按 campaign 的攻击类型构造提供器并从 `baseline_sql` / `baseline_text` 恢复基线；11 种类型的基线闭环测试已补齐。
+
 **Phase 3：配置数据化**
 
 - 把 route hints、goal 模板、安全等级说明、基线默认值、允许类型全部下沉到 `labs/<lab>/profile.json`；

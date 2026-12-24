@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+from groundtruth.baseline_store import TextBaselineMixin
 from groundtruth.collector import GroundTruth, decode_response_text
 from groundtruth.criteria import confirm_truth, request_candidates
 from groundtruth.xss import (
@@ -17,9 +18,6 @@ from groundtruth.xss import (
     is_executable_reflection,
     looks_like_xss,
 )
-
-# 单份基线响应最多保留的字符数，避免内存无限增长。
-_MAX_BASELINE_CHARS = 200_000
 
 
 def _candidate_values(candidate) -> tuple[str, str, str]:
@@ -35,7 +33,7 @@ def _candidate_values(candidate) -> tuple[str, str, str]:
     return raw, decoded, name
 
 
-class XssReflectionProvider:
+class XssReflectionProvider(TextBaselineMixin):
     """反射型 XSS 真值提供器（与 GroundTruthProvider 协议兼容）。"""
 
     attack_type = "xss"
@@ -44,10 +42,9 @@ class XssReflectionProvider:
                  url_lookup=None, dom_renderer=None):
         self.response_lookup = response_lookup or (lambda request_id: "")
         self.candidates_lookup = candidates_lookup or (lambda request_id: [])
-        self.baseline_path = baseline_path
+        self._init_text_baselines(baseline_path)
         self.url_lookup = url_lookup or (lambda request_id: "")
         self.dom_renderer = dom_renderer
-        self._baselines: dict[str, str] = {}
         self.settled = False
 
     # ---- 兼容 GroundTruthProvider 的辅助接口 ----
@@ -55,36 +52,8 @@ class XssReflectionProvider:
         self.settled = True
         return {}
 
-    def baseline(self, lab_id: str, endpoint: str) -> dict:
-        return {"baseline": True} if endpoint in self._baselines else {}
-
-    def has_baseline(self, key: str) -> bool:
-        return key in self._baselines
-
     def peek_sql(self, request_id: str, *, timeout_s: float = 2.0) -> list[str]:
         return []
-
-    def capture_baseline_response(self, key: str, text: str) -> None:
-        """登记某端点的正常响应基线（首次写入，避免被后续请求覆盖）。"""
-        if key and isinstance(text, str) and key not in self._baselines:
-            self._baselines[key] = text[:_MAX_BASELINE_CHARS]
-
-    def capture_baseline(self, key: str, request_id: str, *, timeout_s: float = 5.0,
-                         observed_duration_ms: float | None = None) -> None:
-        """兼容 SQL provider 的基线捕获接口；若已有响应正文则登记为基线。"""
-        text = ""
-        try:
-            text = self.response_lookup(request_id) or ""
-        except Exception:  # noqa: BLE001 - 读取失败不影响基线采集流程
-            text = ""
-        if text:
-            self.capture_baseline_response(key, text)
-        return None
-
-    def _observe_baseline(self, key: str | None, text: str) -> None:
-        """把无 XSS 载荷的请求响应记作端点基线。"""
-        if key and text and key not in self._baselines:
-            self._baselines[key] = text[:_MAX_BASELINE_CHARS]
 
     def _evaluate(self, request_id: str, text: str, candidates: list,
                   key: str | None) -> GroundTruth:

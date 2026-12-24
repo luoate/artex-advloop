@@ -31,17 +31,16 @@ import base64
 import json
 import os
 import re
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from gateway.normalize import decode_body_text
+from groundtruth.baseline_store import BaselineStore
 from groundtruth.criteria import (
     baseline_key_valid,
     confirm_truth,
     is_suspicious_sql,
-    sanitize_baselines,
 )
 from groundtruth.mysql_log_parser import (
     Statement,
@@ -50,9 +49,6 @@ from groundtruth.mysql_log_parser import (
     parse_general_log,
 )
 from groundtruth.query_diff import first_difference, normalize_sql
-
-# 多个真值提供器（运行中实时评估与启动补评估）可能并发写同一基线文件。
-_BASELINE_LOCK = threading.Lock()
 
 # 服务端真值可采信的证据类别。任意命中都会使请求判定为 success=True。
 Evidence = Literal[
@@ -515,15 +511,10 @@ class GeneralLogProvider:
         self.baseline_path = baseline_path
         self.canary_secret = canary_secret
         self.response_lookup = response_lookup or (lambda request_id: "")
-        self._baselines: dict[str, dict] = {}
-        if baseline_path and os.path.exists(baseline_path):
-            # 启动时加载已有基线文件；格式为 {endpoint_key: {request_id, sqls, ...}}。
-            # 过滤历史遗留的操作符键与被注入 SQL 污染的条目，并把清理结果写回。
-            with open(baseline_path, "r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-            self._baselines = sanitize_baselines(loaded)
-            if self._baselines != loaded:
-                self._write_baselines(self._baselines)
+        self._baseline_store = BaselineStore(
+            baseline_path, "sqli", kind="sql",
+        )
+        self._baselines: dict[str, dict] = self._baseline_store.load()
         # general log 会增长到数 MB；每次轮询都重新解析会使整体评估退化为二次复杂度。
         # 记录已解析的字节位置，文件追加时只增量解析新增行。
         self._cache: dict[str, list[Statement]] = {}
@@ -554,43 +545,11 @@ class GeneralLogProvider:
         self.settled = True
         return self._load()
 
-    def _write_baselines(self, data: dict) -> None:
-        """原子覆盖写入基线文件。"""
-        if not self.baseline_path:
-            return
-        directory = os.path.dirname(self.baseline_path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with _BASELINE_LOCK:
-            tmp = f"{self.baseline_path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.baseline_path)
-
     def _save_baselines(self) -> None:
-        """把内存中的基线字典原子持久化为 JSON 文件（若配置了路径）。
-
-        写入前先合并磁盘上已存在的条目，避免另一个提供器（如补评估线程）刚写入的
-        基线被覆盖；合并前后都过滤非法键与可疑 SQL；先写临时文件再 os.replace，
-        防止并发读取看到半截 JSON。
-        """
+        """把内存中的基线合并写入统一基线存储的 sqli 分区。"""
         if not self.baseline_path:
             return
-        with _BASELINE_LOCK:
-            existing: dict = {}
-            try:
-                with open(self.baseline_path, "r", encoding="utf-8") as handle:
-                    loaded = json.load(handle)
-                if isinstance(loaded, dict):
-                    existing = sanitize_baselines(loaded)
-            except (OSError, ValueError):
-                existing = {}
-            merged = sanitize_baselines({**existing, **self._baselines})
-            self._baselines = merged
-            tmp = f"{self.baseline_path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(merged, handle, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.baseline_path)
+        self._baselines = self._baseline_store.save(self._baselines)
 
     def baseline(self, lab_id: str, endpoint: str) -> dict:
         """按靶场与端点后缀查找一条基线记录。

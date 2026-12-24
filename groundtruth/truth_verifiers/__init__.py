@@ -29,8 +29,16 @@ from groundtruth.truth_verifiers.side_channel import (
     XxeProvider,
 )
 from groundtruth.truth_verifiers.xss import XssReflectionProvider
+from groundtruth.truth_verifiers.factory import (
+    create_truth_provider,
+    register_truth_verifier,
+    registered_truth_verifiers,
+)
 
 __all__ = [
+    "create_truth_provider",
+    "register_truth_verifier",
+    "registered_truth_verifiers",
     "XssReflectionProvider",
     "CommandInjectionProvider",
     "CommandLogProvider",

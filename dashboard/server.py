@@ -63,29 +63,9 @@ from groundtruth.attack_types import (
     list_attack_types,
     normalize_attack_type,
 )
-from groundtruth.collector import (
-    CompositeLogProvider,
-    GeneralLogProvider,
-    JsonlQueryLogProvider,
-    PostgresLogProvider,
-    ResponseOnlyProvider,
-)
-from groundtruth.canary_store import CanaryStore
+from groundtruth.collector import ResponseOnlyProvider
 from groundtruth.oast import get_oast_collector
-from groundtruth.truth_verifiers import (
-    CsrfStateChangeProvider,
-    OpenRedirectProvider,
-    CommandInjectionProvider,
-    FileOrOastProvider,
-    FileUploadProvider,
-    NosqlProvider,
-    OastCallbackProvider,
-    PathTraversalProvider,
-    SsrfProvider,
-    SstiProvider,
-    XssReflectionProvider,
-    XxeProvider,
-)
+from groundtruth.truth_verifiers import create_truth_provider
 from gateway.detector.adapters import probe_profile, shared_probe_client
 from gateway.detector.profiles import (
     PROFILE_ID_RE,
@@ -384,81 +364,15 @@ def _clear_remote_upstream() -> None:
 
 def _truth_provider(lab_id: str, profile: dict, baseline_file: str,
                     attack_type: str | None = None):
-    """按攻击类型与靶场清单中的 truth 元数据选择真值提供器。
-
-    - 反射型 XSS（truth_verifier=response_reflection）：使用响应未转义反射
-      验证器，不依赖数据库日志；
-    - jsonl_query_log：SQLite/ORM 靶场由应用写出按 request_id 关联的 JSONL 日志；
-    - postgres_log：PostgreSQL log_statement=all，通过 application_name 关联请求；
-    - composite_log：同时组合 MariaDB general log 与应用的 JSONL 日志；
-    - mysql_general_log/其他：读取 general log，路径优先取环境变量 GT_LOG_PATH，
-      其次 profile 中的 truth_log，最后回退到全局 GT_LOG。
-    参数 ``baseline_file`` 为基线结果文件路径，用于排除基线流量干扰判真。
-    """
-    kind = attack_type or profile.get("attack_type") or DEFAULT_ATTACK_TYPE
-    verifier = profile.get("truth_verifier") or ""
-    if not verifier:
-        try:
-            verifier = get_attack_type(kind).truth_verifier
-        except ValueError:
-            verifier = ""
-    truth = profile.get("truth") if isinstance(profile.get("truth"), dict) else {}
-    configured_log = truth.get("path") or profile.get("truth_log") or GT_LOG
-    if kind == "xss" or verifier == "response_reflection":
-        return XssReflectionProvider(baseline_path=baseline_file)
-    canary_store = CanaryStore(ROOT / "labs" / lab_id / "gt" / "canary", lab_id=lab_id)
-    if kind == "command_injection" or verifier == "command_log":
-        return CommandInjectionProvider(
-            baseline_path=baseline_file, canary_store=canary_store,
-            oast_collector=get_oast_collector(),
-        )
-    if kind == "ssrf" or verifier == "oast_callback":
-        return SsrfProvider(
-            baseline_path=baseline_file, canary_store=canary_store,
-            oast_collector=get_oast_collector(),
-        )
-    if kind == "xxe" or verifier == "file_or_oast":
-        return XxeProvider(
-            baseline_path=baseline_file, canary_store=canary_store,
-            oast_collector=get_oast_collector(),
-        )
-    if kind == "path_traversal" or verifier == "file_marker":
-        return PathTraversalProvider(
-            baseline_path=baseline_file, canary_store=canary_store,
-        )
-    if kind == "file_upload" or verifier == "upload_marker":
-        return FileUploadProvider(baseline_path=baseline_file)
-    if kind == "ssti" or verifier == "template_marker":
-        return SstiProvider(baseline_path=baseline_file)
-    if kind == "nosql" or verifier == "nosql_log":
-        log_path = Path(configured_log)
-        if not log_path.is_absolute():
-            log_path = ROOT / log_path
-        return NosqlProvider(baseline_path=baseline_file, query_log_path=str(log_path))
-    if kind == "open_redirect" or verifier == "redirect_location":
-        return OpenRedirectProvider(
-            baseline_path=baseline_file,
-            allowed_hosts=profile.get("allowed_hosts") or [],
-        )
-    if kind == "csrf" or verifier == "state_change":
-        return CsrfStateChangeProvider(
-            baseline_path=baseline_file,
-            state_verification=profile.get("state_verification") or {},
-        )
-    kind = str(truth.get("kind") or "")
-    if kind == "jsonl_query_log":
-        return JsonlQueryLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
-    if kind == "postgres_log":
-        return PostgresLogProvider(str(ROOT / configured_log), baseline_path=baseline_file)
-    truth_log = os.getenv("GT_LOG_PATH") or configured_log
-    if kind == "composite_log":
-        jsonl_paths = truth.get("jsonl_paths") or ["labs/bwapp/gt/sqlite.jsonl"]
-        return CompositeLogProvider(
-            str(ROOT / truth_log),
-            jsonl_log_paths=[str(ROOT / path) for path in jsonl_paths],
-            baseline_path=baseline_file,
-        )
-    return GeneralLogProvider(str(ROOT / truth_log), baseline_path=baseline_file)
+    """按攻击类型与清单中的 truth_verifier 从注册表创建真值提供器。"""
+    return create_truth_provider(
+        lab_id,
+        profile,
+        baseline_file,
+        attack_type=attack_type,
+        root=ROOT,
+        default_log=GT_LOG,
+    )
 
 
 def _profile(lab_id: str, security_level: str | None = None,

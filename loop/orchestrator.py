@@ -156,6 +156,7 @@ def capture_baseline(
         "key"             : endpoint_key 结果，用于后续样本匹配；
         "request_id"      : 网关响应头 x-gt-request-id（缺失为空串）；
         "baseline_sql"    : provider.capture_baseline 捕获到的 SQL 形状；
+        "baseline_text"   : 非 SQLi 提供器登记的正常响应正文；未登记时为 None；
         "status"          : 正常请求 HTTP 状态码；
         "follow_up_status": 后续请求状态码；未配置 follow_up 时为 None。
       }
@@ -237,10 +238,20 @@ def capture_baseline(
         except Exception:  # noqa: BLE001 - 基线正文记录失败不影响 SQL 基线流程
             pass
     sql = provider.capture_baseline(key, request_id, observed_duration_ms=observed_ms)
+    baseline_text = None
+    getter = getattr(provider, "baseline_text", None)
+    if callable(getter):
+        try:
+            value = getter(key)
+        except Exception:  # noqa: BLE001 - 基线正文仅用于归档恢复
+            value = ""
+        if isinstance(value, str) and value:
+            baseline_text = value
     return {
         "key": key,
         "request_id": request_id,
         "baseline_sql": sql,
+        "baseline_text": baseline_text,
         "status": response.status_code,
         "follow_up_status": follow_up_status,
     }

@@ -160,15 +160,20 @@ def test_merge_baseline_cleans_loaded_file_and_expands_shapes(tmp_path):
     baseline_file.write_text(
         json.dumps(
             {
-                "dvna|GET|/x|id": {
-                    "request_id": "r-1",
-                    "sqls": ["SELECT * FROM Products WHERE id='1'"],
-                    "duration_ms": 20.0,
-                },
-                "dvna|GET|/x|id[$gt]": {
-                    "request_id": "r-op",
-                    "sqls": ["SELECT * FROM Products WHERE id > '0'"],
-                    "duration_ms": 5.0,
+                "schema_version": 2,
+                "attack_types": {
+                    "sqli": {
+                        "dvna|GET|/x|id": {
+                            "request_id": "r-1",
+                            "sqls": ["SELECT * FROM Products WHERE id='1'"],
+                            "duration_ms": 20.0,
+                        },
+                        "dvna|GET|/x|id[$gt]": {
+                            "request_id": "r-op",
+                            "sqls": ["SELECT * FROM Products WHERE id > '0'"],
+                            "duration_ms": 5.0,
+                        },
+                    },
                 },
             }
         ),
@@ -177,7 +182,7 @@ def test_merge_baseline_cleans_loaded_file_and_expands_shapes(tmp_path):
     provider = GeneralLogProvider(str(tmp_path / "general.log"), baseline_path=str(baseline_file))
     assert set(provider._baselines) == {"dvna|GET|/x|id"}
     on_disk = json.loads(baseline_file.read_text(encoding="utf-8"))
-    assert set(on_disk) == {"dvna|GET|/x|id"}
+    assert set(on_disk["attack_types"]["sqli"]) == {"dvna|GET|/x|id"}
 
     assert provider.merge_baseline(
         "dvna|GET|/x|id", "r-2", ["SELECT * FROM Products WHERE id='2'"],
