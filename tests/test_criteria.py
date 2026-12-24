@@ -139,6 +139,37 @@ def test_stacked_write_requires_correlated_payload():
     assert not confirm_truth(plain_truth, [_cand("Test User", name="name", location="body-form")]).success
 
 
+def test_side_effect_requires_write_statement_itself_to_correlate():
+    """合法审计 INSERT 与另一条 SELECT 注入同时出现时，不能把审计写操作记成 side_effect。"""
+    payload = "1' OR 1=1-- "
+    truth = GroundTruth(
+        attack_type="sqli",
+        request_id="r-audit",
+        success=True,
+        evidence=["query_struct_diff", "side_effect"],
+        queries=[
+            f"SELECT * FROM users WHERE id='{payload}'",
+            "INSERT INTO audit_log (username) VALUES ('tester99')",
+        ],
+    )
+    result = confirm_truth(truth, [_cand(payload, name="id")])
+    assert result.success is True
+    assert result.evidence == ["query_struct_diff"]
+
+    # 写语句本身命中候选时仍保留 side_effect。
+    write_payload = "1'; UPDATE Users SET name='pwn'-- "
+    write_truth = GroundTruth(
+        attack_type="sqli",
+        request_id="r-write",
+        success=True,
+        evidence=["query_struct_diff", "side_effect"],
+        queries=[f"SELECT * FROM users WHERE id='{write_payload}'"],
+    )
+    write_result = confirm_truth(write_truth, [_cand(write_payload, name="id")])
+    assert write_result.success is True
+    assert "side_effect" in write_result.evidence
+
+
 def test_sanitize_baselines_drops_operator_keys_and_polluted_sql():
     data = {
         "dvna|GET|/app/modifyproduct|id": {

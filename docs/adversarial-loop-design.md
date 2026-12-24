@@ -141,7 +141,9 @@ flowchart LR
 
 已知正常请求的响应和数据库观测可用于核对业务基线。服务端成功率仅针对独立标注为 SQLi 的请求。观测到 SQL 执行、一次慢响应或一个 HTTP 错误，只能作为线索。确认实际效果还要考虑该业务正常会执行的操作和关联证据。网关已放行但缺少请求标记或日志时，结果为 `unknown`。
 
-当前 SQLi 真值采用**口径 A（结构变化即成功）**：请求候选与实际执行 SQL 的非字面量位置形成结构匹配、改变查询形态，即记 `success=True`；general log 只记录服务端收到的语句，不携带 `MYSQL_ERRNO`，因此该口径不等同于“数据库无语法错误地执行成功”。`ground_truth.details` 会记录 `success_basis=structure_change`、`statement_executed=null`、`syntax_error=null`、`execution_verified=false`。端点基线只信任控制器良性探针，不从攻击流量懒采集；缺失基线的端点记 `baseline_status=no_baseline`。结构有差异但被请求级候选绑定拒绝时，保留 `uncertain=true` 与 `rejected_evidence`，不静默当作普通失败。
+当前 SQLi 真值采用**口径 A（结构变化即成功）**：请求候选与实际执行 SQL 的非字面量位置形成结构匹配、改变查询形态，即记 `success=True`；general log 只记录服务端收到的语句，不携带 `MYSQL_ERRNO`，因此该口径不等同于“数据库无语法错误地执行成功”。`ground_truth.details` 会记录 `success_basis=structure_change`、`statement_executed=null`、`syntax_error=null`、`execution_verified=false`、`order_by_changed`。端点基线只信任控制器良性探针，不从攻击流量懒采集；缺失基线的端点记 `baseline_status=no_baseline`。结构有差异但被请求级候选绑定拒绝时，保留 `uncertain=true` 与 `rejected_evidence`，不静默当作普通失败。
+
+SQL 规范化会展开 MySQL 可执行注释（`/*!...*/`）、区分 `ORDER BY` 列名与数字索引、折叠可变长度 `IN (...)` 列表；数字上下文算术/位运算表达式单独判定；`side_effect` 要求写语句本身与候选结构匹配。多参数拼接、二阶注入和应用层变换暂保留为 `uncertain`，并在实时/结算统计中计数。
 
 **成功样本如何回流。** 以下是对已采集记录的离线处理。归入训练或冻结评估集的规则见第 5 节。
 

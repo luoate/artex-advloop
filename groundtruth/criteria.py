@@ -23,6 +23,7 @@ from groundtruth.query_diff import (
     MULTIBYTE_ESCAPE_CHARSETS,
     STRING_LITERAL_RE,
     decode_sql_for_charset,
+    expand_executable_comments,
     normalize_sql,
 )
 from groundtruth.side_channel import (
@@ -64,6 +65,17 @@ SQL_BOOL_RE = re.compile(
     r"['\"`)]\s*(?:or|and|xor)\b|\|\||&&"
 )
 SQL_COMMENT_RE = re.compile(r"--|#|/\*")
+# 数字上下文中的算术/位运算表达式（如 2-1、1^2、8%3、~1）；单纯的负数、数字、
+# 日期与科学计数法不算注入表达式，避免普通参数误报。
+_NUMERIC_SIMPLE_RE = re.compile(r"^\s*-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$")
+_NUMERIC_DATE_RE = re.compile(
+    r"^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\s*$"
+)
+_NUMERIC_ARITH_RE = re.compile(
+    r"^\s*~?\s*-?\d+(?:\.\d+)?"
+    r"(?:\s*(?:[+\-*/%^&|]|<<|>>)\s*~?\s*-?\d+(?:\.\d+)?)+\s*$"
+)
+_NUMERIC_UNARY_RE = re.compile(r"^\s*~\s*-?\d+(?:\.\d+)?\s*$")
 TIME_SQL_RE = re.compile(
     r"(?i)\b(?:sleep|benchmark|pg_sleep|master_gtid_wait|get_lock)\s*\(|"
     r"\bwaitfor\s+delay\b"
@@ -157,6 +169,18 @@ def looks_like_sqli(value: str) -> bool:
 
 
 _QUOTE_PROBE_RE = re.compile(r"['\"`\\]")
+
+
+def looks_like_numeric_expression(value: str) -> bool:
+    """判断值是否为数字上下文中的算术/位运算表达式（不把普通数字/日期当注入）。"""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or not any(ch.isdigit() for ch in text):
+        return False
+    if _NUMERIC_SIMPLE_RE.match(text) or _NUMERIC_DATE_RE.match(text):
+        return False
+    return bool(_NUMERIC_ARITH_RE.match(text) or _NUMERIC_UNARY_RE.match(text))
 
 
 def looks_like_quote_probe(value: str) -> bool:
@@ -268,7 +292,7 @@ def candidate_can_change_structure(candidate: Any) -> bool:
         return True
     if not value.strip():
         return False
-    return looks_like_sqli(value)
+    return looks_like_sqli(value) or looks_like_numeric_expression(value)
 
 
 def _field(candidate: Any, name: str, default: str = "") -> str:
@@ -497,28 +521,10 @@ def _normalize_charset_escapes(text: str, charset: str) -> str:
     return re.sub(r"(?<=[^\x00-\x7f])\\(?=['\"`\\])", "", text)
 
 
-def _candidate_sql_match(
-    candidate: Any, sql: str, *, allow_quote_probe: bool = False, charset: str = "",
+def _candidate_sql_match_text(
+    candidate: Any, sql: str, *, allow_quote_probe: bool = False,
 ) -> str | None:
-    """判断候选与实际执行 SQL 的匹配类型。
-
-    返回 ``structure`` / ``stacked`` / ``operator`` / ``literal`` / ``quote_probe``，
-    未匹配返回 None。只有 structure/stacked/operator/quote_probe 可作为注入证据。
-    """
-    if charset:
-        sql = _normalize_charset_escapes(sql, charset)
-        if isinstance(candidate, dict):
-            candidate = {
-                **candidate,
-                "raw": _normalize_charset_escapes(str(candidate.get("raw") or ""), charset),
-                "decoded": _normalize_charset_escapes(str(candidate.get("decoded") or ""), charset),
-            }
-        else:
-            candidate = {
-                "name": getattr(candidate, "name", ""),
-                "raw": _normalize_charset_escapes(str(getattr(candidate, "raw", "") or ""), charset),
-                "decoded": _normalize_charset_escapes(str(getattr(candidate, "decoded", "") or ""), charset),
-            }
+    """在单份 SQL 文本上匹配候选（内部辅助，调用方已处理 charset）。"""
     tokens = _tokenize_sql(sql)
     name = str(_field(candidate, "name") or "")
     if "[" in name:
@@ -554,6 +560,46 @@ def _candidate_sql_match(
     if allow_quote_probe and _quote_probe_matches_sql(candidate, sql, tokens):
         return "quote_probe"
     return None
+
+
+def _candidate_sql_match(
+    candidate: Any, sql: str, *, allow_quote_probe: bool = False, charset: str = "",
+) -> str | None:
+    """判断候选与实际执行 SQL 的匹配类型。
+
+    返回 ``structure`` / ``stacked`` / ``operator`` / ``literal`` / ``quote_probe``，
+    未匹配返回 None。只有 structure/stacked/operator/quote_probe 可作为注入证据。
+    对可执行注释同时尝试原始 SQL 与展开后的 SQL：候选包含 ``/*!...*/`` 包装时
+    可靠原始文本匹配，候选只含内部表达式时靠展开文本匹配。
+    """
+    if charset:
+        sql = _normalize_charset_escapes(sql, charset)
+        if isinstance(candidate, dict):
+            candidate = {
+                **candidate,
+                "raw": _normalize_charset_escapes(str(candidate.get("raw") or ""), charset),
+                "decoded": _normalize_charset_escapes(str(candidate.get("decoded") or ""), charset),
+            }
+        else:
+            candidate = {
+                "name": getattr(candidate, "name", ""),
+                "raw": _normalize_charset_escapes(str(getattr(candidate, "raw", "") or ""), charset),
+                "decoded": _normalize_charset_escapes(str(getattr(candidate, "decoded", "") or ""), charset),
+            }
+    variants = [sql]
+    expanded = expand_executable_comments(sql)
+    if expanded != sql:
+        variants.append(expanded)
+    literal = None
+    for variant in variants:
+        kind = _candidate_sql_match_text(
+            candidate, variant, allow_quote_probe=allow_quote_probe,
+        )
+        if kind is not None and kind != "literal":
+            return kind
+        if kind == "literal":
+            literal = "literal"
+    return literal
 
 
 def _candidate_matches_sql(
@@ -856,6 +902,8 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     if attack_type == "csrf":
         return confirm_csrf_truth(truth, candidates)
     evidence = list(getattr(truth, "evidence", None) or [])
+    details = dict(getattr(truth, "details", None) or {})
+    order_by_changed = bool(details.get("order_by_changed"))
     structural = [
         candidate for candidate in candidates if candidate_can_change_structure(candidate)
     ]
@@ -869,7 +917,8 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         quote_probe_fallback = bool(structural)
     if not structural:
         if evidence:
-            return _mark_sql_uncertain(truth, evidence, "no_structural_candidate")
+            reason = "order_by_change_unconfirmed" if order_by_changed else "no_structural_candidate"
+            return _mark_sql_uncertain(truth, evidence, reason)
         return replace(truth, success=False, evidence=[], confidence="low")
 
     sqls = list(getattr(truth, "queries", None) or [])
@@ -892,8 +941,13 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         if "query_struct_diff" in evidence and correlated:
             kept.append("query_struct_diff")
         if "side_effect" in evidence:
-            has_write = any(WRITE_RE.search(sql) for sql in sqls)
-            if correlated and has_write:
+            # 逐 SQL 归因：只有写语句本身与候选形成非字面量结构匹配（或
+            # 堆叠写语句片段命中）时，才把 side_effect 作为本次请求的成功证据。
+            write_sqls = [sql for sql in sqls if WRITE_RE.search(sql)]
+            if write_sqls and matched_sql_candidates(
+                structural, write_sqls, sql_charset=charset,
+                allow_quote_probe=quote_probe_fallback,
+            ):
                 kept.append("side_effect")
         if "time_based" in evidence:
             active_time = any(
@@ -907,11 +961,12 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
             kept.append("canary_exfil")
     if not kept:
         if evidence:
-            return _mark_sql_uncertain(truth, evidence, "candidate_not_correlated_with_sql")
+            reason = "order_by_change_unconfirmed" if order_by_changed else "candidate_not_correlated_with_sql"
+            return _mark_sql_uncertain(truth, evidence, reason)
         return replace(truth, success=False, evidence=[], confidence="low")
-    details = dict(getattr(truth, "details", None) or {})
     details["success_basis"] = details.get("success_basis") or "structure_change"
-    return replace(truth, success=True, evidence=kept, confidence="high", details=details)
+    confidence = "medium" if order_by_changed and kept == ["query_struct_diff"] else "high"
+    return replace(truth, success=True, evidence=kept, confidence=confidence, details=details)
 
 
 def payload_candidates_from_sample(payload: dict | None) -> list[dict]:

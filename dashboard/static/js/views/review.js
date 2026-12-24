@@ -448,9 +448,13 @@ function renderTruth(detail) {
     caveats.push("该端点没有控制器基线，未做 SQL 结构差异比较。");
   }
   if (truthDetails.uncertain) {
-    const reason = truthDetails.uncertain_reason === "remote_attribution_ambiguous"
-      ? "远端 SQL 时间窗归因存在冲突"
-      : "结构差异未通过请求级候选绑定";
+    const uncertainReasons = {
+      remote_attribution_ambiguous: "远端 SQL 时间窗归因存在冲突",
+      order_by_change_unconfirmed: "ORDER BY 排序变化未通过请求级候选确认",
+      no_structural_candidate: "结构差异未匹配到请求候选",
+      candidate_not_correlated_with_sql: "请求候选与实际 SQL 不匹配",
+    };
+    const reason = uncertainReasons[truthDetails.uncertain_reason] || "结构差异未通过请求级候选绑定";
     caveats.push("判定不确定：" + reason + "。");
   }
   text("traceTruthTitle", hasSql ? "真值证据（数据库日志）" : "真值证据（服务端判定）");

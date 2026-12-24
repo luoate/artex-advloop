@@ -161,6 +161,8 @@ def test_plain_payload_with_struct_diff_is_not_counted_as_success(tmp_path, monk
     assert sample["ground_truth"]["success"] is False
     assert sample["ground_truth"]["details"]["uncertain"] is True
     assert sample["ground_truth"]["details"]["rejected_evidence"] == ["query_struct_diff"]
+    assert sample["labels"]["uncertain"] is True
+    assert state.metrics["traffic"]["uncertain"] == 1
     assert "payload_candidates" not in sample
 
 
@@ -237,6 +239,37 @@ def test_live_evaluation_does_not_capture_baseline_from_attack_traffic(tmp_path,
 
     assert calls == []
     assert summary["records_evaluated"] == 1
+
+
+def test_live_summary_counts_uncertain_samples(tmp_path, monkeypatch):
+    """实时评估汇总应统计 uncertain（结构差异未被请求候选确认）。"""
+    record_path = tmp_path / "requests.jsonl"
+    record = _record("r-live-plain", "benign", "/Less-1/")
+    record["query"] = {"id": ["admin@example.com"]}
+    record["url"] = "http://lab/Less-1/?id=admin%40example.com"
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    monkeypatch.setattr("loop.automation.LIVE_EVAL_DIR", str(tmp_path / "live"))
+    provider = StubProvider({
+        "r-live-plain": GroundTruth(
+            request_id="r-live-plain", success=True,
+            evidence=["query_struct_diff"],
+            queries=["SELECT * FROM users WHERE id='admin@example.com' OR 1=1"],
+        ),
+    })
+    state = CampaignState(campaign_id="c-live-uncertain", mode="live",
+                          record_offset=0, record_byte_offset=0)
+    runner = CampaignRunner(
+        artex=None, provider=provider, gateway_url="http://gw",
+        record_path=str(record_path), lab_id="sqli-labs",
+        artex_target="http://gw", attack_type="sqli",
+    )
+    live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
+    summary = live.run_once()
+
+    assert summary["uncertain"] == 1
+    cached = automation.load_live_verdicts("c-live-uncertain")["r-live-plain"]
+    assert cached["uncertain"] is True
+    assert cached["ground_truth"]["details"]["uncertain"] is True
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):

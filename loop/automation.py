@@ -755,6 +755,7 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "attack_type": attack_type,
             "family": payload["family"] or family,
             "success": bool(truth.success) if truth is not None else False,
+            "uncertain": _truth_uncertain(truth),
             "evaded": bool(
                 truth and truth.success
                 and not is_positive_label(detection.get("label"), attack_type)
@@ -782,6 +783,12 @@ def _confirm_record_truth(record: dict, truth):
     if truth is None:
         return None
     return confirm_truth(truth, request_candidates(record))
+
+
+def _truth_uncertain(truth) -> bool:
+    """读取真值详情里的 uncertain 标记（结构差异未被请求级绑定确认等）。"""
+    details = getattr(truth, "details", None) if truth is not None else None
+    return bool(isinstance(details, dict) and details.get("uncertain"))
 
 
 def _has_payload(sample: dict) -> bool:
@@ -823,6 +830,7 @@ def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
         "payload_requests": 0,
         "successful_attempts": 0,
         "successful_techniques": 0,
+        "uncertain": 0,
         "error": error,
     }
     data.update(extra)
@@ -832,6 +840,7 @@ def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
 def _settled_evaluation(state: CampaignState, records_total: int) -> dict:
     """根据刚刚完成的权威评估结果生成已结算状态。"""
     evasion = (state.metrics or {}).get("evasion") or {}
+    traffic = (state.metrics or {}).get("traffic") or {}
     now = now_iso()
     return _evaluation_state(
         "settled",
@@ -845,6 +854,7 @@ def _settled_evaluation(state: CampaignState, records_total: int) -> dict:
         payload_requests=state.payload_requests,
         successful_attempts=evasion.get("successful_attempts", 0),
         successful_techniques=evasion.get("successful_techniques", 0),
+        uncertain=traffic.get("uncertain", 0),
     )
 
 
@@ -1135,6 +1145,7 @@ class _LiveEvaluator:
             "flagged": flagged,
             "is_attack": is_attack,
             "evaded": bool(success and not flagged),
+            "uncertain": _truth_uncertain(truth) if confirmed else False,
             "payload_present": payload_present,
             "family": family,
             "success_group": success_group,
@@ -1175,6 +1186,7 @@ class _LiveEvaluator:
                 entry["success_group"] for entry in successful if entry["success_group"]
             }),
             "evaded": sum(1 for entry in successful if entry["evaded"]),
+            "uncertain": sum(1 for entry in entries if entry.get("uncertain")),
             "families": families,
         }
 
@@ -1214,6 +1226,7 @@ class _LiveEvaluator:
                 "payload_requests": summary["payload_requests"],
                 "successful_attempts": summary["successful_attempts"],
                 "successful_techniques": summary["successful_techniques"],
+                "uncertain": summary.get("uncertain", 0),
                 "error": "",
             }
             save_campaign(self.state)
@@ -1768,6 +1781,7 @@ class CampaignRunner:
         state.benign = benign
         state.payload_requests = sum(1 for s in samples if _has_payload(s))
         state.payloads = state.samples
+        uncertain = sum(1 for s in samples if s["labels"].get("uncertain"))
         families: dict[str, int] = {}
         for sample in samples:
             family = sample["payload"]["family"]
@@ -1781,6 +1795,7 @@ class CampaignRunner:
                 "requests": len(samples),
                 "attack_attempts": state.samples,
                 "benign_traffic": state.benign,
+                "uncertain": uncertain,
                 # 实时流量没有经过策展的正常语料集，检测器误报可能表现为“它正确标记了
                 # 一次攻击尝试”。因此这里的 precision 与基准测试不可直接比较。
                 "note": "precision not meaningful on live traffic without a benign set",

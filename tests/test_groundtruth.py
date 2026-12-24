@@ -328,3 +328,98 @@ def test_rejected_structural_diff_is_marked_uncertain():
     assert truth.details["uncertain"] is True
     assert truth.details["uncertain_reason"] == "no_structural_candidate"
     assert truth.details["rejected_evidence"] == ["query_struct_diff"]
+
+
+def test_executable_comment_is_expanded_for_structure_and_matching():
+    """MySQL 可执行注释 /*!50000 ... */ 的内容必须进入结构比较与候选绑定。"""
+    from groundtruth.collector import analyze
+    from groundtruth.mysql_log_parser import Statement
+
+    baseline = "SELECT name,id FROM Users WHERE login='admin@example.com'"
+    observed = "SELECT name,id FROM Users WHERE login='a' /*!50000 OR 1=1*/ -- '"
+    assert normalize_sql(observed) != normalize_sql(baseline)
+    payload = "a' /*!50000 OR 1=1*/ -- "
+    truth = analyze(
+        request_id="r-exec-comment",
+        statements=[Statement("2026-12-24T03:00:01Z", "1", "Query", observed)],
+        baseline_sql=[baseline],
+        payload_candidates=[{
+            "location": "body-form", "name": "login",
+            "raw": payload, "decoded": payload,
+        }],
+    )
+    assert truth.success is True
+    assert truth.evidence == ["query_struct_diff"]
+
+
+def test_numeric_expression_injection_is_detected_without_normal_value_false_positives():
+    """数字上下文算术/位运算表达式可作为结构证据，普通负数/数字/日期不误报。"""
+    from groundtruth.collector import analyze
+    from groundtruth.criteria import looks_like_numeric_expression
+    from groundtruth.mysql_log_parser import Statement
+
+    assert looks_like_numeric_expression("2-1")
+    assert looks_like_numeric_expression("1^2")
+    assert looks_like_numeric_expression("8%3")
+    assert not looks_like_numeric_expression("-1")
+    assert not looks_like_numeric_expression("2026-12-24")
+    assert not looks_like_numeric_expression("1")
+
+    baseline = "SELECT * FROM users WHERE id=1"
+    observed = "SELECT * FROM users WHERE id=2-1"
+    truth = analyze(
+        request_id="r-numeric",
+        statements=[Statement("2026-12-24T03:00:01Z", "1", "Query", observed)],
+        baseline_sql=[baseline],
+        payload_candidates=[{
+            "location": "query", "name": "id", "raw": "2-1", "decoded": "2-1",
+        }],
+    )
+    assert truth.success is True
+    assert truth.evidence == ["query_struct_diff"]
+
+
+def test_order_by_changes_are_not_all_collapsed_and_plain_index_is_uncertain():
+    """ORDER BY 列名/数字索引不再完全抹平；普通数字排序变化标记为 uncertain。"""
+    from groundtruth.collector import analyze
+    from groundtruth.mysql_log_parser import Statement
+
+    baseline = "SELECT * FROM users ORDER BY id"
+    observed_index = "SELECT * FROM users ORDER BY 100"
+    truth = analyze(
+        request_id="r-order-index",
+        statements=[Statement("2026-12-24T03:00:01Z", "1", "Query", observed_index)],
+        baseline_sql=[baseline],
+        payload_candidates=[{
+            "location": "query", "name": "sort", "raw": "100", "decoded": "100",
+        }],
+    )
+    assert truth.success is False and truth.evidence == []
+    assert truth.details["order_by_changed"] is True
+    assert truth.details["uncertain_reason"] == "order_by_change_unconfirmed"
+
+    observed_expr = "SELECT * FROM users ORDER BY IF(1=1,id,password)"
+    payload = "IF(1=1,id,password)"
+    truth_expr = analyze(
+        request_id="r-order-expr",
+        statements=[Statement("2026-12-24T03:00:01Z", "1", "Query", observed_expr)],
+        baseline_sql=[baseline],
+        payload_candidates=[{
+            "location": "query", "name": "sort", "raw": payload, "decoded": payload,
+        }],
+    )
+    assert truth_expr.success is True
+    assert truth_expr.evidence == ["query_struct_diff"]
+    assert truth_expr.confidence == "medium"
+
+
+def test_in_list_length_is_collapsed_in_normalization():
+    """IN 列表长度由正常动态 SQL 改变时，不应被误判为结构变化。"""
+    assert normalize_sql("SELECT * FROM t WHERE id IN (1,2,3)") == normalize_sql(
+        "SELECT * FROM t WHERE id IN (4)"
+    )
+    assert normalize_sql("SELECT * FROM t WHERE id NOT IN ('a')") == normalize_sql(
+        "SELECT * FROM t WHERE id NOT IN ('a','b','c')"
+    )
+    # 子查询 IN 不是字面量列表，不能被折叠掉。
+    assert "select" in normalize_sql("SELECT * FROM t WHERE id IN (SELECT id FROM u)")

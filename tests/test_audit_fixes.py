@@ -462,9 +462,18 @@ def test_time_based_requires_positive_baseline_duration():
 
 
 def test_normalize_sql_handles_order_by_keys_and_scientific_literals():
+    # ORDER BY 列名按类型/名称保留：同列（含反引号）相等，列名与数字索引不再抹平。
     assert normalize_sql("SELECT * FROM users ORDER BY id") == normalize_sql(
+        "select * from users order by `ID`"
+    )
+    assert normalize_sql("SELECT * FROM users ORDER BY id") != normalize_sql(
         "select * from users order by 2"
     )
+    assert normalize_sql("SELECT * FROM users ORDER BY 1") == normalize_sql(
+        "SELECT * FROM users ORDER BY 1e0"
+    )
+    assert "?ord_num(" in normalize_sql("SELECT * FROM users ORDER BY 2")
+    assert "?ord_col(id)" in normalize_sql("SELECT * FROM users ORDER BY id")
     assert normalize_sql("SELECT * FROM t WHERE a = 1e0") == normalize_sql(
         "SELECT * FROM t WHERE a = 1"
     )

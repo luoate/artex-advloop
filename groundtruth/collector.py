@@ -50,7 +50,7 @@ from groundtruth.mysql_log_parser import (
     data_statements,
     parse_general_log,
 )
-from groundtruth.query_diff import first_difference, normalize_sql
+from groundtruth.query_diff import first_difference, normalize_sql, order_by_clause
 
 # 服务端真值可采信的证据类别。任意命中都会使请求判定为 success=True。
 Evidence = Literal[
@@ -308,6 +308,12 @@ def analyze(
         "execution_verified": False,
         "baseline_status": "present" if baseline_sqls else "no_baseline",
     }
+    observed_orders = {order_by_clause(sql) for sql in observed_sqls} - {""}
+    baseline_orders = {order_by_clause(sql) for sql in baseline_sqls} - {""}
+    details["order_by_changed"] = bool(
+        observed_orders
+        and (not baseline_sqls or any(order not in baseline_orders for order in observed_orders))
+    )
 
     # 一个页面可能执行多条查询（如 DVWA medium 页面还会统计行数）。
     # 仅在报告时把最后一条观测语句当作“被测查询”，但比较时使用完整基线集合，
