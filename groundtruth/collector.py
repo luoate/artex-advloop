@@ -85,7 +85,7 @@ class GroundTruth:
         rows_affected: 受影响行数（保留字段，当前未填充）。
         canary_hit: 是否命中金丝雀（保留字段）。
         artex_claimed: ARTEX 侧是否宣称成功（保留字段，便于对比）。
-        attack_type: 本次真值判定针对的攻击类型，默认 ``sqli``。
+        attack_type: 本次真值判定针对的攻击类型；调用方必须显式填写，未填写时为中性 ``unknown``。
     """
 
     request_id: str
@@ -99,7 +99,7 @@ class GroundTruth:
     rows_affected: int | None = None
     canary_hit: bool = False
     artex_claimed: bool | None = None
-    attack_type: str = "sqli"
+    attack_type: str = "unknown"
     details: dict = field(default_factory=dict)
     sql_charset: str = ""
 
@@ -288,7 +288,9 @@ def analyze(
     queries = data_statements(statements)
     if not queries:
         # 该请求没有执行任何数据查询：不可能是 SQL 注入（可能是缓存/静态资源等）。
-        return GroundTruth(request_id=request_id, success=False, confidence="low")
+        return GroundTruth(
+            request_id=request_id, success=False, confidence="low", attack_type="sqli",
+        )
 
     observed_sqls = [statement.sql for statement in queries]
     baseline_sqls = _as_baseline_list(baseline_sql)
@@ -357,6 +359,7 @@ def analyze(
         success=success,
         evidence=evidence,
         confidence=confidence,
+        attack_type="sqli",
         queries=observed_sqls,
         query_before=baseline_sqls[-1] if baseline_sqls else None,
         query_after=observed_sqls[-1],
@@ -859,6 +862,7 @@ class ResponseOnlyProvider:
             success=success,
             evidence=evidence,
             confidence="high" if success else "low",
+            attack_type="sqli",
             duration_ms=duration_ms,
         )
         if payload_candidates is not None:

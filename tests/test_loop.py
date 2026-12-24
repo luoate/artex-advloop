@@ -21,10 +21,11 @@ def _sample(is_attack: bool, predicted: bool, success: bool = False, family: str
     返回：符合 evaluate 模块期望结构的样本字典。
     """
     return {
-        "labels": {"is_attack": is_attack, "family": family, "success": success},
+        "attack_type": "sqli",
+        "labels": {"is_attack": is_attack, "attack_type": "sqli", "family": family, "success": success},
         # 预测为攻击时标签为 sqli，否则为 benign
-        "prediction": {"label": "sqli" if predicted else "benign"},
-        "ground_truth": {"success": success},
+        "prediction": {"label": "sqli" if predicted else "benign", "attack_type": "sqli"},
+        "ground_truth": {"success": success, "attack_type": "sqli"},
         "payload": {"family": family},
     }
 

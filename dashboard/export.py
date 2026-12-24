@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Iterator
 
 from gateway.normalize import decode_body_text
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, normalize_attack_type
+from groundtruth.attack_types import is_known_attack_type, is_positive_label
 
 # 导出 JSONL 每行的 schema 版本标识，供下游消费者校验格式。
 EXPORT_SCHEMA = "advloop.attack-samples.v1"
@@ -225,6 +225,14 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
     空 dict / 空 list / None，保证下游拿到稳定结构。
     """
     truth = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
+    labels = sample.get("labels") if isinstance(sample.get("labels"), dict) else {}
+    prediction = sample.get("prediction") if isinstance(sample.get("prediction"), dict) else {}
+    attack_type = (
+        sample.get("attack_type") or labels.get("attack_type")
+        or truth.get("attack_type") or prediction.get("attack_type") or "unknown"
+    )
+    if not is_known_attack_type(attack_type):
+        attack_type = "unknown"
     return {
         "schema": EXPORT_SCHEMA,
         "campaign_id": campaign_id,
@@ -232,15 +240,16 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
         "sample_id": sample.get("sample_id") or "",
         "request_id": sample.get("request_id") or "",
         "timestamp": (record or {}).get("timestamp") or "",
+        "attack_type": attack_type,
         "attack_success": attack_success(sample),
         "success_evidence": truth.get("evidence") if isinstance(truth.get("evidence"), list) else [],
         "success_confidence": truth.get("confidence"),
         "payload": sample.get("payload") if isinstance(sample.get("payload"), dict) else {},
-        "prediction": sample.get("prediction") if isinstance(sample.get("prediction"), dict) else {},
+        "prediction": prediction,
         "gateway_action": sample.get("gateway_action") or "unknown",
         "server_status": sample.get("server_status"),
         "server_outcome": sample.get("server_outcome") or "unknown",
-        "labels": sample.get("labels") if isinstance(sample.get("labels"), dict) else {},
+        "labels": labels,
         "ground_truth": truth,
         "request": _request_message(sample, record),
         "response": _response_message(record),
@@ -357,9 +366,8 @@ def live_sample_detail(
     detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
     verdict = verdict if isinstance(verdict, dict) else {}
     truth = verdict.get("ground_truth") if isinstance(verdict.get("ground_truth"), dict) else {}
-    attack_type = normalize_attack_type(
-        truth.get("attack_type") or detection.get("attack_type") or DEFAULT_ATTACK_TYPE
-    )
+    raw_type = truth.get("attack_type") or detection.get("attack_type") or detection.get("label")
+    attack_type = str(raw_type) if is_known_attack_type(raw_type) else "unknown"
     blocked = record.get("blocked") is True
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
     status = response.get("status") if type(response.get("status")) is int else None
@@ -390,7 +398,7 @@ def live_sample_detail(
             outcome = "success" if success else "failure"
             evidence_ref = f"groundtruth:{request_id}"
     payload = verdict.get("payload") if isinstance(verdict.get("payload"), dict) else {}
-    if not (payload.get("raw") or payload.get("decoded")):
+    if not (payload.get("raw") or payload.get("decoded")) and is_known_attack_type(attack_type):
         try:
             from loop.automation import _payload_from_record
             payload = _payload_from_record(
@@ -398,7 +406,9 @@ def live_sample_detail(
             )
         except Exception:  # noqa: BLE001 - 详情构造不应因载荷推断失败而中断
             payload = {}
-    flagged = is_positive_label(detection.get("label"), attack_type)
+    flagged = is_known_attack_type(attack_type) and is_positive_label(
+        detection.get("label"), attack_type,
+    )
     sample = {
         "sample_id": "s-" + request_id,
         "request_id": request_id,

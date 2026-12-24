@@ -77,6 +77,7 @@ def _runner(provider) -> CampaignRunner:
         record_path="/dev/null",
         lab_id="sqli-labs",
         artex_target="http://gw",
+        attack_type="sqli",
     )
 
 
@@ -372,6 +373,7 @@ def _run_runner(tmp_path, monkeypatch, timeout_min=10, **runner_kwargs):
         record_path=str(record),
         lab_id="sqli-labs",
         artex_target="http://gw",
+        attack_type="sqli",
         **runner_kwargs,
     )
     state = CampaignState(campaign_id="c-extend", mode="live", goal="测试")
@@ -429,7 +431,7 @@ def test_non_positive_timeout_disables_deadline_and_allows_large_timeout(tmp_pat
         runner = CampaignRunner(
             artex=artex, provider=StubProvider({}), gateway_url="http://gw",
             record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
-            max_extensions=0,
+            attack_type="sqli", max_extensions=0,
         )
         state = CampaignState(campaign_id=f"c-timeout-{index}", mode="live", goal="测试")
         runner.run(state, timeout_min=minutes)
@@ -482,7 +484,7 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
     runner = CampaignRunner(
         artex=CaptureArtex(), provider=StubProvider({}), gateway_url="http://gw",
         record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
-        max_extensions=0,
+        attack_type="sqli", max_extensions=0,
     )
     runner.run(CampaignState(campaign_id="c-goal", mode="live", goal="测试"), timeout_min=10)
     assert "注入实际成功" in captured["goal"]
@@ -539,6 +541,7 @@ def test_no_param_page_and_parameterized_request_have_distinct_endpoint_keys():
     runner = CampaignRunner(
         artex=None, provider=StubProvider({}), gateway_url="http://gw",
         record_path="/dev/null", lab_id="dvna", artex_target="http://gw",
+        attack_type="sqli",
     )
     page = {
         "method": "GET", "path": "/app/modifyproduct", "query": {},
@@ -655,11 +658,12 @@ def test_live_runner_marks_active_campaign_during_artex_run(tmp_path, monkeypatc
     record.write_text("", encoding="utf-8")
     runner = CampaignRunner(
         artex=MarkerArtex(), provider=StubProvider({}), gateway_url="http://gw",
-        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw", max_extensions=0,
+        record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
+        attack_type="sqli", max_extensions=0,
     )
     runner.run(CampaignState(campaign_id="c-marker", mode="live", goal="测试"), timeout_min=10)
 
-    assert seen == [{"campaign_id": "c-marker", "lab_id": "sqli-labs"}]
+    assert seen == [{"campaign_id": "c-marker", "lab_id": "sqli-labs", "attack_type": "sqli"}]
     assert not marker.exists()
 
 

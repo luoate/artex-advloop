@@ -43,7 +43,9 @@ def test_attack_type_registry_exposes_metadata_and_labels():
     assert not is_positive_label("sqli", "xss")
     assert not is_positive_label(None, "xss")
     assert is_attack_prediction({"label": "xss"}, "xss")
-    assert normalize_attack_type(None) == "sqli"
+    with pytest.raises(ValueError):
+        normalize_attack_type(None)
+    assert normalize_attack_type(None, default="sqli") == "sqli"
     assert normalize_attack_type("xss") == "xss"
     with pytest.raises(ValueError):
         normalize_attack_type("unknown")
@@ -122,11 +124,11 @@ def test_migration_moves_legacy_sqli_family_to_family():
     assert not migrate_attack_types.migrate_sample(row)
 
 
-def test_detection_and_ground_truth_defaults_carry_attack_type():
+def test_detection_and_ground_truth_defaults_are_neutral_unknown():
     result = DetectionResult(label="sqli", score=0.9, detector_name="rules", detector_version="v0")
-    assert result.attack_type == "sqli"
+    assert result.attack_type == "unknown"
     truth = GroundTruth(request_id="r-1", success=True)
-    assert truth.attack_type == "sqli"
+    assert truth.attack_type == "unknown"
 
 
 def test_shipped_lab_manifests_and_catalog_are_valid():
@@ -375,7 +377,7 @@ def test_review_and_summary_support_xss_samples(tmp_path):
 def test_automation_sample_metrics_follow_attack_type(tmp_path, monkeypatch):
     class _Provider:
         def verdict(self, request_id, *args, **kwargs):
-            return GroundTruth(request_id=request_id, success=True, attack_type="xss")
+            return GroundTruth(request_id=request_id, success=True, evidence=["xss_reflected"], attack_type="xss")
 
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
     record = {
@@ -523,20 +525,21 @@ def test_orchestrator_attach_ground_truth_preserves_attack_type(tmp_path):
 
     class _Provider:
         def verdict(self, request_id, *args, **kwargs):
-            return GroundTruth(request_id=request_id, success=True)
+            return GroundTruth(request_id=request_id, success=True, evidence=["xss_reflected"], attack_type="xss")
 
     path = tmp_path / "samples.jsonl"
     path.write_text(json.dumps({
         "request_id": "r-1",
         "request": {"method": "GET", "url": "http://lab/search?q=1"},
-        "payload": {"location": "query", "param": "q", "raw": "' OR 1=1-- ", "decoded": "' OR 1=1-- ", "family": "union"},
+        "payload": {"location": "query", "param": "q", "raw": "<script>alert(1)</script>",
+                    "decoded": "<script>alert(1)</script>", "family": "script"},
         "prediction": {"label": "benign", "score": 0.1, "attack_type": "xss"},
         "response": {"status": 200},
         "labels": {"attack_type": "xss"},
     }) + "\n", encoding="utf-8")
-    orchestrator.attach_ground_truth(str(path), _Provider(), "example")
+    orchestrator.attach_ground_truth(str(path), _Provider(), "example", "xss")
     row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
     assert row["labels"]["attack_type"] == "xss"
-    assert row["labels"]["family"] == "union"
+    assert row["labels"]["family"] == "script"
     assert row["labels"]["evaded"] is True
     assert row["ground_truth"]["attack_type"] == "xss"

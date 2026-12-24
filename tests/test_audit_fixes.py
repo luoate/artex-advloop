@@ -71,6 +71,7 @@ def _make_runner(record, artex, **kwargs):
         record_path=str(record),
         lab_id="sqli-labs",
         artex_target="http://gw",
+        attack_type="sqli",
         **kwargs,
     )
 
@@ -291,7 +292,7 @@ def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
     runner = CampaignRunner(
         artex=_LiveArtex(), provider=_SuccessProvider(), gateway_url="http://gw",
         record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
-        max_extensions=0,
+        attack_type="sqli", max_extensions=0,
     )
     runner.run(state, timeout_min=10)
     assert len(seen_mid_run) == 1
@@ -346,7 +347,7 @@ def test_live_evaluator_marks_unflushed_request_pending_then_confirms(tmp_path, 
     runner = CampaignRunner(
         artex=_DoneArtex(), provider=provider, gateway_url="http://gw",
         record_path=str(record), lab_id="sqli-labs", artex_target="http://gw",
-        max_extensions=0,
+        attack_type="sqli", max_extensions=0,
     )
     live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
     summary = live.run_once()

@@ -163,6 +163,7 @@ def test_sample_summary_reports_gateway_block_and_forward():
     """
     base = {
         "request": {"method": "GET", "url": "http://lab/Less-1/?id=1"},
+        "attack_type": "sqli",
         "prediction": {"label": "sqli", "score": 1.0, "hits": ["tautology"]},
         "payload": {
             "raw": "1' OR 1=1", "decoded": "1' OR 1=1",

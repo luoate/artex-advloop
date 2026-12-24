@@ -196,6 +196,7 @@ def test_service_crud_endpoints_update_catalog(tmp_path, monkeypatch):
     client, models = _client_setup(tmp_path, monkeypatch)
     created = client.post("/api/detector/services", json={
         "base_url": " http://10.0.0.5:8091/ ", "name": "Remote A",
+        "attack_types": ["sqli"],
     })
     assert created.status_code == 200
     profile = created.json()["profile"]
@@ -208,7 +209,9 @@ def test_service_crud_endpoints_update_catalog(tmp_path, monkeypatch):
     assert profile["attack_types"] == ["sqli"]
 
     # 名称留空时按地址生成展示名
-    second = client.post("/api/detector/services", json={"base_url": "http://10.0.0.6:8091"})
+    second = client.post("/api/detector/services", json={
+        "base_url": "http://10.0.0.6:8091", "attack_types": ["xss"],
+    })
     assert second.status_code == 200
     assert second.json()["profile"]["name"].startswith("HTTP · 10.0.0.6:8091")
 

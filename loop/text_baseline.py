@@ -1,4 +1,5 @@
 # 本模块实现文本离线基线：读取带标签的 CSV 语料（source/text/label），
+# SQLi 专用隔离工具：规则 v0 历史基线复现固定以 sqli 为目标，不参与多攻击类型公共闭环。
 # 排除来自训练数据源的文本与去空白后的重复文本，用规则检测器 rules v0 打分，
 # 并通过 archive_offline_evaluation 冻结为离线评估档案。
 # 用途：在无实时网关的情况下，为纯文本 SQLi 检测提供可复现的基准指标。
@@ -199,6 +200,7 @@ def run_text_baseline(csv_path: Path, destination: Path) -> dict:
         "source": "labeled-csv",
         "lab_id": "offline-text",
         "lab_profile": "single-query-value-v1",
+        "attack_type": "sqli",
         "gateway_mode": "offline",
         "detector": {"name": detector.name, "version": detector.version, "threshold": detector.threshold},
         "baseline_version": None,

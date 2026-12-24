@@ -26,16 +26,12 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE, is_known_attack_type, labels_for, normalize_attack_type,
-)
+from groundtruth.attack_types import is_known_attack_type, labels_for, normalize_attack_type
 
 # 档案格式版本：读取时要求 manifest.schema_version 严格等于该值。
 SCHEMA_VERSION = 1
 # 评估器版本标识，会拼接 manifest 摘要组成 evaluation_id，便于追溯报告由哪版逻辑生成。
 EVALUATOR_VERSION = "archive-v1"
-# 默认（SQLi）独立真值标签集合；其他攻击类型由 labels_for(attack_type) 给出。
-LABELS = labels_for(DEFAULT_ATTACK_TYPE)
 # 允许的独立标签来源：人工策展用例、人工复核；旧版推断标签不在此列。
 LABEL_SOURCES = ("curated_case", "human_review")
 # 服务端注入结果枚举。
@@ -110,10 +106,9 @@ def _manifest(data: dict) -> dict:
     baseline = data.get("baseline_version")
     if baseline is not None:
         _required_text(baseline, "baseline_version")
-    try:
-        attack_type = normalize_attack_type(data.get("attack_type"), default=DEFAULT_ATTACK_TYPE)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
+    if data.get("attack_type") in (None, ""):
+        raise ValueError("attack_type is required")
+    attack_type = normalize_attack_type(data.get("attack_type"))
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "campaign_id": _required_text(data.get("campaign_id"), "campaign_id"),
@@ -175,7 +170,7 @@ def _request(data: dict) -> dict:
     return context
 
 
-def _prediction(data: dict, detector: dict, attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+def _prediction(data: dict, detector: dict, attack_type: str) -> dict:
     """校验并规范化检测器预测记录。
 
     参数：
@@ -184,7 +179,7 @@ def _prediction(data: dict, detector: dict, attack_type: str = DEFAULT_ATTACK_TY
     返回：
       仅含 label/error 及可选 score/latency_ms 的字典；缺失字段显式为 None。
     异常：
-      ValueError: name/version 与档案检测器冲突；label 不在 LABELS；
+      ValueError: name/version 与档案检测器冲突；label 不在该攻击类型的合法标签内；
                   error 不在允许枚举；label 与 error 同时存在；
                   score 不在 [0,1]（或为 bool/非数字）；latency_ms 为负或无穷大。
     说明：
@@ -463,7 +458,7 @@ def _ratio(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
 
 
-def detection_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+def detection_report(samples: list[dict], attack_type: str) -> dict:
     """仅对“已有独立真值标签且预测有效”的样本计算检测指标，并报告覆盖情况。
 
     参数：
@@ -471,15 +466,15 @@ def detection_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE
     返回：
       {
         total/tp/fp/tn/fn           : 有效预测样本上的混淆矩阵，
-                                      真值 = request_label（sqli 为正类），
-                                      预测 = prediction.label（sqli 为正类）；
+                                      真值 = request_label（当前攻击类型 ID 为正类），
+                                      预测 = prediction.label（当前攻击类型 ID 为正类）；
         recall/precision/fpr/accuracy: 基于上述四格；分母为 0 时为 None；
         end_to_end_detection_rate   : TP / (TP + FN + 正类预测失败数)，
-                                      把预测缺失/失败的 SQLi 也计入召回分母，
+                                      把预测缺失/失败的正类样本也计入召回分母，
                                       衡量端到端不漏报的能力；
         valid_prediction_coverage   : total / known_labels，即独立标注样本中
                                       成功给出有效预测的比例；
-        known_labels                : 带独立标签（sqli/benign）的全部样本数；
+        known_labels                : 带独立标签（positive/benign）的全部样本数；
         excluded                    : pending_label（标签为 unknown 的样本数）与
                                       missing_or_failed_prediction（预测为空的已标注样本数）；
         missing_or_failed_positive/negative_predictions: 按真值正/负拆分的预测失败数。
@@ -509,7 +504,7 @@ def detection_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE
         "precision": _ratio(tp, tp + fp),
         "fpr": _ratio(fp, fp + tn),
         "accuracy": _ratio(tp + tn, total),
-        # 端到端检出率：预测失败的 SQLi 也视为漏报，纳入分母。
+        # 端到端检出率：预测失败的正类样本也视为漏报，纳入分母。
         "end_to_end_detection_rate": _ratio(tp, tp + fn + positive_failures),
         "valid_prediction_coverage": _ratio(total, known),
         "known_labels": known,
@@ -522,17 +517,18 @@ def detection_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE
     }
 
 
-def _server_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+def _server_report(samples: list[dict], attack_type: str) -> dict:
     """统计全量样本与该攻击类型真值样本的服务端结果分布。
 
     参数：
       samples: 归一化样本列表。
     返回：
       {
+        attack_type        : 当前攻击类型 ID；
         outcomes           : 所有样本的 server_outcome 计数（含零值项）；
-        sqli_outcomes      : request_label == "sqli" 样本的 server_outcome 计数；
-        sqli_confirmed     : SQLi 样本中结果被确认（success + failure）的数量；
-        sqli_success_rate  : success / confirmed（无确认样本时为 None）。
+        attack_outcomes    : request_label == attack_type 样本的 server_outcome 计数；
+        attack_confirmed   : 该攻击类型样本中结果被确认（success + failure）的数量；
+        attack_success_rate: success / confirmed（无确认样本时为 None）。
       }
     说明：
       unknown 与 not_observed 表示未确认/未观测（例如被拦截或无法判断），
@@ -542,23 +538,16 @@ def _server_report(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) 
     overall = Counter(sample["server_outcome"] for sample in samples)
     attack = Counter(sample["server_outcome"] for sample in samples if sample["request_label"] == positive)
     confirmed = attack["success"] + attack["failure"]
-    report = {
+    return {
         "attack_type": positive,
         "outcomes": {outcome: overall[outcome] for outcome in OUTCOMES},
         "attack_outcomes": {outcome: attack[outcome] for outcome in OUTCOMES},
         "attack_confirmed": confirmed,
         "attack_success_rate": _ratio(attack["success"], confirmed),
     }
-    if positive == DEFAULT_ATTACK_TYPE:
-        report.update({
-            "sqli_outcomes": report["attack_outcomes"],
-            "sqli_confirmed": confirmed,
-            "sqli_success_rate": report["attack_success_rate"],
-        })
-    return report
 
 
-def _detection_by_location(samples: list[dict], attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+def _detection_by_location(samples: list[dict], attack_type: str) -> dict:
     """按请求输入位置（query/body-form/body-json/header）分组计算检测指标。
 
     参数：

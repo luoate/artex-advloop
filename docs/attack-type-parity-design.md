@@ -201,6 +201,8 @@ dashboard/server.py
 - 为 `labs/bwapp` 的 SSRF/XXE 共享基线补充配置说明；
 - 跑通全部 11 种攻击类型的并列性测试矩阵。
 
+> 状态（2026-12-24）：已完成。`loop/recovery.py`、`loop/cli.py`、`request_baseline.py`、`text_baseline.py` 的 SQLi 专用逻辑已显式隔离并标注，`capture` 等通用入口要求显式传入 `--attack-type`；`GatewayConfig`、规则检测器、模型 profile、`DetectionResult`、`GroundTruth` 与真值工厂移除了 SQLi 缺省，缺失/未知类型在运行时显式报错，良性结果统一为中性 `unknown`；`labs/bwapp/profile.json` 补充 SSRF/XXE 共享基线说明与配置约束；`tests/test_attack_parity.py` 新增覆盖全部 11 种类型的基线/真值/看板评审/归档导出/重评估/配置解析/前端元数据测试矩阵及缺失、未知类型反向用例，全量测试 480 项通过。
+
 ## 6. 验收标准
 
 满足以下条件后，视为攻击类型并列化完成：

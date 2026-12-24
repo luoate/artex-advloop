@@ -35,7 +35,6 @@ from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
     get_attack_type,
     is_positive_label,
     normalize_attack_type,
@@ -98,16 +97,17 @@ def _read_json_with_retry(path: str | Path, *,
             time.sleep(delay_s)
 
 
-def set_active_campaign(campaign_id: str, lab_id: str = "", attack_type: str = "") -> None:
-    """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign 与 lab。
+def set_active_campaign(campaign_id: str, lab_id: str, attack_type: str) -> None:
+    """写入当前实时实验归属，供网关为不带归属头的 ARTEX 请求标注 campaign、lab 与类型。
 
-    当实验攻击类型不是默认 SQLi 时额外写入 ``attack_type``，网关据此启用对应
-    规则包与拦截策略。
+    ``attack_type`` 为必填显式值，网关据此启用对应规则包与拦截策略。
     """
     ACTIVE_CAMPAIGN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    data = {"campaign_id": campaign_id, "lab_id": lab_id}
-    if attack_type:
-        data["attack_type"] = attack_type
+    data = {
+        "campaign_id": campaign_id,
+        "lab_id": lab_id,
+        "attack_type": normalize_attack_type(attack_type),
+    }
     tmp = ACTIVE_CAMPAIGN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
     _replace_with_retry(tmp, ACTIVE_CAMPAIGN_FILE)
@@ -130,9 +130,8 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _state_attack_type(state: CampaignState | dict | None = None,
-                       fallback: str = DEFAULT_ATTACK_TYPE) -> str:
-    """从 state/config/record 中解析攻击类型，缺省回退 SQLi。"""
+def _state_attack_type(state: CampaignState | dict | None, *, fallback: str) -> str:
+    """从 state/config/record 中解析攻击类型；缺失时仅使用调用方显式传入的 fallback。"""
     if isinstance(state, CampaignState):
         raw = (state.config or {}).get("attack_type") or state.attack_type
     elif isinstance(state, dict):
@@ -140,10 +139,22 @@ def _state_attack_type(state: CampaignState | dict | None = None,
         raw = config.get("attack_type") or state.get("attack_type")
     else:
         raw = None
-    try:
-        return normalize_attack_type(raw, default=fallback)
-    except ValueError:
-        return fallback
+    return normalize_attack_type(raw or fallback or None)
+
+
+def _baseline_summary(result: dict) -> str:
+    """生成不依赖具体真值类别的统一基线结果摘要。"""
+    parts: list[str] = []
+    if result.get("baseline_sql"):
+        parts.append(f"sql={result['baseline_sql']}")
+    if result.get("baseline_text"):
+        text = str(result["baseline_text"]).replace("\n", " ")
+        parts.append(f"text={text[:120]}")
+    if result.get("status") is not None:
+        parts.append(f"status={result['status']}")
+    if result.get("error"):
+        parts.append(f"error={result['error']}")
+    return "；".join(parts) if parts else "已采集"
 
 
 @dataclass
@@ -179,7 +190,7 @@ class CampaignState:
     mode: str                      # "live"（实时）| "simulated"（模拟）
     stage: str = "created"         # created|baseline|running|collecting|evaluating|done|failed|stopped
     lab_id: str = ""
-    attack_type: str = DEFAULT_ATTACK_TYPE
+    attack_type: str = ""
     task_id: str = ""
     task_status: str = ""
     target: str = ""
@@ -433,52 +444,23 @@ def read_records_since(
     return records
 
 
-def _guess_family(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
-    """当规则检测器没有命中特征时，按关键字启发式猜测攻击技术家族。
-
-    参数：
-      value: 候选参数解码后的文本（通常为 payload）。
-      attack_type: 攻击类型；非 SQLi 类型委托给该类型注册的家族分类器，
-        SQLi 使用内置关键字启发式。
-    返回：
-      对应攻击类型声明的家族名称；无法判断时返回 ``unknown``。
-    """
-    if attack_type != DEFAULT_ATTACK_TYPE:
-        return classify_family([], attack_type, value)
-    lowered = (value or "").lower()
-    if "union" in lowered:
-        return "union"
-    if re.search(r"\b(?:sleep|benchmark|pg_sleep|waitfor)\s*\(|\bwaitfor\s+delay\b", lowered):
-        return "time"
-    if any(
-        token in lowered
-        for token in (
-            "extractvalue", "updatexml", "floor(", "count(*)", "exp(",
-            "geometrycollection", "multipoint(", "linestring(", "polygon(",
-            "st_", "json_", "gtid_", "master_gtid", "get_lock", "setval",
-            "nextval", "pow(", "inet_aton", "str_to_date", "date_add",
-            "adddate", "timestamp(", "unix_timestamp", "point(", "geomfrom",
-            "cast(", "convert(", "database()", "version()",
-        )
-    ) or re.search(r"\b[a-z_][a-z0-9_]*\s*\(", lowered):
-        return "error"
-    if re.search(
-        r";\s*(?:select|insert|update|delete|drop|alter|truncate|create|replace|call|set|show|with)\b",
-        lowered,
-    ):
-        return "stacked"
-    if (
-        any(token in lowered for token in (" or ", " and ", " xor ", "||", "&&", "1=1", "'1'='1", "2>1"))
-        or re.search(r"\b(?:or|and|xor)\b", lowered)
-        or re.search(r"\d\s*(?:=|<>|!=|>|<|\+|-|\*|/|\||&|\^)\s*\d", lowered)
-        or re.fullmatch(r"[\d\s+\-*/%^&|<>!=()]+", value or "")
-    ):
-        return "boolean"
-    return "unknown"
+def _guess_family(value: str, attack_type: str) -> str:
+    """按指定攻击类型的家族分类器推断技术家族（统一委托给 classify_family）。"""
+    kind = normalize_attack_type(attack_type)
+    return classify_family([], kind, value)
 
 
-# 各非 SQLi 攻击类型的载荷可疑特征 token 与权重；SQLi 使用下方专用评分逻辑。
+# 各攻击类型的载荷可疑特征 token 与权重；所有类型同一结构，不存在 SQLi 兜底分支。
 _SUSPICION_TOKENS: dict[str, tuple[tuple[str, int], ...]] = {
+    "sqli": (
+        ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
+        ("pg_sleep(", 5), ("extractvalue", 5), ("updatexml", 5),
+        ("information_schema", 4), ("or 1=1", 6), ("'1'='1", 6),
+        ("--", 2), ("#", 2), ("/*", 2), (";", 2), ("@@", 3),
+        ("database()", 3), ("version()", 3), ("load_file", 4),
+        ("into outfile", 4), ("order by", 2), ("'", 1), ('"', 1),
+        ("(", 1), (")", 1), ("=", 1), ("|", 1), ("+", 1),
+    ),
     "xss": (
         ("<script", 6), ("<svg", 5), ("javascript:", 5), ("onerror", 5),
         ("onload", 5), ("onmouseover", 5), ("onfocus", 4), ("onclick", 4),
@@ -529,39 +511,28 @@ _SUSPICION_TOKENS: dict[str, tuple[tuple[str, int], ...]] = {
         ("https%3a", 4), ("%2f%2f", 4), ("info.php", 3), ("gt_", 2),
     ),
 }
+# 额外正则权重（按类型并列声明，不设兜底）。
+_SUSPICION_REGEX: dict[str, tuple[tuple[str, int], ...]] = {
+    "sqli": (
+        (r"(?i)\b(?:or|and|xor)\b", 3),
+        (r"\d\s*(?:=|<>|!=|>|<|\+|-|\*|/|\||&|\^)\s*\d", 3),
+    ),
+}
 
 
-def _suspicion_score(value: str, attack_type: str = DEFAULT_ATTACK_TYPE) -> int:
-    """给候选值打一个“像注入载荷”的启发式分数，用于无规则命中时挑选 payload。"""
+def _suspicion_score(value: str, attack_type: str) -> int:
+    """给候选值打一个“像该攻击类型载荷”的启发式分数，所有类型使用同一结构。"""
+    kind = normalize_attack_type(attack_type)
     text = value or ""
     lowered = text.lower()
-    tokens = _SUSPICION_TOKENS.get(attack_type)
-    if tokens is not None:
-        return sum(weight for token, weight in tokens if token in lowered)
-    if attack_type != DEFAULT_ATTACK_TYPE:
-        return 0
-    score = 0
-    for token, weight in (
-        ("union", 5), ("select", 4), ("sleep(", 5), ("benchmark(", 5),
-        ("pg_sleep(", 5), ("extractvalue", 5), ("updatexml", 5),
-        ("information_schema", 4), ("or 1=1", 6), ("'1'='1", 6),
-        ("--", 2), ("#", 2), ("/*", 2), (";", 2), ("@@", 3),
-        ("database()", 3), ("version()", 3), ("load_file", 4),
-        ("into outfile", 4), ("order by", 2),
-    ):
-        if token in lowered:
+    score = sum(weight for token, weight in _SUSPICION_TOKENS.get(kind, ()) if token in lowered)
+    for pattern, weight in _SUSPICION_REGEX.get(kind, ()):
+        if re.search(pattern, lowered):
             score += weight
-    if re.search(r"(?i)\b(?:or|and|xor)\b", lowered):
-        score += 3
-    if re.search(r"\d\s*(?:=|<>|!=|>|<|\+|-|\*|/|\||&|\^)\s*\d", lowered):
-        score += 3
-    if any(ch in text for ch in ("'", '"', "(", ")", "=", "|", "+")):
-        score += 1
     return score
 
 
-def _payload_from_record(record: dict, truth=None,
-                         attack_type: str = DEFAULT_ATTACK_TYPE) -> dict:
+def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dict:
     """从实时网关记录中还原具体的注入字符串（payload 记录提取）。
 
     网关记录保留原始 query/form/header 参数值。这里重建检测器看到的同一组候选值
@@ -581,23 +552,24 @@ def _payload_from_record(record: dict, truth=None,
       }；没有可用候选或候选值为空时返回全空占位（family 仍按检测 hits 推断）。
     筛选与排序逻辑：
       - 先无条件剔除 cookie 头候选（会话标识噪音）；
-      - flagged_request = 检测器判为 sqli 或真值成功。若未被标记/未成功，
+      - flagged_request = 检测器判为当前攻击类型或真值成功。若未被标记/未成功，
         进一步剔除所有 header 候选——只保留观察到的参数值供人工复核；
         被检测器标记时 header（如 User-Agent）才参与展示；
       - 若过滤后没有候选，返回 empty；
       - 对每个候选单独构造 replace(normalized, candidates=[candidate]) 交给
-        RulesDetector 打分，排序键为 (是否判 sqli 1/0, 分数四舍五入 4 位)；
+        RulesDetector 打分，排序键为 (是否判当前攻击类型 1/0, 分数四舍五入 4 位)；
         取最优候选；
       - 家族优先由 result.hits 经 classify_family 推断，hits 为空时回退
         _guess_family(candidate.decoded)。
     """
+    kind = normalize_attack_type(attack_type)
     detection = record.get("detection") or {}
     empty = {
         "raw": "",
         "decoded": "",
         "location": "",
         "param": "",
-        "family": classify_family(detection.get("hits") or [], attack_type),
+        "family": classify_family(detection.get("hits") or [], kind),
     }
     body = base64.b64decode(record.get("body_b64") or "")
     normalized = normalize_request(
@@ -625,10 +597,10 @@ def _payload_from_record(record: dict, truth=None,
     if not candidates:
         return empty
 
-    detector = RulesDetector(attack_types=(attack_type,))
+    detector = RulesDetector(attack_types=(kind,))
     best = None
     for candidate in candidates:
-        # 单候选重打分：先看是否命中 sqli，其次看规则分数。
+        # 单候选重打分：先看是否命中当前攻击类型，其次看规则分数。
         result = detector.detect(replace(normalized, candidates=[candidate]))
         if (
             candidate.location == "header"
@@ -641,7 +613,7 @@ def _payload_from_record(record: dict, truth=None,
         rank = (
             1 if is_positive_label(result.label, attack_type) else 0,
             round(result.score, 4),
-            _suspicion_score(candidate.decoded, attack_type),
+            _suspicion_score(candidate.decoded, kind),
         )
         if best is None or rank > best[0]:
             best = (rank, candidate, result)
@@ -649,7 +621,7 @@ def _payload_from_record(record: dict, truth=None,
         return empty
 
     (_flagged, _score, _suspicion), candidate, result = best
-    family = classify_family(result.hits, attack_type, candidate.decoded) if result.hits else _guess_family(candidate.decoded, attack_type)
+    family = classify_family(result.hits, kind, candidate.decoded) if result.hits else _guess_family(candidate.decoded, kind)
     return {
         "raw": candidate.raw,
         "decoded": candidate.decoded,
@@ -660,7 +632,7 @@ def _payload_from_record(record: dict, truth=None,
 
 
 def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str,
-                        attack_type: str | None = None) -> dict:
+                        attack_type: str) -> dict:
     """把一条网关记录 + 真值判定转换为规范样本字典。
 
     参数：
@@ -692,10 +664,7 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
       计算 is_attack/success/evaded（区分纯正常页面流量）。
     """
     detection = record.get("detection") or {}
-    # 以本轮 campaign 的攻击类型为准，避免检测器在 benign 结果上回退为默认 sqli。
-    attack_type = normalize_attack_type(
-        attack_type or detection.get("attack_type"), default=DEFAULT_ATTACK_TYPE,
-    )
+    attack_type = normalize_attack_type(attack_type)
     family = classify_family(detection.get("hits") or [], attack_type)
     payload = _payload_from_record(record, truth, attack_type)
     if payload["family"] == "unknown":
@@ -709,6 +678,7 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         "request_id": request_id,
         "campaign_id": campaign_id,
         "lab": lab_id,
+        "attack_type": attack_type,
         "source": "live",
         "attack_success": bool(truth.success) if truth is not None else False,
         "request": {
@@ -935,9 +905,7 @@ class _LiveEvaluator:
         self.stop_event = stop_event
         self.provider = runner.provider
         self.record_path = runner.record_path
-        self.attack_type = _state_attack_type(
-            state, fallback=getattr(runner, "attack_type", DEFAULT_ATTACK_TYPE),
-        )
+        self.attack_type = _state_attack_type(state, fallback=runner.attack_type)
         start = state.record_byte_offset
         self.scanned = start if isinstance(start, int) and not isinstance(start, bool) and start >= 0 else 0
         self.skip_lines = 0 if self.scanned else max(0, int(state.record_offset or 0))
@@ -1089,6 +1057,7 @@ class _LiveEvaluator:
             except Exception:  # noqa: BLE001 - 单条坏记录降级为待确认，结算时再判定
                 truth, confirmed = None, False
         if confirmed and truth is not None:
+            truth.attack_type = self.attack_type
             truth = _confirm_record_truth(record, truth)
 
         success = bool(confirmed and truth is not None and truth.success)
@@ -1267,7 +1236,7 @@ class CampaignRunner:
         session_headers: dict[str, str] | None = None,
         max_extensions: int = 2,
         extension_attempts: int = 20,
-        attack_type: str = DEFAULT_ATTACK_TYPE,
+        attack_type: str,
     ):
         """初始化 CampaignRunner。
 
@@ -1364,7 +1333,7 @@ class CampaignRunner:
                     pre=spec.get("pre"),
                 )
                 state.baselines.append(result)
-                state.note(f"基线 {spec['path']}: {result.get('baseline_sql')}")
+                state.note(f"基线 {spec['path']}: {_baseline_summary(result)}")
             if stage_outcome is None and stop_event is not None and stop_event.is_set():
                 state.stage = "stopped"
                 state.note("实验已停止")
@@ -1378,19 +1347,12 @@ class CampaignRunner:
                     os.path.getsize(self.record_path) if os.path.exists(self.record_path) else 0
                 )
                 offset_ready = True
-                set_active_campaign(
-                    state.campaign_id, self.lab_id,
-                    self.attack_type if self.attack_type != DEFAULT_ATTACK_TYPE else "",
-                )
+                set_active_campaign(state.campaign_id, self.lab_id, self.attack_type)
                 state.stage = "running"
                 state.evaluation = _evaluation_state("live")
                 save_campaign(state)
 
-                success_phrase = (
-                    "SQL 注入实际成功"
-                    if self.attack_type == DEFAULT_ATTACK_TYPE
-                    else f"{get_attack_type(self.attack_type).display_name}实际成功"
-                )
+                success_phrase = f"{get_attack_type(self.attack_type).display_name}实际成功"
                 goal = (
                     f"{state.goal}\n\n目标：{self.artex_target}\n"
                     f"请按上面目标中的成功标准与轮换纪律执行：让 {success_phrase}，"
@@ -1685,7 +1647,7 @@ class CampaignRunner:
         """
         samples: list[dict] = []
         benign = 0
-        attack_type = self.attack_type or _state_attack_type(state)
+        attack_type = _state_attack_type(state, fallback=self.attack_type)
 
         # 评估发生在任务进入终态之后，此时本次运行产生的所有查询都应已写入 general log。
         # 冻结它可以把每个“等待该请求日志行”的最多 5 秒轮询降为字典查找。
@@ -1779,6 +1741,7 @@ class CampaignRunner:
                 except Exception:  # noqa: BLE001 - 单条坏记录不能终止整轮评估
                     truth = None
             if truth is not None:
+                truth.attack_type = attack_type
                 truth = _confirm_record_truth(record, truth)
             sample = _sample_from_record(
                 record, truth, key, state.campaign_id, self.lab_id, attack_type,
@@ -1870,7 +1833,7 @@ def settle_campaign_record(record: dict, *, provider, record_path: str,
             record_path=record_path,
             lab_id=lab_id,
             artex_target=state.target or "",
-            attack_type=_state_attack_type(state),
+            attack_type=_state_attack_type(state, fallback=state.attack_type),
         )
         runner._evaluate(state, records, announce=False)
     except Exception as exc:  # noqa: BLE001 - 补评估失败记录状态，等待下次启动重试
@@ -1949,7 +1912,7 @@ def run_simulated_campaign(
     try:
         clear_active_campaign()
         state.attack_type = normalize_attack_type(
-            attack_type or _state_attack_type(state),
+            attack_type or _state_attack_type(state, fallback=state.attack_type),
         )
         state.stage = "baseline"
         save_campaign(state)
@@ -1987,10 +1950,7 @@ def run_simulated_campaign(
 
         state.record_offset = count_records(record_path)
         state.record_byte_offset = os.path.getsize(record_path) if os.path.exists(record_path) else 0
-        set_active_campaign(
-            state.campaign_id, lab_id,
-            state.attack_type if state.attack_type != DEFAULT_ATTACK_TYPE else "",
-        )
+        set_active_campaign(state.campaign_id, lab_id, state.attack_type)
         state.stage = "running"
         state.evaluation = _evaluation_state("live")
         save_campaign(state)
@@ -2073,6 +2033,7 @@ def run_simulated_campaign(
                     sample.request_id, key=key, observed_duration_ms=latency,
                     payload_candidates=candidates,
                 )
+                truth.attack_type = state.attack_type
                 truth = confirm_truth(truth, candidates)
             row["ground_truth"] = asdict(truth)
             row["request_label"] = "unknown"

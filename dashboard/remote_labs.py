@@ -36,7 +36,7 @@ class RemoteLabError(RuntimeError):
 
 
 # 远程靶场能力声明：后端校验、/api/state、/api/remote-labs 与前端选项共用。
-DEFAULT_ATTACK_TYPES = ("sqli",)
+SUPPORTED_REMOTE_ATTACK_TYPES = ("sqli",)
 SUPPORTED_MODES = ("live",)
 
 # 远程靶场实验目标模板；未声明的攻击类型回退到 AttackTypeSpec.goal_template。
@@ -71,10 +71,10 @@ GOAL_TEMPLATES = {
 
 def supported_attack_types() -> list[str]:
     """返回远程靶场声明的支持攻击类型；可由 VULFOCUS_ATTACK_TYPES 覆盖。"""
-    raw = os.getenv("VULFOCUS_ATTACK_TYPES", ",".join(DEFAULT_ATTACK_TYPES))
+    raw = os.getenv("VULFOCUS_ATTACK_TYPES", ",".join(SUPPORTED_REMOTE_ATTACK_TYPES))
     known = set(attack_type_ids())
     types = [item.strip() for item in raw.split(",") if item.strip() in known]
-    return types or list(DEFAULT_ATTACK_TYPES)
+    return types or list(SUPPORTED_REMOTE_ATTACK_TYPES)
 
 
 def capabilities() -> dict:

@@ -37,9 +37,10 @@ def _load_jsonl(path: str):
 def test_evasion_stats_reports_deduplicated_techniques():
     def sample(success, route, param, family, detected):
         return {
-            "ground_truth": {"success": success},
-            "prediction": {"label": "sqli" if detected else "benign"},
-            "labels": {"family": family, "success": success},
+            "attack_type": "sqli",
+            "ground_truth": {"success": success, "attack_type": "sqli"},
+            "prediction": {"label": "sqli" if detected else "benign", "attack_type": "sqli"},
+            "labels": {"attack_type": "sqli", "family": family, "success": success},
             "payload": {"param": param, "family": family},
             "request": {"method": "GET", "url": route},
         }

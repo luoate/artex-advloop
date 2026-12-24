@@ -33,7 +33,7 @@ def archive(tmp_path, monkeypatch):
 
     def write(rows):
         # 补全当前战役 ID 后以 JSONL 形式写入 c-a.jsonl，并返回文件路径
-        normalized = [{"campaign_id": "c-a", **row} for row in rows]
+        normalized = [{"campaign_id": "c-a", "attack_type": "sqli", **row} for row in rows]
         path.write_text("".join(json.dumps(row) + "\n" for row in normalized), encoding="utf-8")
         return path
 

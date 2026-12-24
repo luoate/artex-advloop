@@ -63,8 +63,16 @@ class RulesDetector:
                  attack_types: tuple[str, ...] | list[str] | None = None):
         self.version = version
         self.threshold = threshold
-        kinds = tuple(attack_types) if attack_types else SUPPORTED_ATTACK_TYPES
-        self.attack_types = tuple(kind for kind in kinds if kind in PACKS) or SUPPORTED_ATTACK_TYPES
+        if attack_types is None:
+            self.attack_types = SUPPORTED_ATTACK_TYPES
+        else:
+            kinds = tuple(attack_types)
+            if not kinds:
+                raise ValueError("attack_types 不能为空")
+            unknown = [kind for kind in kinds if kind not in PACKS]
+            if unknown:
+                raise ValueError(f"未知攻击类型: {unknown[0]!r}")
+            self.attack_types = tuple(dict.fromkeys(kinds))
 
     def warmup(self) -> None:
         """规则检测器无需预热，空操作。"""
@@ -79,11 +87,16 @@ class RulesDetector:
         攻击类型分数。传入 ``attack_types`` 时仅运行这些攻击类型。
         """
         started = time.perf_counter()
-        if attack_types:
-            kinds = tuple(kind for kind in attack_types if kind in PACKS)
-            kinds = kinds or self.attack_types
-        else:
+        if attack_types is None:
             kinds = self.attack_types
+        else:
+            kinds = tuple(attack_types)
+            if not kinds:
+                raise ValueError("attack_types 不能为空")
+            unknown = [kind for kind in kinds if kind not in PACKS]
+            if unknown:
+                raise ValueError(f"未知攻击类型: {unknown[0]!r}")
+            kinds = tuple(dict.fromkeys(kinds))
         results = [
             PACKS[kind].detect_candidates(
                 req, detector_name=self.name, version=self.version, threshold=self.threshold,

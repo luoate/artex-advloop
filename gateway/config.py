@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gateway.detector.settings import gateway_settings
+from groundtruth.attack_types import is_known_attack_type
 from project_config import load_dotenv
 
 
@@ -70,8 +71,8 @@ class GatewayConfig:
     """网关运行配置的只读式数据载体。
 
     字段说明：
-        mode: 运行模式，``block`` 拦截判定为 SQLi 的请求，``observe`` 仅记录不拦截。
-        threshold: 检测得分达到该阈值即判为 sqli（0~1）。
+        mode: 运行模式，``block`` 拦截判定为正类的请求，``observe`` 仅记录不拦截。
+        threshold: 检测得分达到该阈值即判为该攻击类型正类（0~1）。
         detector: 检测器类型，``rules`` 使用内置规则，``model`` 调用模型服务。
         upstreams: 主机名到上游靶场基础 URL 的映射表。
         default_upstream: 未在映射表中命中时使用的兜底上游地址。
@@ -81,8 +82,9 @@ class GatewayConfig:
             静态 upstreams/default_upstream（远程靶场网关使用）。
         lab_id: 该网关实例对应的靶场标识（GATEWAY_LAB_ID）；用于实时实验期间只给
             属于本靶场的请求写入活动 campaign 归属，避免跨靶场污染。空串表示未指定。
-        attack_types: 该网关实例启用的攻击类型（GATEWAY_ATTACK_TYPES，逗号分隔），
-            默认仅 ``sqli``。
+        attack_types: 该网关实例显式启用的攻击类型（GATEWAY_ATTACK_TYPES，逗号分隔）。
+            空元组表示未显式限制：无活动 campaign 时评估全部已注册类型，
+            活动 campaign 存在时仅评估其声明的类型。
     """
 
     mode: str = "block"
@@ -94,7 +96,14 @@ class GatewayConfig:
     model_profile: str = ""
     dynamic_upstream_file: str = ""
     lab_id: str = ""
-    attack_types: tuple[str, ...] = ("sqli",)
+    attack_types: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        kinds = tuple(self.attack_types or ())
+        for kind in kinds:
+            if not is_known_attack_type(kind):
+                raise ValueError(f"未知攻击类型: {kind!r}")
+        self.attack_types = tuple(dict.fromkeys(kinds))
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "GatewayConfig":
@@ -131,9 +140,9 @@ class GatewayConfig:
             dynamic_upstream_file=os.getenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", ""),
             lab_id=os.getenv("GATEWAY_LAB_ID", "").strip(),
             attack_types=tuple(
-                item.strip() for item in os.getenv("GATEWAY_ATTACK_TYPES", "sqli").split(",")
+                item.strip() for item in os.getenv("GATEWAY_ATTACK_TYPES", "").split(",")
                 if item.strip()
-            ) or ("sqli",),
+            ),
         )
 
     def upstream_for(self, host: str) -> str:

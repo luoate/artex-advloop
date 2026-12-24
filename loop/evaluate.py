@@ -1,7 +1,7 @@
 # 本模块计算闭环实验的二分类与逃逸指标：
 #   - BinaryMetrics / binary_metrics : 基于真值（labels.is_attack）与预测标签的混淆矩阵
 #   - recall_by_family               : 按 payload 技术家族汇总样本数与召回率
-#   - evasion_stats                  : 统计实际注入成功但检测器未判为 sqli 的逃逸比例
+#   - evasion_stats                  : 统计实际攻击成功但检测器未判为该攻击类型的逃逸比例
 # 指标分母为 0 时统一返回 0.0，避免除零异常；输出字典中的比率保留 4 位小数。
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label
+from groundtruth.attack_types import is_positive_label, normalize_attack_type
 
 
 @dataclass(slots=True)
@@ -18,10 +18,10 @@ class BinaryMetrics:
 
     字段：
       total: 参与统计的样本总数。
-      tp   : 真值攻击且预测为 sqli（命中）。
-      fp   : 真值正常但预测为 sqli（误报）。
-      tn   : 真值正常且预测非 sqli（正确放行）。
-      fn   : 真值攻击但预测非 sqli（漏报）。
+      tp   : 真值攻击且预测为正类（命中）。
+      fp   : 真值正常但预测为正类（误报）。
+      tn   : 真值正常且预测非正类（正确放行）。
+      fn   : 真值攻击但预测非正类（漏报）。
     """
     total: int
     tp: int
@@ -65,12 +65,16 @@ class BinaryMetrics:
 
 
 def _sample_attack_type(sample: dict, attack_type: str | None = None) -> str:
-    """确定样本的攻击类型：显式参数优先，其次 labels/sample 字段，缺省 SQLi。"""
+    """确定样本的攻击类型：显式参数优先，其次样本字段；缺失或未知显式报错。"""
     if attack_type:
-        return attack_type
+        return normalize_attack_type(attack_type)
     labels = sample.get("labels") or {}
-    value = labels.get("attack_type") or sample.get("attack_type")
-    return value if isinstance(value, str) and value else DEFAULT_ATTACK_TYPE
+    truth = sample.get("ground_truth") or {}
+    value = (
+        labels.get("attack_type") or sample.get("attack_type")
+        or truth.get("attack_type") or (sample.get("prediction") or {}).get("attack_type")
+    )
+    return normalize_attack_type(value)
 
 
 def _sample_family(sample: dict) -> str:
@@ -86,8 +90,8 @@ def binary_metrics(samples: list[dict], attack_type: str | None = None) -> Binar
     参数：
       samples: 样本字典列表。每个样本读取：
         - labels.is_attack 作为真实是否为攻击；
-        - prediction.label 是否等于该攻击类型的正类标签（默认 sqli）。
-      attack_type: 可选攻击类型；缺省时逐样本取 labels.attack_type，否则 SQLi。
+        - prediction.label 是否等于该攻击类型的正类标签。
+      attack_type: 可选攻击类型；缺省时逐样本取样本声明的 attack_type（缺失/未知报错）。
     返回：
       BinaryMetrics 实例。缺失 labels/prediction 字段时按假值处理，
       不会抛出异常。
@@ -122,7 +126,7 @@ def recall_by_family(samples: list[dict], attack_type: str | None = None) -> dic
       形如 {family: {"n": 样本数, "recall": 四舍五入后的召回率}} 的字典。
     说明：
       每个分组内调用 binary_metrics；组内若同时混入真值正常样本，
-      这些样本只影响预测为 sqli 时会计入 fp，不影响 recall 分子分母。
+      这些样本只影响预测为正类时会会计入 fp，不影响 recall 分子分母。
     """
     buckets: dict[str, list[dict]] = defaultdict(list)
     for sample in samples:

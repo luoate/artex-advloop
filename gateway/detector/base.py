@@ -64,8 +64,8 @@ class DetectionResult:
     """检测器的统一输出结构。
 
     字段说明：
-        label: 判定标签，负类为 ``benign``，正类标签由 attack_type 决定（默认 ``sqli``）。
-        attack_type: 主判定对应的攻击类型，默认 ``sqli``。
+        label: 判定标签，负类为 ``benign``，正类标签由 attack_type 决定。
+        attack_type: 主判定对应的攻击类型；未由检测器显式填写时为中性 ``unknown``。
         scores: 本次评估的各攻击类型分数映射（类型 ID -> 0~1）。
         score: 主判定置信度分数（0~1），达到阈值即判定为正类。
         hits: 命中的规则标签列表（规则检测器）或 ``model_error`` 等标记。
@@ -82,7 +82,7 @@ class DetectionResult:
     detector_id: str = ""
     detector_version: str = ""
     latency_ms: float = 0.0
-    attack_type: str = "sqli"
+    attack_type: str = "unknown"
     scores: dict[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict:

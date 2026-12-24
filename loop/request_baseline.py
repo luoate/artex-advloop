@@ -1,4 +1,5 @@
 # 本模块实现 HTTP 请求离线基线：读取冻结的带标签 HTTP 用例（JSONL），
+# SQLi 专用隔离工具：规则 v0 历史基线复现固定以 sqli 为目标，不参与多攻击类型公共闭环。
 # 可选地绑定本机网关捕获文件（captures JSONL，按行摘要校验），用规则检测器
 # rules v0 打分，并通过 archive_offline_evaluation 冻结为离线评估档案。
 # 用途：在没有实时网关/靶场的情况下，对 HTTP 请求级检测能力做可复现回归基线。
@@ -244,6 +245,7 @@ def run_request_baseline(cases_path: Path, destination: Path, captures_path: Pat
         "source": "labeled-http-cases",
         "lab_id": "offline-request",
         "lab_profile": "query-and-body-v1",
+        "attack_type": "sqli",
         "gateway_mode": "offline",
         "detector": {"name": detector.name, "version": detector.version, "threshold": detector.threshold},
         "baseline_version": None,

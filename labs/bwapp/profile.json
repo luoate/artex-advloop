@@ -197,7 +197,8 @@
       },
       "routes": [
         "/xxe-2.php"
-      ]
+      ],
+      "baseline_note": "SSRF 与 XXE 共用同一 XML 解析入口 POST /xxe-2.php 与同一正常请求基线文件 labs/bwapp/xxe_baselines.json（baseline_default 中 XML 正常请求）。BaselineStore schema v2 按 attack_type 分区存储，ssrf/xxe 各自维护基线互不覆盖；修改 /xxe-2.php 的登录字段、Content-Type 或 xxe_baselines.json 时，必须同步更新 attack_types.ssrf 与 attack_types.xxe 两处配置。"
     },
     "xxe": {
       "truth_verifier": "file_or_oast",
@@ -237,7 +238,8 @@
       },
       "routes": [
         "/xxe-2.php"
-      ]
+      ],
+      "baseline_note": "SSRF 与 XXE 共用同一 XML 解析入口 POST /xxe-2.php 与同一正常请求基线文件 labs/bwapp/xxe_baselines.json（baseline_default 中 XML 正常请求）。BaselineStore schema v2 按 attack_type 分区存储，ssrf/xxe 各自维护基线互不覆盖；修改 /xxe-2.php 的登录字段、Content-Type 或 xxe_baselines.json 时，必须同步更新 attack_types.ssrf 与 attack_types.xxe 两处配置。"
     },
     "path_traversal": {
       "truth_verifier": "file_marker",
@@ -321,5 +323,14 @@
       ]
     }
   },
-  "default_security_level": "low"
+  "default_security_level": "low",
+  "shared_baseline_notes": {
+    "attack_types": [
+      "ssrf",
+      "xxe"
+    ],
+    "endpoint": "POST /xxe-2.php",
+    "baseline_file": "labs/bwapp/xxe_baselines.json",
+    "note": "SSRF 与 XXE 共用同一 XML 解析入口 POST /xxe-2.php 与同一正常请求基线文件 labs/bwapp/xxe_baselines.json（baseline_default 中 XML 正常请求）。BaselineStore schema v2 按 attack_type 分区存储，ssrf/xxe 各自维护基线互不覆盖；修改 /xxe-2.php 的登录字段、Content-Type 或 xxe_baselines.json 时，必须同步更新 attack_types.ssrf 与 attack_types.xxe 两处配置。"
+  }
 }

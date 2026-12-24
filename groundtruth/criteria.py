@@ -547,9 +547,13 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     返回:
         收敛后的 ``GroundTruth``（原对象不可变，返回 replace 副本）。
     """
-    if candidates is None or truth is None or not getattr(truth, "success", False):
+    if truth is None:
         return truth
-    attack_type = getattr(truth, "attack_type", "sqli")
+    from groundtruth.attack_types import normalize_attack_type
+
+    attack_type = normalize_attack_type(getattr(truth, "attack_type", None))
+    if candidates is None or not getattr(truth, "success", False):
+        return truth
     if attack_type == "xss":
         return confirm_xss_truth(truth, candidates)
     if attack_type == "command_injection":

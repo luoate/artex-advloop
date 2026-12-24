@@ -10,11 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
-    get_attack_type,
-    normalize_attack_type,
-)
+from groundtruth.attack_types import get_attack_type, normalize_attack_type
 from groundtruth.canary_store import CanaryStore
 from groundtruth.collector import (
     CompositeLogProvider,
@@ -179,9 +175,8 @@ def create_truth_provider(
     default_log: str,
 ):
     """根据攻击类型与靶场清单的 ``truth_verifier`` 创建真值提供器。"""
-    kind = normalize_attack_type(
-        attack_type or profile.get("attack_type") or DEFAULT_ATTACK_TYPE,
-    )
+    raw = attack_type if attack_type not in (None, "") else profile.get("attack_type")
+    kind = normalize_attack_type(raw)
     spec = get_attack_type(kind)
     declared = str(profile.get("truth_verifier") or "").strip()
     verifier = declared if declared in _REGISTRY else spec.truth_verifier

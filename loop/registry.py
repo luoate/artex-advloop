@@ -30,7 +30,6 @@ from hashlib import sha256
 from pathlib import Path
 
 from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
     get_attack_type,
     labels_for,
     normalize_attack_type,
@@ -49,11 +48,8 @@ METRICS = ("recall", "precision", "fpr", "valid_prediction_coverage", "end_to_en
 
 
 def _row_attack_type(row: dict) -> str:
-    """读取记录的攻击类型，缺省归一化为 SQLi。"""
-    try:
-        return normalize_attack_type(row.get("attack_type"))
-    except ValueError:
-        return DEFAULT_ATTACK_TYPE
+    """读取记录的攻击类型；缺失或未知时显式报错。"""
+    return normalize_attack_type(row.get("attack_type"))
 
 
 def _known_labels() -> set[str]:
@@ -62,22 +58,15 @@ def _known_labels() -> set[str]:
 
 
 def _doc_attack_type(doc: dict) -> str:
-    """从数据集文档推断主攻击类型：优先顶层字段，其次正样本标签。"""
+    """从数据集文档推断主攻击类型：优先顶层字段，其次记录声明的类型；缺失报错。"""
     raw = doc.get("attack_type")
-    if isinstance(raw, str) and raw != "mixed":
-        try:
-            return normalize_attack_type(raw)
-        except ValueError:
-            pass
+    if isinstance(raw, str) and raw and raw != "mixed":
+        return normalize_attack_type(raw)
     for row in doc.get("records", []):
-        if row.get("request_label") != "benign":
-            kind = row.get("attack_type")
-            if isinstance(kind, str):
-                try:
-                    return normalize_attack_type(kind)
-                except ValueError:
-                    continue
-    return DEFAULT_ATTACK_TYPE
+        kind = row.get("attack_type")
+        if isinstance(kind, str) and kind:
+            return normalize_attack_type(kind)
+    raise ValueError("数据集缺少有效的 attack_type")
 
 
 class VersionConflict(ValueError):
@@ -254,12 +243,11 @@ def _freeze(db, version: str, feature: str, environment: str, records: list[dict
                 raise VersionConflict("同一来源组或轮次不能跨集合")
     records = normalized_records
     positive_types = {
-        row.get("attack_type") or DEFAULT_ATTACK_TYPE
-        for row in records if row["request_label"] != "benign"
+        _row_attack_type(row) for row in records if row["request_label"] != "benign"
     }
     dataset_attack_type = (
         next(iter(positive_types)) if len(positive_types) == 1
-        else "mixed" if positive_types else DEFAULT_ATTACK_TYPE
+        else "mixed" if positive_types else _row_attack_type(records[0])
     )
     # 先把本批身份放入临时表，再与历史 assignments 比对是否存在切分不一致。
     db.execute("CREATE TEMP TABLE proposed(identity TEXT PRIMARY KEY, split TEXT NOT NULL)")
@@ -396,7 +384,7 @@ def training_input(root: Path, version: str, config: str) -> dict:
         "dataset_version", "dataset_digest", "feature_version",
         "training_config_ref": 训练配置编号,
         "schema_version": 1,
-        "label_definition": {"benign": "正常请求", "sqli": "SQLi 请求"},
+        "label_definition": {"benign": "正常请求", "<attack_type>": "<攻击类型展示名> 请求"},
         "train": train 切分记录列表,
         "validation": validation 切分记录列表
       }
@@ -410,14 +398,14 @@ def training_input(root: Path, version: str, config: str) -> dict:
         doc, meta = _dataset(db, version)
     result = {k: meta[k] for k in ("dataset_version", "dataset_digest", "feature_version")}
     positive_types = sorted({
-        row.get("attack_type") or DEFAULT_ATTACK_TYPE
+        _row_attack_type(row)
         for row in doc.get("records", []) if row.get("request_label") != "benign"
     })
     if not positive_types:
         positive_types = [_doc_attack_type(doc)]
     label_definition = {"benign": "正常请求"}
     for kind in positive_types:
-        label_definition[kind] = "SQLi 请求" if kind == DEFAULT_ATTACK_TYPE else f"{get_attack_type(kind).display_name} 请求"
+        label_definition[kind] = f"{get_attack_type(kind).display_name} 请求"
     result.update(training_config_ref=_token(config, "训练配置编号"), schema_version=1,
                   label_definition=label_definition)
     for split in ("train", "validation"):
@@ -502,7 +490,7 @@ def _predictions(rows: list[dict], submitted, threshold: float,
         else:
             score = _number(item.get("score"), 1, "score")
             # 标签严格由阈值派生，防止提交方自定义标签与分数口径不一致。
-            positive = attack_type or _row_attack_type(rows[0]) if rows else DEFAULT_ATTACK_TYPE
+            positive = normalize_attack_type(attack_type) if attack_type else _row_attack_type(rows[0])
             label = positive if score >= threshold else "benign"
             if item.get("label", label) != label:
                 raise ValueError("判定与声明的分数阈值不一致")

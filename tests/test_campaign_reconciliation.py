@@ -52,7 +52,8 @@ class _BackfillProvider:
         return None
 
     def verdict(self, request_id, *args, **kwargs):
-        return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"])
+        return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"],
+                           attack_type="sqli")
 
 
 def _prepare_backfill_env(tmp_path, monkeypatch):
@@ -80,7 +81,8 @@ def _raw_record(campaign_id="c-legacy"):
         "timestamp": "2026-12-20T00:00:00Z", "method": "GET",
         "url": "http://gw/?id=1%27%20OR%201%3D1--", "path": "/",
         "query": {"id": ["1' OR 1=1--"]}, "headers": {}, "body_b64": "",
-        "detection": {"label": "benign", "score": 0.0, "hits": []},
+        "attack_type": "sqli",
+        "detection": {"label": "benign", "attack_type": "sqli", "score": 0.0, "hits": []},
         "blocked": False, "response": {"status": 200, "duration_ms": 5.0},
     }
 
@@ -94,7 +96,7 @@ def test_backfill_settles_legacy_campaign_missing_evaluation(tmp_path, monkeypat
         "goal": "测试", "started_at": "2026-12-20T00:00:00+00:00",
         "finished_at": "2026-12-20T00:05:00+00:00",
         "record_offset": 0, "record_byte_offset": 0, "records_captured": 1,
-        "config": {"lab_id": "sqli-labs", "security_level": "low"},
+        "config": {"lab_id": "sqli-labs", "security_level": "low", "attack_type": "sqli"},
     }), encoding="utf-8")
     results = server._run_backfill_once()
     assert results == [{"campaign_id": "c-legacy", "state": "settled", "error": ""}]
@@ -115,7 +117,8 @@ def test_backfill_reconciles_stale_active_then_settles(tmp_path, monkeypatch):
         "campaign_id": "c-stale-backfill", "mode": "live", "lab_id": "sqli-labs",
         "stage": "running", "goal": "测试", "started_at": "2026-12-20T00:00:00+00:00",
         "finished_at": "", "record_offset": 0, "record_byte_offset": 0,
-        "records_captured": 0, "owner_pid": 0, "config": {"lab_id": "sqli-labs"},
+        "records_captured": 0, "owner_pid": 0,
+        "config": {"lab_id": "sqli-labs", "attack_type": "sqli"},
     }), encoding="utf-8")
     results = server._run_backfill_once()
     assert results == [{"campaign_id": "c-stale-backfill", "state": "settled", "error": ""}]
@@ -143,7 +146,7 @@ def test_backfill_limits_records_to_own_capture(tmp_path, monkeypatch):
         "goal": "旧实验", "started_at": "2026-12-20T00:00:00+00:00",
         "finished_at": "2026-12-20T00:05:00+00:00",
         "record_offset": 0, "record_byte_offset": 0, "records_captured": 2,
-        "config": {"lab_id": "sqli-labs", "security_level": "low"},
+        "config": {"lab_id": "sqli-labs", "security_level": "low", "attack_type": "sqli"},
     }), encoding="utf-8")
     results = server._run_backfill_once()
     assert results == [{"campaign_id": "c-old", "state": "settled", "error": ""}]

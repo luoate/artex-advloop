@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_known_attack_type
+from groundtruth.attack_types import is_known_attack_type
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_RELATIVE = Path("config") / "models.json"
@@ -167,9 +167,16 @@ def load_model_profiles(path: Path | None = None) -> tuple[list[dict], Path]:
 
 
 def profile_attack_types(profile: dict) -> tuple[str, ...]:
-    """返回 profile 声明的攻击类型；缺省为 SQLi。"""
-    values = profile.get("attack_types") or [DEFAULT_ATTACK_TYPE]
-    return tuple(values)
+    """返回 profile 显式声明的攻击类型；缺失、空值、未知或重复时抛出 ModelProfileError。"""
+    values = profile.get("attack_types")
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ModelProfileError("模型配置缺少非空 attack_types 数组")
+    kinds = tuple(values)
+    if any(not is_known_attack_type(kind) for kind in kinds):
+        raise ModelProfileError("模型配置 attack_types 包含未知攻击类型")
+    if len(set(kinds)) != len(kinds):
+        raise ModelProfileError("模型配置 attack_types 不能包含重复攻击类型")
+    return kinds
 
 
 def select_profile(profiles: list[dict], profile_id: str = "", default_id: str = "") -> dict:

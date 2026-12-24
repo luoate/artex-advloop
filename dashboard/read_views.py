@@ -24,7 +24,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
     all_evidence_types,
     all_payload_locations,
     is_known_attack_type,
@@ -167,8 +166,10 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
     attack_type = _identifier(
         labels.get("attack_type") or sample.get("attack_type")
         or prediction.get("attack_type") or truth.get("attack_type")
-    ) or DEFAULT_ATTACK_TYPE
-    if label != "benign" and not is_positive_label(label, attack_type):
+    ) or "unknown"
+    if label != "benign" and (
+        not is_known_attack_type(attack_type) or not is_positive_label(label, attack_type)
+    ):
         label = None
     method = request.get("method")
     is_attack = labels.get("is_attack") is True

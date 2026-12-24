@@ -27,6 +27,7 @@ def archive_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
             {
                 "campaign_id": "offline-test",
                 "source": "fixture",
+                "attack_type": "sqli",
                 "lab_id": "example",
                 "lab_profile": "default",
                 "gateway_mode": "block",
@@ -52,7 +53,7 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
       - 即使把 socket.connect 替换为一调用就报错的函数，evaluate 仍能成功（证明完全离线）；
       - 重复 evaluate 输出完全一致（可复现）；
       - 检测指标 total=2,tp=1,fp=1,fn=0，排除项分别为 pending_label=1 与 missing_or_failed_prediction=1；
-      - end_to_end_detection_rate=0.5，服务端 sqli_outcomes 与 not_observed、sqli_confirmed 统计正确。
+      - end_to_end_detection_rate=0.5，服务端 attack_outcomes 与 not_observed、attack_confirmed 统计正确。
     """
     metadata, samples, destination = archive_inputs
     # 样本覆盖：正常指标、缺证据、无标签、预测超时四种边界情况
@@ -132,12 +133,12 @@ def test_archive_cli_recomputes_independent_metrics(archive_inputs, monkeypatch)
     # 端到端检出率 = 被检出且成功的样本比例 = 1/2
     assert detection["end_to_end_detection_rate"] == 0.5
     # 服务端成功/失败/未知/未观测统计；旧版样本未观测到服务端结果
-    assert report["server"]["sqli_outcomes"] == {
+    assert report["server"]["attack_outcomes"] == {
         "success": 0, "failure": 1, "unknown": 1, "not_observed": 0,
     }
     assert report["server"]["outcomes"]["not_observed"] == 1
     # 已确认的 sqli 成功注入计数为 1（timeout 样本的 ground_truth success）
-    assert report["server"]["sqli_confirmed"] == 1
+    assert report["server"]["attack_confirmed"] == 1
 
 
 def test_evaluation_rejects_changed_sample_bytes(archive_inputs):

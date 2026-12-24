@@ -19,11 +19,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
-    get_attack_type,
-    normalize_attack_type,
-)
+from groundtruth.attack_types import get_attack_type, normalize_attack_type
 from groundtruth.baseline_store import BaselineStore
 from groundtruth.criteria import is_suspicious_sql
 from groundtruth.truth_verifiers import create_truth_provider
@@ -35,7 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def _record_attack_type(record: dict) -> str:
     config = record.get("config") if isinstance(record.get("config"), dict) else {}
     raw = config.get("attack_type") or record.get("attack_type")
-    return normalize_attack_type(raw, default=DEFAULT_ATTACK_TYPE)
+    if raw in (None, ""):
+        raise ValueError(f"campaign {record.get('campaign_id')!r} 缺少 attack_type")
+    return normalize_attack_type(raw)
 
 
 def _manifest_profile(base: Path, lab_id: str, attack_type: str) -> dict:
@@ -58,8 +56,7 @@ def _manifest_profile(base: Path, lab_id: str, attack_type: str) -> dict:
     return profile
 
 
-def _truth_provider(lab_id: str, root: str | Path | None = None,
-                    attack_type: str = DEFAULT_ATTACK_TYPE):
+def _truth_provider(lab_id: str, root: str | Path | None, attack_type: str):
     base = Path(root) if root is not None else ROOT
     profile = _manifest_profile(base, lab_id, attack_type)
     return create_truth_provider(

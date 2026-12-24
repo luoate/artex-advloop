@@ -1,4 +1,4 @@
-"""DVNA 历史样本离线恢复（只读演练 / 报告生成）。
+"""DVNA 历史 SQLi 样本离线恢复（只读演练 / 报告生成；SQLi 专用隔离工具）。
 
 背景：旧版 DVNA 埋点未给 Sequelize 内部的 Bluebird 库副本打补丁，导致
 general.log 中 ``@gt_req`` 标记经常串到其他请求；同时旧版 SQL 规范化无法
@@ -11,6 +11,10 @@ general.log 中 ``@gt_req`` 标记经常串到其他请求；同时旧版 SQL �
 
 重新匹配每个请求实际执行的结构异常 SQL，并据此恢复成功 payload。
 默认只读输入并输出演练报告，不修改任何远端或本地归档文件。
+
+适用范围：本模块硬编码 DVNA 三个 SQLi 入口与 MariaDB general log 口径，
+仅用于历史 SQLi 数据恢复演练，不属于多类型公共闭环；其他攻击类型请使用
+通用 capture/orchestrator 与 truth_verifiers 流程。
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ from gateway.normalize import normalize_request
 from groundtruth.mysql_log_parser import data_statements, parse_general_log
 from groundtruth.query_diff import STRING_LITERAL_RE, normalize_sql
 from loop.automation import OPERATOR_PARAM_RE, PLAIN_VALUE_RE, _suspicion_score
+
+SQLI_ATTACK_TYPE = "sqli"
 
 # “只有普通取值才可能作为基线种子”与 loop.automation._plain_values 同口径：
 # 允许空串、字母数字、下划线、点、横线和空格；操作符参数名单独拒绝。
@@ -605,7 +611,7 @@ def select_payload(
     archived_payload: dict | None,
 ) -> tuple[dict, str]:
     """从命中异常 SQL 的候选中选出最像注入载荷的一个。"""
-    detector = RulesDetector()
+    detector = RulesDetector(attack_types=(SQLI_ATTACK_TYPE,))
     best = None
     best_candidate = None
     best_result = None
@@ -614,7 +620,7 @@ def select_payload(
         rank = (
             1 if result.label == "sqli" else 0,
             round(float(result.score or 0.0), 4),
-            _suspicion_score(candidate.decoded or ""),
+            _suspicion_score(candidate.decoded or "", SQLI_ATTACK_TYPE),
             1 if _same_candidate(candidate, archived_payload) else 0,
         )
         if best is None or rank > best:
@@ -623,7 +629,7 @@ def select_payload(
             best_result = result
     assert best_candidate is not None
     hits = list(best_result.hits or [])
-    family = classify_family(hits) if hits else "unknown"
+    family = classify_family(hits, SQLI_ATTACK_TYPE, best_candidate.decoded or "") if hits else "unknown"
     payload = {
         "raw": best_candidate.raw,
         "decoded": best_candidate.decoded,
@@ -854,7 +860,9 @@ def run_recovery(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="DVNA 历史成功 payload 离线恢复演练（只读）")
+    parser = argparse.ArgumentParser(
+        description="DVNA 历史 SQLi 成功 payload 离线恢复演练（只读，SQLi 专用工具）"
+    )
     parser.add_argument("--raw", default="dataset/raw/requests.jsonl")
     parser.add_argument("--log", default="labs/dvna/gt/general.log")
     parser.add_argument("--samples", default="dataset/samples")

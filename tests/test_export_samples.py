@@ -43,6 +43,7 @@ def _sample(request_id: str, *, attack: bool, success: bool, blocked: bool = Fal
         "campaign_id": "c-test",
         "lab": "vulnado",
         "source": "live",
+        "attack_type": "sqli",
         "request": {"method": "POST", "url": "http://lab/login", "headers": {"content-type": "application/json"}},
         # 拦截时无 server_status；未拦截时成功返回 401、失败返回 500
         "gateway_action": "blocked" if blocked else "forwarded",

@@ -32,7 +32,7 @@ def test_text_baseline_scores_csv_and_seals_offline_report(tmp_path, monkeypatch
       - 数据集 sha256 与文件实际字节一致；
       - counts：input=5，excluded_training_source_or_duplicate=2，duplicates=1，evaluated=2；
       - 真实规则在默认阈值下会把普通撇号误报：fp=1、fn=1；
-      - excluded.pending_label=0，server.outcomes.not_observed=2，sqli_success_rate=None；
+      - excluded.pending_label=0，server.outcomes.not_observed=2，attack_success_rate=None；
       - archive/report.json 与命令输出一致，evaluate 结果与之相同；
       - samples.jsonl 中不含原始文本（"O'Reilly"、"multiline"），request_id 仅为 csv-00000001 与 csv-00000003。
     """
@@ -75,7 +75,7 @@ def test_text_baseline_scores_csv_and_seals_offline_report(tmp_path, monkeypatch
     assert report["detection"]["excluded"]["pending_label"] == 0
     # 两条被评估样本都没有服务端观测结果；成功率无法计算为 None
     assert report["server"]["outcomes"]["not_observed"] == 2
-    assert report["server"]["sqli_success_rate"] is None
+    assert report["server"]["attack_success_rate"] is None
     # 归档报告与命令输出一致，evaluate 重新评估结果也可复现
     assert json.loads((archive / "report.json").read_text(encoding="utf-8")) == report
     assert json.loads(runner.invoke(app, ["evaluate", str(archive)]).output) == report

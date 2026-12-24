@@ -247,35 +247,39 @@ def is_known_attack_type(value) -> bool:
     return isinstance(value, str) and value in ATTACK_TYPES
 
 
-def get_attack_type(attack_type: str = DEFAULT_ATTACK_TYPE) -> AttackTypeSpec:
-    """按 ID 获取攻击类型元数据；未知类型抛出 ValueError。"""
+def get_attack_type(attack_type: str) -> AttackTypeSpec:
+    """按 ID 获取攻击类型元数据；缺失或未知类型抛出 ValueError。"""
     try:
         return ATTACK_TYPES[attack_type]
     except (KeyError, TypeError) as exc:
         raise ValueError(f"未知攻击类型: {attack_type!r}") from exc
 
 
-def normalize_attack_type(value, *, default: str = DEFAULT_ATTACK_TYPE) -> str:
-    """把缺省/空值规范化为默认攻击类型；非空未知类型视为非法。"""
+def normalize_attack_type(value, *, default: str | None = None) -> str:
+    """校验攻击类型；缺省值仅当调用方显式提供 default 时填充（限 CLI 演示/迁移）。"""
     if value in (None, ""):
+        if default is None:
+            raise ValueError("缺少攻击类型")
+        if not is_known_attack_type(default):
+            raise ValueError(f"未知攻击类型: {default!r}")
         return default
     if not is_known_attack_type(value):
         raise ValueError(f"未知攻击类型: {value!r}")
     return value
 
 
-def labels_for(attack_type: str = DEFAULT_ATTACK_TYPE) -> tuple[str, str]:
+def labels_for(attack_type: str) -> tuple[str, str]:
     """返回该攻击类型的二分类标签枚举：负类 benign、正类为攻击类型 ID。"""
     kind = normalize_attack_type(attack_type)
     return ("benign", kind)
 
 
-def positive_label(attack_type: str = DEFAULT_ATTACK_TYPE) -> str:
+def positive_label(attack_type: str) -> str:
     """返回该攻击类型的正类标签（即攻击类型 ID）。"""
     return normalize_attack_type(attack_type)
 
 
-def is_positive_label(label, attack_type: str = DEFAULT_ATTACK_TYPE) -> bool:
+def is_positive_label(label, attack_type: str) -> bool:
     """判断预测/真值标签是否表示该攻击类型的正类。"""
     if not isinstance(label, str):
         return False
@@ -283,7 +287,7 @@ def is_positive_label(label, attack_type: str = DEFAULT_ATTACK_TYPE) -> bool:
     return label == kind or label == "attack"
 
 
-def is_attack_prediction(prediction: dict | None, attack_type: str = DEFAULT_ATTACK_TYPE) -> bool:
+def is_attack_prediction(prediction: dict | None, attack_type: str) -> bool:
     """判断检测预测字典是否把请求判为该攻击类型。"""
     if not isinstance(prediction, dict):
         return False

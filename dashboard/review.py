@@ -35,7 +35,7 @@ from dashboard.read_views import (
     EVIDENCE, METHODS, PAYLOAD_LOCATIONS, _identifier, _number, _object, _payload_text, _route,
     normalize_scores,
 )
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, labels_for
+from groundtruth.attack_types import is_known_attack_type, is_positive_label, labels_for
 from loop.archive import LABEL_SOURCES, detection_report
 
 
@@ -60,7 +60,9 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     attack_type = _identifier(
         labels.get("attack_type") or sample.get("attack_type")
         or prediction.get("attack_type") or truth.get("attack_type")
-    ) or DEFAULT_ATTACK_TYPE
+    )
+    if not is_known_attack_type(attack_type):
+        raise ValueError("样本缺少有效的 attack_type")
     allowed_labels = labels_for(attack_type)
     label = sample.get("request_label")
     source, version = sample.get("label_source"), sample.get("label_version")
@@ -197,7 +199,22 @@ def _snapshot(path: Path, campaign_id: str, paths: frozenset[str], stamp: str) -
                            and row["prediction"]["label"] is not None)
     # detection_report 只统计可唯一识别的样本，避免重复 ID 重复计数。
     unique = [row for row in rows if row["identifiable"]]
-    attack_type = next((row.get("attack_type") for row in rows if row.get("attack_type")), DEFAULT_ATTACK_TYPE)
+    attack_type = next(
+        (row.get("attack_type") for row in rows if is_known_attack_type(row.get("attack_type"))),
+        "unknown",
+    )
+    if is_known_attack_type(attack_type):
+        detection = detection_report(unique, attack_type)
+    else:
+        detection = {
+            "attack_type": "unknown", "total": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0,
+            "recall": None, "precision": None, "fpr": None, "accuracy": None,
+            "end_to_end_detection_rate": None, "valid_prediction_coverage": None,
+            "known_labels": 0,
+            "excluded": {"pending_label": 0, "missing_or_failed_prediction": 0},
+            "missing_or_failed_positive_predictions": 0,
+            "missing_or_failed_negative_predictions": 0,
+        }
     return rows, {
         "present": stamp != "missing",
         "total": len(rows),
@@ -206,7 +223,7 @@ def _snapshot(path: Path, campaign_id: str, paths: frozenset[str], stamp: str) -
         "attack_type": attack_type,
         "evidence": sum(row["has_evidence"] for row in rows),
         "pending": sum(row["request_label"] == "unknown" for row in rows),
-        "detection": detection_report(unique, attack_type),
+        "detection": detection,
     }
 
 
@@ -285,8 +302,9 @@ def _select_rows(rows: list[dict], *, route: str = "", query: str = "", category
         "all": lambda row: True,
         "undetected": lambda row: row["undetected"],
         "success": lambda row: row["server_outcome"] == "success",
-        "detected": lambda row: is_positive_label(
-            row["prediction"]["label"], row.get("attack_type") or DEFAULT_ATTACK_TYPE,
+        "detected": lambda row: (
+            is_positive_label(row["prediction"]["label"], row["attack_type"])
+            if is_known_attack_type(row.get("attack_type")) else False
         ),
     }
     scoped = [row for row in visible

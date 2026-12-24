@@ -1,5 +1,5 @@
 # 本模块实现闭环实验的核心流水线函数：
-#   capture           : 从网关/攻击记录中提取 SQLi payload 并落盘为 JSONL
+#   capture           : 从网关/攻击记录中提取指定攻击类型 payload 并落盘为 JSONL
 #   replay            : 将提取出的 payload 通过网关回放并写出样本
 #   capture_baseline  : 向接口发送正常请求，让真值提供器学习该接口的正常 SQL 形态
 #   attach_ground_truth: 为回放样本回填真值判定、网关状态与 is_attack/success/evaded 标签
@@ -26,17 +26,18 @@ import httpx
 from artex_adapter.capture import extract_payloads, family_histogram, load_records
 from artex_adapter.replay import ReplayHarness, write_samples
 from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_response_text, endpoint_key
-from groundtruth.attack_types import DEFAULT_ATTACK_TYPE, is_positive_label, normalize_attack_type
+from groundtruth.attack_types import is_positive_label, normalize_attack_type
 from groundtruth.criteria import confirm_truth, payload_candidates_from_sample
 from loop.evaluate import binary_metrics, evasion_stats, recall_by_family
 
 
-def capture(record_path: str, out_path: str) -> dict:
-    """从记录文件提取 SQLi payload 并写入 JSONL 输出文件。
+def capture(record_path: str, out_path: str, *, attack_type: str) -> dict:
+    """从记录文件提取指定攻击类型的 payload 并写入 JSONL 输出文件。
 
     参数：
       record_path: 输入记录文件（网关/攻击记录，由 artex_adapter.capture.load_records 解析）。
       out_path   : 输出 payload JSONL 路径（覆盖写）。
+      attack_type: 显式指定的攻击类型 ID（必填）。
     返回：
       {"records": 输入记录数, "payloads": 提取出的 payload 数,
        "families": 各技术家族的直方图}。
@@ -44,7 +45,7 @@ def capture(record_path: str, out_path: str) -> dict:
       OSError: 输入不可读或输出不可写。
     """
     records = load_records(record_path)
-    payloads = extract_payloads(records)
+    payloads = extract_payloads(records, attack_type=attack_type)
     with open(out_path, "w", encoding="utf-8") as handle:
         for payload in payloads:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -318,13 +319,14 @@ def canonical_result(blocked: bool, status, truth, request_id: str) -> dict:
     }
 
 def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id: str,
-                        attack_type: str | None = None) -> dict:
+                        attack_type: str) -> dict:
     """为样本文件回填真值判定及 is_attack/success/evaded 等标签（原地覆盖写）。
 
     参数：
       samples_path: 样本 JSONL 路径，读取后被覆盖写回。
       provider    : 真值提供器（读取靶场 general log / 基线与判定逻辑）。
       lab_id      : 实验室标识，用于生成 endpoint_key。
+      attack_type : 显式攻击类型 ID（必填；样本内声明须与其一致）。
     返回：
       {"samples": 处理的样本数}。
     副作用：
@@ -338,7 +340,7 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
       3. 否则调用 provider.verdict(request_id, key, observed_duration_ms=响应耗时)
          获得真值；传入实际耗时用于时间盲注类判定；
       4. 写入 ground_truth（dataclass 转 dict）与 gateway.blocked/server_status；
-      5. labels 固定 is_attack=True、attack_type 取样本/参数指定类型（默认 sqli）、
+      5. labels 固定 is_attack=True、attack_type 取显式指定类型（缺失/冲突报错）、
          family 取 payload.family（缺省 unknown）、
          success=truth.success；evaded = 注入成功且检测器未判为该攻击类型。
     """
@@ -357,10 +359,10 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         response = sample.get("response") or {}
         blocked = _blocked_response(sample)
         labels = sample.setdefault("labels", {})
-        kind = normalize_attack_type(
-            attack_type or labels.get("attack_type") or sample.get("attack_type")
-            or DEFAULT_ATTACK_TYPE,
-        )
+        kind = normalize_attack_type(attack_type)
+        declared = labels.get("attack_type") or sample.get("attack_type")
+        if declared and normalize_attack_type(declared) != kind:
+            raise ValueError(f"sample {sample.get('request_id')}: attack_type 与参数冲突")
         if blocked:
             # 被拦截的请求从未到达靶场，general log 不会出现对应行；
             # 直接视为未注入成功，不进入等待/轮询。
@@ -368,10 +370,10 @@ def attach_ground_truth(samples_path: str, provider: GroundTruthProvider, lab_id
         else:
             latency = response.get("duration_ms")
             truth = provider.verdict(sample["request_id"], key=key, observed_duration_ms=latency)
+            truth.attack_type = kind
             truth = confirm_truth(
                 truth, payload_candidates_from_sample(sample.get("payload") or {})
             )
-            truth.attack_type = kind
         sample["ground_truth"] = asdict(truth)
         sample["request_label"] = "unknown"
         sample["label_source"] = None
@@ -419,6 +421,7 @@ def run_pipeline(
     gateway_url: str,
     campaign_id: str,
     lab_id: str,
+    attack_type: str,
     provider: GroundTruthProvider,
     baselines: list[dict] | None = None,
 ) -> dict:
@@ -430,6 +433,7 @@ def run_pipeline(
       gateway_url  : 检测网关地址。
       campaign_id  : campaign 标识。
       lab_id       : 实验室标识。
+      attack_type  : 显式攻击类型 ID（必填）。
       provider     : 真值提供器。
       baselines    : 基线规格列表，每项形如
                      {method, path, param, benign}（method 缺省 GET、param 缺省 id、
@@ -469,7 +473,7 @@ def run_pipeline(
     samples = harness.run(payloads)
     write_samples(out_path, samples, mode="w")
 
-    attach_ground_truth(out_path, provider, lab_id)
+    attach_ground_truth(out_path, provider, lab_id, attack_type)
     metrics = evaluate(out_path)
     return {
         "campaign_id": campaign_id,

@@ -34,6 +34,7 @@ def test_plain_value_policy_allows_normal_password_and_rejects_sqli():
 
 def test_plain_or_empty_payload_cannot_be_success_even_with_struct_diff():
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-plain",
         success=True,
         evidence=["query_struct_diff"],
@@ -47,6 +48,7 @@ def test_plain_or_empty_payload_cannot_be_success_even_with_struct_diff():
 def test_escaped_payload_inside_literal_is_not_a_success():
     """参数化/转义后 payload 以 \\' 形式留在字符串字面量里，不是 SQL 注入。"""
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-escaped",
         success=True,
         evidence=["query_struct_diff"],
@@ -61,6 +63,7 @@ def test_escaped_payload_inside_literal_is_not_a_success():
 def test_unescaped_union_payload_correlated_with_query_is_success():
     payload = "q' UNION SELECT 'A','B"
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-union",
         success=True,
         evidence=["query_struct_diff"],
@@ -73,6 +76,7 @@ def test_unescaped_union_payload_correlated_with_query_is_success():
 
 def test_unrelated_leaked_query_cannot_confirm_success():
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-leak",
         success=True,
         evidence=["query_struct_diff"],
@@ -87,16 +91,16 @@ def test_shell_ping_is_not_counted_as_sql_time_or_error_injection():
     payload = "127.0.0.1;timeout 2 cat /etc/passwd"
     query = ["SELECT * FROM Users WHERE id = 1"]
     assert not confirm_truth(
-        GroundTruth(request_id="r-ping", success=True, evidence=["time_based"], queries=query),
+        GroundTruth(attack_type="sqli", request_id="r-ping", success=True, evidence=["time_based"], queries=query),
         [_cand(payload, name="address", location="query")],
     ).success
     assert not confirm_truth(
-        GroundTruth(request_id="r-ping", success=True, evidence=["error_based"], queries=query),
+        GroundTruth(attack_type="sqli", request_id="r-ping", success=True, evidence=["error_based"], queries=query),
         [_cand(payload, name="address", location="query")],
     ).success
     # 仅响应提供器没有 SQL 明细，也不能把普通 shell 载荷当 SQLi。
     assert not confirm_truth(
-        GroundTruth(request_id="r-ping", success=True, evidence=["time_based"], queries=[]),
+        GroundTruth(attack_type="sqli", request_id="r-ping", success=True, evidence=["time_based"], queries=[]),
         [_cand(payload, name="address", location="query")],
     ).success
 
@@ -104,6 +108,7 @@ def test_shell_ping_is_not_counted_as_sql_time_or_error_injection():
 def test_active_sql_time_function_is_success():
     payload = "1' OR SLEEP(2)-- "
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-time",
         success=True,
         evidence=["time_based", "query_struct_diff"],
@@ -117,6 +122,7 @@ def test_active_sql_time_function_is_success():
 def test_stacked_write_requires_correlated_payload():
     payload = "1'; UPDATE Users SET name='pwn'-- "
     truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-stacked",
         success=True,
         evidence=["query_struct_diff", "side_effect"],
@@ -124,6 +130,7 @@ def test_stacked_write_requires_correlated_payload():
     )
     assert confirm_truth(truth, [_cand(payload)]).success
     plain_truth = GroundTruth(
+        attack_type="sqli",
         request_id="r-plain",
         success=True,
         evidence=["side_effect"],

@@ -56,8 +56,8 @@ from dashboard.read_views import evaluation_reports, normalize_scores, recent_sa
 from gateway.detector.rules_v0 import RulesDetector
 from gateway.normalize import normalize_request
 from groundtruth.attack_types import (
-    DEFAULT_ATTACK_TYPE,
     get_attack_type,
+    is_known_attack_type,
     is_positive_label,
     labels_for,
     list_attack_types,
@@ -231,12 +231,12 @@ DEFAULT_LAB_ID = "sqli-labs"
 ARTEX_TARGET = os.getenv("ARTEX_TARGET", "")
 
 # 各靶场的实验接线配置来自 labs/<lab>/profile.json 清单。
-# LAB_PROFILES 保留为 SQLi 默认视图，兼容既有调用与测试；多攻击类型通过
-# _profile(lab_id, security_level, attack_type) 从清单中读取。
+# LAB_PROFILES 保存每个靶场清单中首个声明攻击类型的配置视图；具体攻击类型
+# 通过 _profile(lab_id, security_level, attack_type) 从清单中读取。
 LAB_MANIFESTS: dict[str, dict] = lab_registry.load_manifests(ROOT)
 
 
-def _profile_from_manifest(manifest: dict, attack_type: str = DEFAULT_ATTACK_TYPE) -> dict | None:
+def _profile_from_manifest(manifest: dict, attack_type: str) -> dict | None:
     """从靶场清单中提取指定攻击类型的配置，并补充真值/网关元数据。"""
     sections = manifest.get("attack_types") if isinstance(manifest.get("attack_types"), dict) else {}
     section = sections.get(attack_type)
@@ -261,9 +261,12 @@ def _profile_from_manifest(manifest: dict, attack_type: str = DEFAULT_ATTACK_TYP
 
 LAB_PROFILES: dict[str, dict] = {}
 for _lab_id, _manifest in LAB_MANIFESTS.items():
-    _profile_sqli = _profile_from_manifest(_manifest, DEFAULT_ATTACK_TYPE)
-    if _profile_sqli is not None:
-        LAB_PROFILES[_lab_id] = _profile_sqli
+    _sections = _manifest.get("attack_types") if isinstance(_manifest.get("attack_types"), dict) else {}
+    if not _sections:
+        continue
+    _first_profile = _profile_from_manifest(_manifest, next(iter(_sections)))
+    if _first_profile is not None:
+        LAB_PROFILES[_lab_id] = _first_profile
 
 # 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
 LESSON_ROUTES = tuple(
@@ -346,21 +349,23 @@ def _profile(lab_id: str, security_level: str | None = None,
     安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场或未声明的攻击
     类型同样抛 400。返回值附加 ``attack_type`` 与 ``security_level`` 字段。
     """
+    manifest = LAB_MANIFESTS.get(lab_id)
+    if manifest is None:
+        raise HTTPException(400, f"未知靶场: {lab_id}")
+    sections = manifest.get("attack_types") if isinstance(manifest.get("attack_types"), dict) else {}
     try:
-        kind = normalize_attack_type(attack_type)
+        if attack_type in (None, ""):
+            kind = next(iter(sections), None)
+            if kind is None:
+                raise ValueError("缺少攻击类型")
+            kind = normalize_attack_type(kind)
+        else:
+            kind = normalize_attack_type(attack_type)
     except ValueError as exc:
         raise HTTPException(400, f"未知攻击类型: {attack_type}") from exc
-    manifest = LAB_MANIFESTS.get(lab_id)
-    if manifest is not None:
-        profile = _profile_from_manifest(manifest, kind)
-        if profile is None:
-            raise HTTPException(400, f"{lab_id} 不支持攻击类型: {kind}")
-    elif kind == DEFAULT_ATTACK_TYPE:
-        profile = LAB_PROFILES.get(lab_id)
-    else:
-        profile = None
+    profile = _profile_from_manifest(manifest, kind)
     if profile is None:
-        raise HTTPException(400, f"未知靶场: {lab_id}")
+        raise HTTPException(400, f"{lab_id} 不支持攻击类型: {kind}")
     if profile.get("security_levels"):
         levels = profile["security_levels"]
         allowed = profile.get("allowed_security_levels") or list(levels)
@@ -1185,7 +1190,10 @@ def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
                 raise HTTPException(404, "请求标识不存在或不唯一")
             if not payload.reviewer.strip() or not payload.reference.strip():
                 raise HTTPException(422, "复核人和依据编号不能为空")
-            allowed_labels = labels_for(row.get("attack_type") or DEFAULT_ATTACK_TYPE)
+            try:
+                allowed_labels = labels_for(normalize_attack_type(row.get("attack_type")))
+            except ValueError as exc:
+                raise HTTPException(422, f"请求缺少有效攻击类型: {exc}") from exc
             if payload.label not in allowed_labels:
                 raise HTTPException(422, f"标签必须是 {' 或 '.join(allowed_labels)}")
             decision = append_decision(path, row, payload.revision, payload.label,
@@ -1456,12 +1464,23 @@ def _live_request_view(record: dict) -> dict:
         timestamp=str(record.get("timestamp") or ""),
     )
     candidates = normalized.candidates
-    detection_attack_type = str(detection.get("attack_type") or DEFAULT_ATTACK_TYPE)
+    raw_detection_type = detection.get("attack_type")
+    if is_known_attack_type(raw_detection_type):
+        detection_attack_type = str(raw_detection_type)
+    elif is_known_attack_type(detection.get("label")):
+        detection_attack_type = str(detection.get("label"))
+    else:
+        detection_attack_type = "unknown"
     # 判断 header 值本身是否像注入载荷，而不是依赖检测器是否误报：否则模型把普通
     # curl 请求误判为攻击时，User-Agent 仍会被当成 payload 展示。
-    header_detector = RulesDetector(attack_types=(detection_attack_type,))
+    header_detector = (
+        RulesDetector(attack_types=(detection_attack_type,))
+        if is_known_attack_type(detection_attack_type) else None
+    )
 
     def header_payload_like(candidate) -> bool:
+        if header_detector is None:
+            return False
         result = header_detector.detect(replace(normalized, candidates=[candidate]))
         return is_positive_label(result.label, detection_attack_type)
 
@@ -1526,8 +1545,10 @@ def _live_request_view(record: dict) -> dict:
         "detection": {
             "label": (
                 "benign" if detection.get("label") == "benign"
-                else detection.get("label") if is_positive_label(detection.get("label"), detection_attack_type)
-                else None
+                else detection.get("label") if (
+                    is_known_attack_type(detection_attack_type)
+                    and is_positive_label(detection.get("label"), detection_attack_type)
+                ) else None
             ),
             "attack_type": detection_attack_type,
             "score": detection.get("score") if isinstance(detection.get("score"), (int, float)) else None,
@@ -1557,7 +1578,7 @@ def _live_row(record: dict, campaign_id: str) -> dict:
     action = view["gateway_action"]
     if action not in ("blocked", "forwarded", "forward_error"):
         action = "unknown"
-    attack_type = view["detection"].get("attack_type") or DEFAULT_ATTACK_TYPE
+    attack_type = view["detection"].get("attack_type") or "unknown"
     return {
         "request_id": view["request_id"],
         "attack_type": attack_type,
@@ -1823,8 +1844,9 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     for row in scoped:
         undetected = bool(row["undetected"])
         success = row["server_outcome"] == "success"
-        detected = is_positive_label(
-            row["prediction"]["label"], row.get("attack_type") or DEFAULT_ATTACK_TYPE,
+        detected = (
+            is_positive_label(row["prediction"]["label"], row["attack_type"])
+            if is_known_attack_type(row.get("attack_type")) else False
         )
         counts["all"] += 1
         counts["undetected"] += undetected
@@ -1848,10 +1870,30 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     unique_rows = [row for row in rows if row["identifiable"]]
     unique_total = len(unique_rows)
     pending = sum(1 for row in rows if row["request_label"] == "unknown")
+    campaign_config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
     attack_type = next(
-        (row.get("attack_type") for row in rows if row.get("attack_type")),
-        DEFAULT_ATTACK_TYPE,
+        (
+            kind for kind in (
+                *(row.get("attack_type") for row in rows),
+                campaign_config.get("attack_type"),
+                campaign.get("attack_type"),
+            )
+            if is_known_attack_type(kind)
+        ),
+        "unknown",
     )
+    if is_known_attack_type(attack_type):
+        live_detection = detection_report(unique_rows, attack_type)
+    else:
+        live_detection = {
+            "attack_type": "unknown", "total": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0,
+            "recall": None, "precision": None, "fpr": None, "accuracy": None,
+            "end_to_end_detection_rate": None, "valid_prediction_coverage": None,
+            "known_labels": 0,
+            "excluded": {"pending_label": 0, "missing_or_failed_prediction": 0},
+            "missing_or_failed_positive_predictions": 0,
+            "missing_or_failed_negative_predictions": 0,
+        }
     return {
         "campaign_id": campaign_id, "available": True, "source": "live",
         "revision": None,
@@ -1861,7 +1903,7 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
             "attack_type": attack_type,
             "evidence": sum(1 for row in rows if row["has_evidence"]),
             "pending": pending,
-            "detection": detection_report(unique_rows, attack_type),
+            "detection": live_detection,
         },
         "routes": routes, "statuses": statuses,
         "scope_total": len(visible),
@@ -2488,10 +2530,14 @@ def detector_service_save(payload: HttpServiceInput) -> dict:
             if payload.on_error is not None:
                 profile["on_error"] = payload.on_error
             if payload.attack_types is not None:
+                if not payload.attack_types:
+                    raise HTTPException(422, "attack_types 不能为空")
                 profile["attack_types"] = list(payload.attack_types)
             updated = [profile if item["id"] == payload.id else item for item in profiles]
             saved_id = payload.id
         else:
+            if not payload.attack_types:
+                raise HTTPException(422, "attack_types 不能为空")
             existing_ids = {item["id"] for item in profiles}
             saved_id = _service_id_from_url(base_url, existing_ids)
             profile = {
@@ -2502,7 +2548,7 @@ def detector_service_save(payload: HttpServiceInput) -> dict:
                 "timeout_s": payload.timeout_s if payload.timeout_s is not None else 3.0,
                 "expected_model_version": payload.expected_model_version or "",
                 "on_error": payload.on_error or "allow",
-                "attack_types": list(payload.attack_types or ["sqli"]),
+                "attack_types": list(payload.attack_types),
             }
             updated = [*profiles, profile]
         new_default = default_id or saved_id
@@ -3161,7 +3207,7 @@ async def start_campaign(request: Request) -> dict:
         baselines = []
     else:
         if attack_type is None:
-            attack_type = normalize_attack_type(None)
+            raise HTTPException(400, "缺少攻击类型 attack_type")
         profile = _profile(lab_id, security_level, attack_type)
         lab_spec = lab_registry.CATALOG.get(lab_id)
         if lab_spec is None:
