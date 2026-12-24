@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from groundtruth.collector import GroundTruth, GeneralLogProvider
+from groundtruth.collector import GroundTruth, GeneralLogProvider, analyze, Statement
 from groundtruth.criteria import (
     baseline_key_valid,
     confirm_truth,
@@ -162,6 +162,47 @@ def test_sanitize_baselines_drops_operator_keys_and_polluted_sql():
     assert is_suspicious_sql("SELECT * FROM users WHERE id='1' OR 1=1-- '")
 
 
+def test_sanitize_baselines_compacts_same_structure_and_drops_giant_literal():
+    """同一结构的多条基线只保留最短代表，避免长 a 探测值成为展示基线。"""
+    giant = "SELECT name,id FROM Users WHERE login='" + "a" * 40000 + "'"
+    data = {
+        "dvna|POST|/app/usersearch|login": {
+            "request_id": "r-long",
+            "sqls": [
+                "SELECT name,id FROM Users WHERE login='admin@example.com'",
+                giant,
+                "SELECT name,id FROM Users WHERE login='test'",
+                "SELECT `id`, `name` FROM `Users` AS `User` WHERE `User`.`id` = 40",
+            ],
+            "duration_ms": 1.0,
+        },
+    }
+    cleaned = sanitize_baselines(data)
+    assert cleaned["dvna|POST|/app/usersearch|login"]["sqls"] == [
+        "SELECT name,id FROM Users WHERE login='admin@example.com'",
+        "SELECT `id`, `name` FROM `Users` AS `User` WHERE `User`.`id` = 40",
+    ]
+
+
+def test_analyze_picks_matching_normal_baseline_for_query_before():
+    """注入判定为真时，query_before 选正常登录基线而非基线集合末尾的超长值。"""
+    giant = "SELECT name,id FROM Users WHERE login='" + "a" * 40000 + "'"
+    baseline = [
+        "SELECT `id`, `name` FROM `Users` AS `User` WHERE `User`.`id` = 40",
+        giant,
+        "SELECT name,id FROM Users WHERE login='admin@example.com'",
+    ]
+    injected = "SELECT name,id FROM Users WHERE login='tester99'REPLACE'"
+    truth = analyze(
+        request_id="r-injected",
+        statements=[Statement(timestamp="", thread_id="1", command="Query", sql=injected)],
+        baseline_sql=baseline,
+    )
+    assert truth.success is True and "query_struct_diff" in truth.evidence
+    assert truth.query_before == "SELECT name,id FROM Users WHERE login='admin@example.com'"
+    assert truth.query_after == injected
+
+
 def test_merge_baseline_cleans_loaded_file_and_expands_shapes(tmp_path):
     baseline_file = tmp_path / "baselines.json"
     baseline_file.write_text(
@@ -195,7 +236,8 @@ def test_merge_baseline_cleans_loaded_file_and_expands_shapes(tmp_path):
         "dvna|GET|/x|id", "r-2", ["SELECT * FROM Products WHERE id='2'"],
         observed_duration_ms=10.0,
     )
-    assert len(provider._baselines["dvna|GET|/x|id"]["sqls"]) == 2
+    # 仅字面量不同的 SQL 结构相同，只保留一条代表。
+    assert provider._baselines["dvna|GET|/x|id"]["sqls"] == ["SELECT * FROM Products WHERE id='1'"]
     assert provider._baselines["dvna|GET|/x|id"]["duration_ms"] == 10.0
     assert not provider.merge_baseline(
         "dvna|GET|/x|id[$gt]", "r-op", ["SELECT * FROM Products WHERE id > '0'"]

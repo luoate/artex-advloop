@@ -252,15 +252,18 @@ bash scripts/labs-docker.sh <lab> reset
 
 ### 远程靶场（Vulfocus）
 
-在 `.env` 中配置 Vulfocus 管理服务地址并重启控制台：
+在 `.env` 中配置 Vulfocus 管理端地址并重启控制台（掩码端 18090 不支持 `mode=direct`）：
 
 ```dotenv
 VULFOCUS_URL=http://<管理服务地址>:18091
 ```
 
-“新建实验”弹窗会出现“远程靶场 · Vulfocus”来源，可读取并筛选远程环境。实验开始时控制台自动调用远程服务启动环境、等待入口地址就绪，并把地址写入 `.local/remote-upstream.json` 供 8086 网关动态转发；实验结束后自动停止远程环境并清理动态上游。
+“新建实验”弹窗会出现“远程靶场 · Vulfocus”来源，可读取并筛选远程环境。当前只开放 SQLi 远程靶场：目录中 `category` 命中 `SQL注入`/`sqli` 且 `kind=http` 的条目才会标记为可运行，其他类别在接入对应适配器前不会出现在可选列表里。实验开始时控制台按适配器调用 `/api/start` 启动环境（默认 `mode=direct&general_log=1`），等待入口地址就绪并把地址写入 `.local/remote-upstream.json` 供 8086 网关动态转发；实验结束后自动停止远程环境并清理动态上游。
 
-远程靶场仅支持 `live` 模式；由于没有数据库真值日志，判定使用响应报错特征（`error_based`）与同端点耗时基线（`time_based`）。
+- 启动模式可由 `VULFOCUS_REMOTE_MODE=direct|waap` 覆盖，默认 `direct`（绕过平台 WAAP，由本项目的 8086 检测网关转发）；`VULFOCUS_GENERAL_LOG=0` 可关闭 general log 请求。
+- 开启 general log 时，实验开始前会调用 `/api/db_log/clear` 归零窗口，运行中通过 `/api/db_log` 拉取 SQL，并结合请求时间窗（含 HTTP Date 时钟偏移校正）归属到请求，提供 `query_struct_diff`/`side_effect` 等 SQL 级真值证据；若数据库不支持 general log 或拉取失败，则自动退化为响应报错特征（`error_based`）与同端点耗时基线（`time_based`）。
+- 远程靶场仅支持 `live` 模式。
+- 扩展其他攻击类型：在 [dashboard/remote_labs.py](dashboard/remote_labs.py) 注册 `RemoteAttackAdapter`（声明 `categories` 匹配规则、`goal_template`、`start_mode`/`general_log` 与 `provider_builder` 真值提供器工厂）。`/api/state` 与 `/api/remote-labs` 会暴露已启用适配器的 `attack_types` 及每个目录条目的 `attack_types`，前端按所选攻击类型过滤远程环境；`VULFOCUS_ATTACK_TYPES` 可用于在已注册适配器之间收窄启用范围。
 
 ## 检测网关与模型接入
 
@@ -589,6 +592,6 @@ artex-advloop/
 - 本项目仅用于**授权的本地安全实验与检测器评估**。靶场入口只绑定 `127.0.0.1`，请勿将控制台、检测网关、ARTEX 或靶场暴露到公网。
 - `.env`、`.local/`、`logs/`、`dataset/` 产物、`reports/` 归档、ARTEX 凭据与 LLM API Key 都不应提交；请使用 `.env.example` 作为模板。
 - 真实攻击模式依赖 ARTEX 与可用的 LLM；没有配置 LLM 时可使用模拟回放模式验证闭环。
-- 远程 Vulfocus 靶场只支持真实攻击模式，且由于缺少数据库真值日志，只提供基于响应特征的判定。
+- 远程 Vulfocus 靶场只支持真实攻击模式；当前仅接入 SQLi 类型，优先使用平台 general log 做 SQL 级真值判定，日志不可用时退化为响应报错/耗时判定。
 - 自动模型训练与模型自动晋级尚未接入；外部模型可通过 `config/models.json` 注册、测试并手动应用，模型服务需独立部署并实现 `advloop-detect-v1` 协议。
 - Windows 部署默认要求 WSL2 中存在可用的 Docker Engine 发行版；Docker 位于其他发行版时请设置 `ADVLOOP_WSL_DISTRO`。

@@ -91,6 +91,12 @@ def test_remote_capabilities_are_declared_and_exposed(monkeypatch):
     monkeypatch.delenv("VULFOCUS_ATTACK_TYPES", raising=False)
     assert remote_labs.capabilities() == {"attack_types": ["sqli"], "modes": ["live"]}
     monkeypatch.setenv("VULFOCUS_ATTACK_TYPES", "sqli,xss,unknown")
+    assert remote_labs.capabilities()["attack_types"] == ["sqli"]
+    xss_adapter = remote_labs.RemoteAttackAdapter(
+        attack_type="xss", categories=("XSS",), goal_template="{scene} XSS",
+    )
+    monkeypatch.setitem(remote_labs._REMOTE_ADAPTERS, "xss", xss_adapter)
+    monkeypatch.setitem(remote_labs.GOAL_TEMPLATES, "xss", xss_adapter.goal_template)
     assert remote_labs.capabilities()["attack_types"] == ["sqli", "xss"]
     monkeypatch.delenv("VULFOCUS_URL", raising=False)
     snap = remote_labs.snapshot()

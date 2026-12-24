@@ -20,7 +20,7 @@ from dataclasses import replace
 from typing import Any
 
 from gateway.normalize import normalize_request
-from groundtruth.query_diff import STRING_LITERAL_RE, decode_sql_for_charset
+from groundtruth.query_diff import STRING_LITERAL_RE, decode_sql_for_charset, normalize_sql
 from groundtruth.side_channel import (
     looks_like_command_injection,
     looks_like_csrf_candidate,
@@ -180,6 +180,36 @@ def baseline_key_valid(key: Any) -> bool:
     return not any(OPERATOR_PARAM_RE.search(name) for name in names)
 
 
+# 单条基线 SQL 的合理长度上限；超过该长度的正常查询通常是探测输入产生的超长字面量。
+MAX_BASELINE_SQL_CHARS = 4096
+
+
+def compact_baseline_sqls(sqls: list[str]) -> list[str]:
+    """按归一化结构去重基线 SQL，同一结构只保留一条代表语句。
+
+    同一端点的正常请求只会在字面量上不同（如不同的登录名）；若把每条原始
+    SQL 都保留下来，基线文件会被大量相似语句和超长探测值撑大，展示“基线
+    SQL”时还可能挑中异常长值。比较时本就按 ``normalize_sql`` 的结构形态，
+    因此这里每个结构只保留最先出现的正常长度语句；若先前只有超长探测值，
+    则让位于后续的正常长度语句。
+    """
+    by_shape: dict[str, tuple[str, bool]] = {}
+    order: list[str] = []
+    for sql in sqls:
+        try:
+            shape = normalize_sql(sql)
+        except Exception:  # noqa: BLE001 - 解析失败时按原文去重
+            shape = sql
+        oversized = len(sql) > MAX_BASELINE_SQL_CHARS
+        previous = by_shape.get(shape)
+        if previous is None:
+            order.append(shape)
+            by_shape[shape] = (sql, oversized)
+        elif previous[1] and not oversized:
+            by_shape[shape] = (sql, oversized)
+    return [by_shape[shape][0] for shape in order]
+
+
 def sanitize_baselines(data: Any) -> dict[str, dict]:
     """过滤基线字典，移除操作符键、空 SQL 以及被污染的可疑 SQL。"""
     if not isinstance(data, dict):
@@ -197,7 +227,7 @@ def sanitize_baselines(data: Any) -> dict[str, dict]:
         ):
             continue
         entry = dict(value)
-        entry["sqls"] = [sql for sql in sqls]
+        entry["sqls"] = compact_baseline_sqls([sql for sql in sqls])
         duration = entry.get("duration_ms")
         if (
             not isinstance(duration, (int, float))

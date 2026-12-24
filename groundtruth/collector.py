@@ -33,12 +33,14 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Literal, Protocol
 
 from gateway.normalize import decode_body_text
 from groundtruth.baseline_store import BaselineStore
 from groundtruth.criteria import (
     baseline_key_valid,
+    compact_baseline_sqls,
     confirm_truth,
     is_suspicious_sql,
 )
@@ -361,7 +363,7 @@ def analyze(
         confidence=confidence,
         attack_type="sqli",
         queries=observed_sqls,
-        query_before=baseline_sqls[-1] if baseline_sqls else None,
+        query_before=_baseline_for_display(baseline_sqls, observed_sqls[-1], charset),
         query_after=observed_sqls[-1],
         duration_ms=duration_ms,
         sql_charset=charset,
@@ -369,6 +371,40 @@ def analyze(
     if payload_candidates is not None:
         return confirm_truth(result, payload_candidates)
     return result
+
+
+def _baseline_for_display(
+    baseline_sqls: list[str], observed_sql: str, charset: str = "",
+) -> str | None:
+    """为真值报告挑选用于展示的基线 SQL。
+
+    优先选择与观测语句结构完全一致的基线；否则选择规范化后公共前缀最长的
+    基线（同长度时取较短的原文），避免把基线集合里偶然排到最后的长字面量
+    探测值当成“基线 SQL”展示。
+    """
+    if not baseline_sqls:
+        return None
+    try:
+        observed_norm = normalize_sql(observed_sql, charset=charset)
+    except Exception:  # noqa: BLE001
+        observed_norm = observed_sql
+    best: tuple[bool, int, bool, int, str] | None = None
+    for index, sql in enumerate(baseline_sqls):
+        try:
+            norm = normalize_sql(sql, charset=charset)
+        except Exception:  # noqa: BLE001
+            norm = sql
+        common = 0
+        for left, right in zip(norm, observed_norm):
+            if left != right:
+                break
+            common += 1
+        reasonable = 0 <= len(sql) <= 4096
+        # 结构完全一致 > 公共前缀更长 > 非超长 > 出现更早（保留首个正常代表）。
+        rank = (norm == observed_norm, common, reasonable, -index, sql)
+        if best is None or rank > best:
+            best = rank
+    return best[4] if best is not None else None
 
 
 def _as_baseline_list(baseline_sql: list[str] | None) -> list[str]:
@@ -657,10 +693,7 @@ class GeneralLogProvider:
             sql for sql in existing_sqls
             if isinstance(sql, str) and sql.strip() and not is_suspicious_sql(sql)
         ]
-        merged_sqls = list(existing_sqls)
-        for sql in clean:
-            if sql not in merged_sqls:
-                merged_sqls.append(sql)
+        merged_sqls = compact_baseline_sqls(existing_sqls + clean)
         durations = [
             value for value in (existing.get("duration_ms"), observed_duration_ms)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
@@ -1065,3 +1098,330 @@ class PostgresLogProvider(GeneralLogProvider):
                 )
             )
         return self._cache
+
+
+def _epoch_seconds(value) -> float | None:
+    """把 Unix 秒或 ISO8601 时间文本解析为 UTC 秒；无法解析返回 None。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+REMOTE_WINDOW_SLACK_BEFORE_S = 1.5
+REMOTE_WINDOW_SLACK_AFTER_S = 2.5
+
+
+def _request_window(record) -> tuple[float, float] | None:
+    """从请求记录提取 [开始, 结束] 时间窗（本地时钟 UTC 秒）。"""
+    if not isinstance(record, dict):
+        return None
+    started = _epoch_seconds(record.get("timestamp"))
+    if started is None:
+        request = record.get("request")
+        if isinstance(request, dict):
+            started = _epoch_seconds(request.get("timestamp"))
+    if started is None:
+        started = _epoch_seconds(record.get("started_at"))
+    if started is None:
+        return None
+    duration = None
+    response = record.get("response")
+    if isinstance(response, dict):
+        duration = response.get("duration_ms")
+    if duration is None:
+        duration = record.get("duration_ms")
+    try:
+        duration_ms = max(0.0, float(duration)) if duration is not None else 0.0
+    except (TypeError, ValueError):
+        duration_ms = 0.0
+    return started, started + duration_ms / 1000.0
+
+
+class RemoteSqlProvider(GeneralLogProvider):
+    """通过远程平台 ``/api/db_log`` 读取 general log 的 SQLi 真值提供器。
+
+    远程 general log 不携带网关请求 ID，按请求时间窗（gateway 记录 timestamp +
+    响应耗时）将 SQL 事件归属到请求，并复用与本地相同的基线/判定流程。
+    日志未开启、拉取失败或未匹配到数据查询时降级为 ``ResponseOnlyProvider``，
+    仍可依据响应报错与时延给出 error_based/time_based 证据。
+    """
+
+    FETCH_INTERVAL_S = 0.4
+
+    def __init__(
+        self,
+        fetch_log,
+        *,
+        baseline_path: str | None = None,
+        canary_secret: str = "",
+        response_lookup=None,
+        request_lookup=None,
+        enabled: bool = True,
+        since: str = "",
+        clock_offset_s: float = 0.0,
+        max_events: int = 5000,
+    ):
+        super().__init__(
+            "", baseline_path=baseline_path, canary_secret=canary_secret,
+            response_lookup=response_lookup,
+        )
+        self.fetch_log = fetch_log
+        self.request_lookup = request_lookup if isinstance(request_lookup, dict) else {}
+        self.enabled = bool(enabled)
+        self.since = str(since or "")
+        self.clock_offset_s = float(clock_offset_s or 0.0)
+        self.max_events = int(max_events)
+        self.last_error = ""
+        self._events: dict[tuple, dict] = {}
+        self._claimed: set[tuple] = set()
+        self._last_fetch_at = 0.0
+        self._settled_grouped: dict[str, list[Statement]] | None = None
+        self._fallback = ResponseOnlyProvider(
+            canary_secret=canary_secret,
+            response_lookup=lambda request_id: self.response_lookup(request_id),
+        )
+
+    def configure_log(
+        self,
+        *,
+        enabled: bool = True,
+        since: str = "",
+        clock_offset_s: float | None = None,
+    ) -> None:
+        """更新日志开关、起始游标与远程时钟偏移。"""
+        self.enabled = bool(enabled)
+        if since:
+            self.since = str(since)
+        if clock_offset_s is not None:
+            self.clock_offset_s = float(clock_offset_s)
+        self._settled_grouped = None
+
+    @staticmethod
+    def _event_key(event: dict) -> tuple:
+        params = event.get("parameters")
+        if params is not None:
+            try:
+                params_key = json.dumps(params, sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                params_key = str(params)
+        else:
+            params_key = ""
+        return (
+            str(event.get("event_time") or ""),
+            str(event.get("conn_id") or ""),
+            str(event.get("command_type") or ""),
+            str(event.get("sql") or ""),
+            params_key,
+        )
+
+    @staticmethod
+    def _event_epoch(event: dict) -> float | None:
+        epoch = _epoch_seconds(event.get("epoch"))
+        if epoch is not None:
+            return epoch
+        return _epoch_seconds(event.get("event_time"))
+
+    @staticmethod
+    def _statement(event: dict) -> Statement:
+        command = str(event.get("command_type") or "Query")
+        return Statement(
+            timestamp=str(event.get("event_time") or ""),
+            thread_id=str(event.get("conn_id") or ""),
+            command=command,
+            sql=str(event.get("sql") or ""),
+        )
+
+    def _fetch_events(self, *, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_fetch_at < self.FETCH_INTERVAL_S:
+            return
+        self._last_fetch_at = now
+        try:
+            data = self.fetch_log(since=self.since, limit=self.max_events)
+        except Exception as exc:  # noqa: BLE001 - 远程日志失败降级由调用方处理
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return
+        self.last_error = ""
+        items = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return
+        newest = self.since
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            sql = str(raw.get("sql") or "").strip()
+            if not sql:
+                continue
+            event = dict(raw)
+            event["sql"] = sql
+            key = self._event_key(event)
+            if key not in self._events:
+                self._events[key] = event
+            stamp = str(event.get("event_time") or "")
+            if stamp and (not newest or stamp > newest):
+                newest = stamp
+        self.since = newest
+
+    def _assign_events(self) -> tuple[dict[str, list[Statement]], dict[tuple, str]]:
+        requests: list[tuple[str, float, float]] = []
+        for request_id, record in self.request_lookup.items():
+            if not isinstance(request_id, str) or not request_id:
+                continue
+            window = _request_window(record)
+            if window is None:
+                continue
+            start, end = window
+            requests.append((
+                request_id,
+                start + self.clock_offset_s - REMOTE_WINDOW_SLACK_BEFORE_S,
+                end + self.clock_offset_s + REMOTE_WINDOW_SLACK_AFTER_S,
+            ))
+        requests.sort(key=lambda item: item[1])
+        grouped: dict[str, list[Statement]] = {}
+        assigned: dict[tuple, str] = {}
+        ordered = sorted(
+            self._events.items(),
+            key=lambda pair: (self._event_epoch(pair[1]) or 0.0, str(pair[0])),
+        )
+        for key, event in ordered:
+            if key in self._claimed:
+                continue
+            epoch = self._event_epoch(event)
+            if epoch is None:
+                continue
+            match_id = ""
+            match_start = float("-inf")
+            for request_id, start, end in requests:
+                if start <= epoch <= end and start >= match_start:
+                    match_id = request_id
+                    match_start = start
+            if not match_id:
+                continue
+            grouped.setdefault(match_id, []).append(self._statement(event))
+            assigned[key] = match_id
+        return grouped, assigned
+
+    def _load(self) -> dict[str, list[Statement]]:
+        """拉取远程日志并按请求时间窗归组；settle 后使用冻结结果。"""
+        if self._settled_grouped is not None:
+            return self._settled_grouped
+        if not self.enabled:
+            return {}
+        self._fetch_events()
+        grouped, _ = self._assign_events()
+        return grouped
+
+    def _wait_for(self, request_id: str, timeout_s: float) -> list[Statement]:
+        if not self.enabled:
+            return []
+        return super()._wait_for(request_id, timeout_s)
+
+    def settle(self) -> dict[str, list[Statement]]:
+        """冻结远程日志快照，避免实验结束后实例停止导致日志不可读。"""
+        self.settled = True
+        if not self.enabled:
+            self._settled_grouped = {}
+            return {}
+        self._fetch_events(force=True)
+        grouped, _ = self._assign_events()
+        self._settled_grouped = grouped
+        return grouped
+
+    def capture_baseline(
+        self,
+        key: str,
+        request_id: str,
+        *,
+        timeout_s: float = 5.0,
+        observed_duration_ms: float | None = None,
+    ) -> str | None:
+        """把基线请求产生的新增 SQL 登记为端点基线（远程日志无请求 ID）。"""
+        if not self.enabled:
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        statements: list[Statement] = []
+        unclaimed: list[tuple] = []
+        while True:
+            self._fetch_events(force=True)
+            _, assigned = self._assign_events()
+            unclaimed = [
+                key_ for key_ in self._events
+                if key_ not in self._claimed
+                and (key_ not in assigned or assigned[key_] == request_id)
+            ]
+            statements = [
+                self._statement(self._events[key_])
+                for key_ in sorted(
+                    unclaimed,
+                    key=lambda item: (self._event_epoch(self._events[item]) or 0.0, str(item)),
+                )
+            ]
+            if data_statements(statements) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        self._claimed.update(unclaimed)
+        queries = data_statements(statements)
+        if not queries or not baseline_key_valid(key):
+            return None
+        sqls = [statement.sql for statement in queries]
+        if any(is_suspicious_sql(sql) for sql in sqls):
+            return None
+        duration_ms = (
+            observed_duration_ms
+            if observed_duration_ms is not None
+            else _estimate_duration(queries)
+        )
+        self.merge_baseline(key, request_id, sqls, observed_duration_ms=duration_ms)
+        return " ; ".join(sqls)
+
+    def verdict(
+        self,
+        request_id: str,
+        timeout_s: float = 5.0,
+        *,
+        key: str | None = None,
+        observed_duration_ms: float | None = None,
+        payload_candidates: list | None = None,
+    ) -> GroundTruth:
+        """优先用 general log 做结构/写操作判定，无匹配时退化为响应特征判定。"""
+        statements = self._wait_for(request_id, timeout_s) if self.enabled else []
+        if data_statements(statements):
+            baseline = (
+                self._baselines.get(key or "", {})
+                if key is None or baseline_key_valid(key)
+                else {}
+            )
+            truth = analyze(
+                request_id=request_id,
+                statements=statements,
+                baseline_sql=baseline.get("sqls"),
+                baseline_duration_ms=baseline.get("duration_ms", 0.0),
+                canary_secret=self.canary_secret,
+                response_text=self.response_lookup(request_id),
+                observed_duration_ms=observed_duration_ms,
+                payload_candidates=payload_candidates,
+            )
+            truth.attack_type = "sqli"
+            return truth
+        truth = self._fallback.verdict(
+            request_id, timeout_s=0.0, key=key,
+            observed_duration_ms=observed_duration_ms,
+            payload_candidates=payload_candidates,
+        )
+        truth.attack_type = "sqli"
+        return truth

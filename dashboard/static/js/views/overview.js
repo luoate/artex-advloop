@@ -1838,14 +1838,15 @@ function syncRunLevelOptions(levels, defaultLevel) {
  * 运行中优先，并按类别分组；重建时尽量保留原选中项。
  * @returns {Array<object>} 当前筛选排序后的目录项。
  */
-function syncRemoteLabOptions() {
+function syncRemoteLabOptions(attackType = "") {
   const select = $("runRemoteLab");
   const query = $("runRemoteSearch").value.trim().toLowerCase();
-  const items = (remoteLabs.items || []).filter((item) =>
-    item.runnable !== false && (
-      !query || `${item.id} ${item.component || ""} ${item.category || ""} ${item.code || ""}`.toLowerCase().includes(query)
-    )
-  );
+  const items = (remoteLabs.items || []).filter((item) => {
+    if (item.runnable === false) return false;
+    const types = Array.isArray(item.attack_types) ? item.attack_types : [];
+    if (attackType && types.length && !types.includes(attackType)) return false;
+    return !query || `${item.id} ${item.component || ""} ${item.category || ""} ${item.code || ""}`.toLowerCase().includes(query);
+  });
   const sorted = [...items].sort((a, b) => {
     const runningDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
     if (runningDiff) return runningDiff;
@@ -1946,7 +1947,6 @@ function renderRunControls(state, changed = "") {
   $("runLabField").hidden = isRemote;
   $("runRemoteLabField").hidden = !isRemote;
   $("runRemoteSearchField").hidden = !isRemote;
-  const sortedRemote = isRemote ? syncRemoteLabOptions() : [];
   let labId = "";
   let attackType = "";
   if (isRemote) {
@@ -1963,6 +1963,7 @@ function renderRunControls(state, changed = "") {
     labId = syncRunLabOptions(state, currentType);
     attackType = syncRunAttackTypeOptions(state, labId, false);
   }
+  const sortedRemote = isRemote ? syncRemoteLabOptions(attackType) : [];
   const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
   const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
   const localLab = isRemote

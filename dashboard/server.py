@@ -2179,6 +2179,27 @@ def _backfill_provider(record: dict):
     if not lab_id:
         raise ValueError("缺少靶场标识")
     if remote_labs.is_remote_lab(lab_id):
+        raw_type = config.get("attack_type") or record.get("attack_type")
+        adapter = remote_labs.get_remote_attack_adapter(
+            normalize_attack_type(raw_type) if raw_type not in (None, "") else None,
+        )
+        if adapter is not None:
+            try:
+                provider = adapter.build_provider(
+                    remote_labs.remote_item_id(lab_id),
+                    str(ROOT / "groundtruth/baselines.json"),
+                )
+                remote_cfg = config.get("remote") if isinstance(config.get("remote"), dict) else {}
+                log_info = remote_cfg.get("general_log")
+                if hasattr(provider, "configure_log"):
+                    info = log_info if isinstance(log_info, dict) else {}
+                    provider.configure_log(
+                        enabled=bool(info.get("enabled")),
+                        since=str(info.get("since") or ""),
+                    )
+                return provider
+            except Exception:  # noqa: BLE001 - 补评估退回响应特征提供器
+                pass
         return ResponseOnlyProvider()
     attack_type = normalize_attack_type(
         config.get("attack_type") or record.get("attack_type"),
@@ -3188,12 +3209,17 @@ async def start_campaign(request: Request) -> dict:
         )
         if remote_item is None:
             raise HTTPException(400, f"远程靶场不存在: {remote_item_id}")
-        if not remote_item.get("runnable"):
-            raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
         supported_types = capabilities.get("attack_types") or []
         if attack_type is None:
             attack_type = supported_types[0] if supported_types else ""
         if attack_type not in supported_types:
+            raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
+        if not remote_labs.item_supports_attack_type(remote_item, attack_type):
+            raise HTTPException(400, f"该远程环境不支持攻击类型: {attack_type}")
+        if not remote_item.get("runnable"):
+            raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
+        adapter = remote_labs.get_remote_attack_adapter(attack_type)
+        if adapter is None:
             raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
         profile = {
             "path": "/", "goal": _remote_goal(remote_item, attack_type),
@@ -3203,7 +3229,11 @@ async def start_campaign(request: Request) -> dict:
         path = "/"
         timeout_min = _parse_timeout_min(body.get("timeout_min"))
         session_headers = {}
-        provider = ResponseOnlyProvider()
+        baseline_file = str(ROOT / "groundtruth/baselines.json")
+        try:
+            provider = adapter.build_provider(remote_item_id, baseline_file)
+        except Exception as exc:  # noqa: BLE001 - 适配器初始化失败返回明确错误
+            raise HTTPException(500, f"无法初始化远程靶场真值提供器: {exc}") from exc
         baselines = []
     else:
         if attack_type is None:
@@ -3277,6 +3307,8 @@ async def start_campaign(request: Request) -> dict:
             "category": remote_item.get("category"),
             "image": remote_item.get("image"),
             "url": "",
+            "mode": "",
+            "general_log": {},
         }
     if profile.get("security_levels"):
         config["security_level"] = security_level
@@ -3357,7 +3389,10 @@ async def start_campaign(request: Request) -> dict:
             raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
         if remote_item_id:
             # 远程 Vulfocus 环境启动可能拉取镜像，耗时较长；就绪后写入动态上游文件。
-            lab_start = await asyncio.to_thread(remote_labs.ensure_running, remote_item_id, 1200.0)
+            lab_start = await asyncio.to_thread(
+                remote_labs.ensure_running, remote_item_id, 1200.0,
+                attack_type=attack_type,
+            )
             if not lab_start.get("ok"):
                 _clear_remote_upstream()
                 detail = lab_start.get("error") or "远程靶场启动失败"
@@ -3369,8 +3404,37 @@ async def start_campaign(request: Request) -> dict:
                 await asyncio.to_thread(remote_labs.stop, remote_item_id)
                 raise HTTPException(500, f"写入远程靶场上游配置失败: {exc}") from exc
             config["remote"]["url"] = upstream
+            config["remote"]["mode"] = str(lab_start.get("mode") or "")
+            log_info = lab_start.get("general_log")
+            log_info = dict(log_info) if isinstance(log_info, dict) else {}
             config["gateway"]["dynamic_upstream"] = upstream
-            state.note(f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}）")
+            if hasattr(provider, "configure_log"):
+                log_enabled = bool(log_info.get("enabled"))
+                since = str(log_info.get("since") or "")
+                if log_enabled:
+                    cleared = await asyncio.to_thread(remote_labs.clear_db_log, remote_item_id)
+                    if cleared.get("ok"):
+                        since = str(cleared.get("since") or since)
+                    else:
+                        state.note(f"警告：清空远程数据库日志失败: {cleared.get('error')}")
+                    offset = await asyncio.to_thread(remote_labs.server_clock_offset)
+                    provider.configure_log(
+                        enabled=True, since=since, clock_offset_s=offset,
+                    )
+                    state.note(
+                        f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}，"
+                        f"{lab_start.get('mode') or 'direct'} 模式，general log 已开启）"
+                    )
+                else:
+                    provider.configure_log(enabled=False)
+                    state.note(
+                        f"警告：远程靶场 {remote_item_id} 未开启数据库 general log，"
+                        "本轮退化为响应报错/耗时判定"
+                    )
+                log_info["since"] = since
+            else:
+                state.note(f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}）")
+            config["remote"]["general_log"] = log_info
         else:
             # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
             lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)

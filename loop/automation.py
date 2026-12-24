@@ -917,11 +917,14 @@ class _LiveEvaluator:
         self.response_headers: dict[str, dict] = {}
         self.response_status: dict[str, int] = {}
         self.candidate_map: dict[str, list] = {}
+        self.request_records: dict[str, dict] = {}
         self.counter = 0
         self.wrote = False
         self.has_log = callable(getattr(self.provider, "_load", None))
         if hasattr(self.provider, "response_lookup"):
             self.provider.response_lookup = self._response_for
+        if hasattr(self.provider, "request_lookup"):
+            self.provider.request_lookup = self.request_records
         if hasattr(self.provider, "candidates_lookup"):
             self.provider.candidates_lookup = self._candidates_for
         if hasattr(self.provider, "headers_lookup"):
@@ -974,6 +977,9 @@ class _LiveEvaluator:
                     except ValueError:
                         continue
                     if isinstance(record, dict):
+                        rid = record.get("request_id")
+                        if isinstance(rid, str) and rid:
+                            self.request_records[rid] = record
                         rows.append(record)
         except OSError:
             return []
@@ -1003,6 +1009,7 @@ class _LiveEvaluator:
         endpoint = self.runner._key(record)
         response_text = decode_response_text(record.get("response"))
         if rid:
+            self.request_records[rid] = record
             self.response_texts[rid] = response_text
             if isinstance(response.get("headers"), dict):
                 self.response_headers[rid] = response["headers"]
@@ -1667,6 +1674,12 @@ class CampaignRunner:
         }
         if hasattr(self.provider, "response_lookup"):
             self.provider.response_lookup = response_texts.get
+        if hasattr(self.provider, "request_lookup"):
+            self.provider.request_lookup = {
+                record.get("request_id"): record
+                for record in records
+                if isinstance(record.get("request_id"), str) and record.get("request_id")
+            }
         candidate_map = {
             record.get("request_id"): request_candidates(record)
             for record in records
