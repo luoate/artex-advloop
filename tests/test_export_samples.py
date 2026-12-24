@@ -345,3 +345,33 @@ def test_live_sample_detail_reuses_record_index_and_matches_campaign(tmp_path):
         handle.write(json.dumps(second) + "\n")
     detail = export.live_sample_detail(records, "c-live", "r-live-2")
     assert detail is not None and detail["response"] is None
+
+
+def test_export_and_detail_rebuild_payload_candidates_with_wire(tmp_path):
+    """导出与样本详情从原始记录重建全部候选，保留 cookie/header 与 wire 原始编码。"""
+    sample = _sample("r-enc", attack=True, success=True)
+    samples = tmp_path / "samples.jsonl"
+    records = tmp_path / "requests.jsonl"
+    samples.write_text(json.dumps(sample) + "\n", encoding="utf-8")
+    record = {
+        "request_id": "r-enc", "campaign_id": "c-test",
+        "timestamp": "2026-12-24T04:00:00+00:00",
+        "method": "GET", "url": "http://lab/Less-20/?id=1%27", "path": "/Less-20/",
+        "query": {"id": ["1'"]}, "query_raw": "id=1%27",
+        "headers": {
+            "cookie": "a=1; probe=x%27%20OR%201%3D1--",
+            "user-agent": "x' OR '1'='1",
+        },
+        "body_b64": "",
+    }
+    records.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    rows = export.export_samples(samples, records, "c-test")
+    candidates = rows[0]["payload_candidates"]
+    by_key = {(item["location"], item["name"], item["wire"]): item for item in candidates}
+    assert by_key[("query", "id", "1%27")]["decoded"] == "1'"
+    assert by_key[("header", "cookie", " probe=x%27%20OR%201%3D1--")]["decoded"] == " probe=x' OR 1=1--"
+    assert ("header", "user-agent", "x' OR '1'='1") in by_key
+
+    detail = export.sample_detail(samples, records, "c-test", "r-enc", lab_id="vulnado")
+    assert detail["payload_candidates"] == candidates

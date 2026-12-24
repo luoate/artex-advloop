@@ -33,7 +33,7 @@ from artex_adapter.capture import classify_family, extract_payloads
 from artex_adapter.client import ArtexClient, ArtexError
 from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
-from gateway.normalize import normalize_request
+from gateway.normalize import normalize_request, record_candidate_dicts, record_normalized_request
 from groundtruth.attack_types import (
     get_attack_type,
     is_positive_label,
@@ -571,20 +571,7 @@ def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dic
         "param": "",
         "family": classify_family(detection.get("hits") or [], kind),
     }
-    body = base64.b64decode(record.get("body_b64") or "")
-    normalized = normalize_request(
-        request_id=record.get("request_id", ""),
-        campaign_id=record.get("campaign_id", ""),
-        lab_id=record.get("lab_id", ""),
-        method=record.get("method", "GET"),
-        host=record.get("path", ""),
-        path=record.get("path", ""),
-        query=record.get("query") or {},
-        headers=record.get("headers") or {},
-        body=body,
-        client_ip=record.get("client_ip", ""),
-        timestamp=record.get("timestamp", ""),
-    )
+    normalized = record_normalized_request(record)
     # cookie 头基本是会话状态噪音，不可能是我们关注的注入 payload。
     candidates = [candidate for candidate in normalized.candidates
                   if not (candidate.location == "header" and candidate.name == "cookie")]
@@ -687,6 +674,8 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "headers": record.get("headers", {}),
         },
         "payload": payload,
+        # 请求内全部候选（含 cookie/header 与原始 wire 编码），供训练侧完整消费。
+        "payload_candidates": record_candidate_dicts(record),
         "prediction": dict(detection),
         "request_label": "unknown",
         "label_source": None,

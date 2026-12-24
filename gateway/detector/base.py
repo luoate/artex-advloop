@@ -18,6 +18,8 @@ class Candidate:
         raw: 原始文本（未做 URL 解码）。
         decoded: 经多层 URL 解码后的文本，供规则匹配和模型推理使用。
         skeleton: SQL 结构骨架（字面量被占位符替换），用于去重和结构特征。
+        wire: 请求在线路上传输时的原始编码文本（保留 %xx、+、JSON 转义等形态），
+            用于训练数据还原编码前后的对应关系；无法还原时退化为 raw。
     """
     # 候选项保留来源、名称和不同形式的文本，供检测器按需读取。
     location: str
@@ -25,6 +27,7 @@ class Candidate:
     raw: str
     decoded: str
     skeleton: str
+    wire: str = ""
 
 
 @dataclass(slots=True)

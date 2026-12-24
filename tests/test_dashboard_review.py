@@ -760,3 +760,70 @@ def test_live_review_incrementally_reads_growing_log(archive, monkeypatch, tmp_p
     assert grown["summary"]["total"] == 2
     assert {row["request_id"] for row in grown["items"]} == {"r-1", "r-2"}
     assert grown["counts"]["detected"] == 1
+
+
+def test_live_review_and_detail_return_all_payload_candidates(archive, monkeypatch, tmp_path):
+    """实时复核与样本详情均返回请求内全部候选，包含不在主 payload 中的 cookie 载荷。"""
+    client, _write = archive
+    record_path = tmp_path / "dataset/raw/requests.jsonl"
+    record_path.parent.mkdir(parents=True)
+    records = [{
+        "request_id": "r-cookie", "campaign_id": "c-a",
+        "timestamp": "2026-12-24T04:00:00+00:00",
+        "method": "GET", "url": "http://gw/Less-20/?id=1%27", "path": "/Less-20/",
+        "query": {"id": ["1'"]}, "query_raw": "id=1%27",
+        "headers": {
+            "cookie": "a=1; probe=x%27%20OR%201%3D1--",
+            "user-agent": "curl/7.88.1",
+        },
+        "body_b64": "",
+        "detection": {"label": "benign", "attack_type": "sqli", "score": 0.1},
+        "response": {"status": 200}, "blocked": False,
+    }]
+    record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    monkeypatch.setattr(server, "load_campaign",
+                        lambda cid: {"campaign_id": cid, "stage": "running", "samples": 0,
+                                     "record_byte_offset": 0})
+    monkeypatch.setattr(server, "_reconcile_stale_campaign", lambda record: record)
+
+    data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
+    row = data["items"][0]
+    assert row["payload"]["raw"] == "1'"
+    cookie = next(
+        item for item in row["payload_candidates"]
+        if item["location"] == "header" and item["name"] == "cookie"
+        and "OR 1=1" in item["decoded"]
+    )
+    assert cookie["wire"] == "probe=x%27%20OR%201%3D1--"
+    assert cookie["decoded"] == "probe=x' OR 1=1--"
+
+    detail = client.get("/api/campaigns/c-a/samples/r-cookie").json()
+    assert any(
+        item["location"] == "header" and item["name"] == "cookie"
+        and item["wire"] == " probe=x%27%20OR%201%3D1--"
+        for item in detail["payload_candidates"]
+    )
+
+
+def test_archive_review_keeps_payload_candidates(archive):
+    """归档复核投影保留样本中保存的全部候选及 wire 编码。"""
+    client, write = archive
+    write([{
+        "request_id": "r-1", "source": "live",
+        "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--",
+                    "location": "query", "param": "id", "family": "boolean"},
+        "payload_candidates": [
+            {"location": "query", "name": "id", "raw": "1' OR 1=1--",
+             "wire": "1%27%20OR%201%3D1--", "decoded": "1' OR 1=1--", "skeleton": ""},
+            {"location": "header", "name": "cookie", "raw": "probe=x' OR '1'='1",
+             "wire": "probe=x%27%20OR%20%271%27%3D%271", "decoded": "probe=x' OR '1'='1",
+             "skeleton": ""},
+        ],
+        "labels": {"is_attack": True, "attack_type": "sqli"},
+        "prediction": {"label": "benign", "score": 0.1},
+    }])
+    row = client.get(URL).json()["items"][0]
+    by_name = {item["name"]: item for item in row["payload_candidates"]}
+    assert by_name["id"]["wire"] == "1%27%20OR%201%3D1--"
+    assert by_name["cookie"]["location"] == "header"
+    assert by_name["cookie"]["wire"] == "probe=x%27%20OR%20%271%27%3D%271"

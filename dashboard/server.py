@@ -52,9 +52,11 @@ from dashboard.observations import campaign_overview, save_token_snapshot, task_
 from dashboard.annotations import Conflict as AnnotationConflict, append_decision, journal
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
-from dashboard.read_views import evaluation_reports, normalize_scores, recent_samples, sample_summary
+from dashboard.read_views import (
+    evaluation_reports, normalize_scores, payload_candidate_rows, recent_samples, sample_summary,
+)
 from gateway.detector.rules_v0 import RulesDetector
-from gateway.normalize import normalize_request
+from gateway.normalize import candidate_dicts, record_normalized_request
 from groundtruth.attack_types import (
     get_attack_type,
     is_known_attack_type,
@@ -1443,26 +1445,7 @@ def _live_request_view(record: dict) -> dict:
     容错：base64 解码失败时 body 视为空字节；detection 非 dict 视为空。
     """
     detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
-    body = b""
-    try:
-        body = base64.b64decode(record.get("body_b64") or "", validate=False)
-    except (ValueError, TypeError):
-        pass
-    headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
-    query = record.get("query") if isinstance(record.get("query"), dict) else {}
-    normalized = normalize_request(
-        request_id=str(record.get("request_id") or ""),
-        campaign_id=str(record.get("campaign_id") or ""),
-        lab_id=str(record.get("lab_id") or ""),
-        method=str(record.get("method") or "GET"),
-        host="",
-        path=str(record.get("path") or ""),
-        query=query,
-        headers={str(key).lower(): str(value) for key, value in headers.items()},
-        body=body,
-        client_ip="",
-        timestamp=str(record.get("timestamp") or ""),
-    )
+    normalized = record_normalized_request(record)
     candidates = normalized.candidates
     raw_detection_type = detection.get("attack_type")
     if is_known_attack_type(raw_detection_type):
@@ -1542,6 +1525,8 @@ def _live_request_view(record: dict) -> dict:
             "location": chosen.location if show_payload else "",
             "parameter": chosen.name if show_payload else "",
         },
+        # 请求内全部候选（不做 cookie/header 过滤），供复核页与训练侧完整查看。
+        "payload_candidates": payload_candidate_rows(candidate_dicts(candidates)),
         "detection": {
             "label": (
                 "benign" if detection.get("label") == "benign"
@@ -1592,6 +1577,7 @@ def _live_row(record: dict, campaign_id: str) -> dict:
             **view["payload"],
             "family": "",
         },
+        "payload_candidates": view.get("payload_candidates") or [],
         "payload_present": payload_present,
         "undetected": label == "benign",
         "request_label": "unknown",

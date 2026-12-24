@@ -99,6 +99,30 @@ def _payload_text(value) -> str | None:
     return text[:2000] if text else None
 
 
+def payload_candidate_rows(value) -> list[dict]:
+    """规范化样本中的全部输入候选（``payload_candidates``），供复核接口返回。
+
+    每项保留 location/name/raw/wire/decoded/skeleton；文本按展示口径截断到
+    2000 字符，非法字段统一归一化为 None 或空串，防止异常样本撑爆响应。
+    """
+    if not isinstance(value, list):
+        return []
+    rows: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        location = item.get("location")
+        rows.append({
+            "location": location if location in PAYLOAD_LOCATIONS else None,
+            "name": _identifier(item.get("name")),
+            "raw": _payload_text(item.get("raw")),
+            "wire": _payload_text(item.get("wire")),
+            "decoded": _payload_text(item.get("decoded")),
+            "skeleton": _payload_text(item.get("skeleton")),
+        })
+    return rows
+
+
 def _records(path: Path) -> Iterator[dict]:
     """逐行流式读取 JSONL 文件，容忍缺失文件、BOM、坏行与非对象行。
 
@@ -218,6 +242,7 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
             "location": payload.get("location") if payload.get("location") in PAYLOAD_LOCATIONS else None,
             "parameter": _identifier(payload.get("param")),
         },
+        "payload_candidates": payload_candidate_rows(sample.get("payload_candidates")),
         "gateway_action": action,
         # 被拦截时请求未到后端，不展示状态码。
         "server_status": None if action == "blocked" else server_status,

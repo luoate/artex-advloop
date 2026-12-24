@@ -176,3 +176,31 @@ def test_proxy_runs_detection_off_event_loop(monkeypatch, tmp_path):
     # 串行执行需要约 0.5s；并行执行应接近单次检测耗时。
     assert elapsed < 0.45
     assert [json.loads(line)["request_id"] for line in record_path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_proxy_record_keeps_raw_query_and_decoded_query(monkeypatch, tmp_path):
+    """网关录制同时保存解码后的 query 与未解码的 query_raw/url，供 wire 还原。"""
+    fake = _FakeUpstream()
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"sqli-labs": "http://127.0.0.1:18080"},
+            default_upstream="http://127.0.0.1:18080",
+            record_path=str(record_path),
+        ),
+        "detector": RulesDetector(attack_types=("sqli",)),
+        "client": fake,
+        "record_path": record_path,
+    })
+    client = TestClient(proxy.app)
+    response = client.get(
+        "/Less-1/?id=1%27%20OR%201%3D1--",
+        headers={"host": "sqli-labs.lab.local"},
+    )
+    assert response.status_code == 200
+    rows = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["query_raw"] == "id=1%27%20OR%201%3D1--"
+    assert rows[0]["query"] == {"id": ["1' OR 1=1--"]}
+    assert rows[0]["url"].endswith("/Less-1/?id=1%27%20OR%201%3D1--")

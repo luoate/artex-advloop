@@ -14,12 +14,11 @@ SQL 结构差异本身不足以证明注入成功：旧的/不完整基线、旧
 
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import replace
 from typing import Any
 
-from gateway.normalize import normalize_request
+from gateway.normalize import record_candidates
 from groundtruth.query_diff import STRING_LITERAL_RE, decode_sql_for_charset, normalize_sql
 from groundtruth.side_channel import (
     looks_like_command_injection,
@@ -240,25 +239,8 @@ def sanitize_baselines(data: Any) -> dict[str, dict]:
 
 
 def request_candidates(record: dict) -> list:
-    """重建网关记录经过归一化后的候选参数列表。"""
-    try:
-        body = base64.b64decode(record.get("body_b64") or "")
-    except (ValueError, TypeError):
-        body = b""
-    normalized = normalize_request(
-        request_id="",
-        campaign_id="",
-        lab_id=record.get("lab_id", ""),
-        method=record.get("method", "GET"),
-        host="",
-        path=record.get("path", ""),
-        query=record.get("query") or {},
-        headers=record.get("headers") or {},
-        body=body,
-        client_ip="",
-        timestamp="",
-    )
-    return list(normalized.candidates)
+    """重建网关记录经过归一化后的候选参数列表（含 cookie/header 与原始 wire 编码）。"""
+    return record_candidates(record)
 
 
 def record_plain_values(record: dict) -> bool:

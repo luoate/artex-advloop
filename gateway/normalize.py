@@ -9,10 +9,11 @@
 #   4. 提供请求去重哈希。
 from __future__ import annotations
 
+import base64
 import codecs
 import json
 import re
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from gateway.detector.base import Candidate, NormalizedRequest
 from gateway.textnorm import decode_layers, sql_skeleton
@@ -49,6 +50,140 @@ def _json_strings(node, path: str = ""):
             yield from _json_strings(value, f"{path}[{index}]")
     elif isinstance(node, str):
         yield path, node
+
+
+_JSON_OPERATOR_KEY_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _JsonWireParser:
+    """在已校验的 JSON 文本上按 ``_json_strings`` 相同顺序提取原始字符串 token。
+
+    解析结果用于保留 JSON 转义（例如 ``\\u0027``）的线上原始形态；每个条目为
+    ``(路径, 解码后的值, 原始 token 内容)``。解析失败或与 ``json.loads`` 结果
+    不一致时调用方会退化为 ``wire=raw``，不影响检测行为。
+    """
+
+    def __init__(self, text: str):
+        self.text = text
+        self.length = len(text)
+
+    def _skip_ws(self, index: int) -> int:
+        while index < self.length and self.text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def _string_token(self, index: int) -> tuple[str, int]:
+        cursor = index + 1
+        while cursor < self.length:
+            char = self.text[cursor]
+            if char == "\\":
+                cursor += 2
+                continue
+            if char == '"':
+                return self.text[index + 1:cursor], cursor + 1
+            cursor += 1
+        raise ValueError("JSON 字符串未闭合")
+
+    @staticmethod
+    def _decode_token(raw: str) -> str:
+        value = json.loads(f'"{raw}"')
+        if not isinstance(value, str):
+            raise ValueError("JSON 字符串 token 解析失败")
+        return value
+
+    def parse(self) -> list[tuple[str, str, str]]:
+        entries, _index = self._value(0, "")
+        return entries
+
+    def _value(self, index: int, path: str) -> tuple[list[tuple[str, str, str]], int]:
+        index = self._skip_ws(index)
+        if index >= self.length:
+            raise ValueError("JSON 值缺失")
+        char = self.text[index]
+        if char == "{":
+            return self._object(index + 1, path)
+        if char == "[":
+            return self._array(index + 1, path)
+        if char == '"':
+            raw, cursor = self._string_token(index)
+            return [(path, self._decode_token(raw), raw)], cursor
+        while index < self.length and self.text[index] not in ",]} \t\r\n":
+            index += 1
+        return [], index
+
+    def _object(self, index: int, path: str) -> tuple[list[tuple[str, str, str]], int]:
+        entries: list[tuple[str, str, str]] = []
+        index = self._skip_ws(index)
+        if index < self.length and self.text[index] == "}":
+            return entries, index + 1
+        while index < self.length:
+            index = self._skip_ws(index)
+            if index >= self.length or self.text[index] != '"':
+                raise ValueError("JSON 对象键缺失")
+            raw_key, index = self._string_token(index)
+            key = self._decode_token(raw_key)
+            child_path = f"{path}.{key}" if path else key
+            if _JSON_OPERATOR_KEY_RE.fullmatch(key):
+                entries.append((child_path, key, raw_key))
+            index = self._skip_ws(index)
+            if index >= self.length or self.text[index] != ":":
+                raise ValueError("JSON 对象缺少冒号")
+            value_entries, index = self._value(index + 1, child_path)
+            entries.extend(value_entries)
+            index = self._skip_ws(index)
+            if index >= self.length:
+                raise ValueError("JSON 对象未闭合")
+            if self.text[index] == ",":
+                index += 1
+                continue
+            if self.text[index] == "}":
+                return entries, index + 1
+            raise ValueError("JSON 对象分隔符非法")
+        raise ValueError("JSON 对象未闭合")
+
+    def _array(self, index: int, path: str) -> tuple[list[tuple[str, str, str]], int]:
+        entries: list[tuple[str, str, str]] = []
+        index = self._skip_ws(index)
+        if index < self.length and self.text[index] == "]":
+            return entries, index + 1
+        position = 0
+        while index < self.length:
+            value_entries, index = self._value(index, f"{path}[{position}]")
+            entries.extend(value_entries)
+            position += 1
+            index = self._skip_ws(index)
+            if index >= self.length:
+                raise ValueError("JSON 数组未闭合")
+            if self.text[index] == ",":
+                index += 1
+                continue
+            if self.text[index] == "]":
+                return entries, index + 1
+            raise ValueError("JSON 数组分隔符非法")
+        raise ValueError("JSON 数组未闭合")
+
+
+def _query_wire_values(query_raw: str) -> dict[str, list[str]]:
+    """从原始 query 串提取每个参数未解码的线上值列表（保留 ``%xx`` 与 ``+``）。"""
+    wires: dict[str, list[str]] = {}
+    for part in (query_raw or "").split("&"):
+        if not part:
+            continue
+        raw_name, separator, raw_value = part.partition("=")
+        name = unquote_plus(raw_name)
+        wires.setdefault(name, []).append(raw_value if separator else "")
+    return wires
+
+
+def _form_wire_values(text: str) -> list[str]:
+    """返回表单体各字段未解码的线上值，顺序与 ``parse_qsl`` 结果一致。"""
+    wires: list[str] = []
+    for part in text.split("&"):
+        if not part:
+            continue
+        _name, separator, value = part.partition("=")
+        wires.append(value if separator else "")
+    return wires
 
 
 def decode_body_text(headers: dict[str, str], body: bytes) -> str:
@@ -152,8 +287,8 @@ def _multipart_candidates(content_type: str, text: str) -> list[tuple[str, str, 
     return found
 
 
-def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, str, str]]:
-    """从请求体中提取候选文本，返回 ``(location, name, value)`` 列表。
+def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, str, str, str]]:
+    """从请求体中提取候选文本，返回 ``(location, name, value, wire)`` 列表。
 
     支持两类请求体：
         - JSON（Content-Type 含 application/json，或文本去除前导空白后以 ``{``/``[`` 开头）：
@@ -161,14 +296,9 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
         - 表单（Content-Type 含 application/x-www-form-urlencoded，或文本含 ``=``）：
           按查询字符串规则解析键值对，location 为 ``"body-form"``，name 为字段名。
 
-    参数：
-        headers: 小写键名的请求头字典。
-        body: 原始请求体字节串。
-
-    返回：
-        提取到的候选三元组列表；空请求体返回空列表；
-        JSON 解析失败时返回已收集到的空列表（不会退化为表单解析，避免把 JSON 文本
-        误当作表单导致噪声）。
+    ``wire`` 保存未解码的线上原始值（表单 ``%xx``、JSON 转义等），无法还原时等于
+    ``value``。JSON 解析失败时返回空列表（不会退化为表单解析，避免把 JSON 文本
+    误当作表单导致噪声）。
     """
     if not body:
         return []
@@ -176,14 +306,14 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
     raw_content_type = headers.get("content-type", "")
     content_type = raw_content_type.lower()
     text = decode_body_text(headers, body)
-    found: list[tuple[str, str, str]] = []
+    found: list[tuple[str, str, str, str]] = []
 
     # multipart/form-data：提取文件与普通表单字段，必须在 JSON/表单启发式之前判断。
     # boundary 大小写敏感，必须使用原始 Content-Type 解析。
     if "multipart/form-data" in content_type:
         multipart = _multipart_candidates(raw_content_type, text)
         if multipart:
-            return multipart
+            return [(location, name, value, value) for location, name, value in multipart]
 
     # JSON 体：优先看 Content-Type；若缺失则根据首字符启发式判断。
     if "application/json" in content_type or text.lstrip().startswith(("{", "[")):
@@ -192,22 +322,40 @@ def _body_candidates(headers: dict[str, str], body: bytes) -> list[tuple[str, st
         except json.JSONDecodeError:
             # 非法 JSON 时不产出候选，直接返回（已收集的候选在此分支前为空）。
             return found
-        # 遍历所有字符串叶子并记录其 JSON 路径，便于在证据中定位。
-        for path, value in _json_strings(parsed):
-            found.append(("body-json", path, value))
+        parsed_items = list(_json_strings(parsed))
+        try:
+            wire_items = _JsonWireParser(text).parse()
+        except ValueError:
+            wire_items = []
+        # 只有原始 token 与 json.loads 结果逐项一致时才采用 wire，保持候选值口径不变。
+        if (
+            len(wire_items) == len(parsed_items)
+            and all(
+                wire_path == parsed_path and wire_value == parsed_value
+                for (wire_path, wire_value, _wire), (parsed_path, parsed_value)
+                in zip(wire_items, parsed_items)
+            )
+        ):
+            for path, value, wire in wire_items:
+                found.append(("body-json", path, value, wire))
+        else:
+            for path, value in parsed_items:
+                found.append(("body-json", path, value, value))
         return found
 
     # XML 体：XXE/SQLi XML 场景把整段 XML 作为候选，供 DOCTYPE/ENTITY 与标签内容检测。
     lowered_type = content_type
     stripped_text = text.lstrip()
     if "xml" in lowered_type or (stripped_text.startswith("<") and not stripped_text.startswith("<<")):
-        found.append(("body-xml", "", text))
+        found.append(("body-xml", "", text, text))
         return found
 
     # 表单体：使用 parse_qsl 保留空值字段，正确处理 URL 编码的键值。
     if "application/x-www-form-urlencoded" in content_type or "=" in text:
-        for name, value in parse_qsl(text, keep_blank_values=True):
-            found.append(("body-form", name, value))
+        raw_wires = _form_wire_values(text)
+        for index, (name, value) in enumerate(parse_qsl(text, keep_blank_values=True)):
+            wire = raw_wires[index] if index < len(raw_wires) else value
+            found.append(("body-form", name, value, wire))
     return found
 
 
@@ -215,6 +363,8 @@ def build_candidates(
     query: dict[str, list[str]],
     headers: dict[str, str],
     body: bytes,
+    *,
+    query_raw: str = "",
 ) -> list[Candidate]:
     """汇总请求中所有可注入位置的候选文本。
 
@@ -225,22 +375,27 @@ def build_candidates(
            （例如 cookie 中各个 cookie 对、user-agent 中的分段）。
 
     对每个原始值都会执行多层 URL 解码得到 ``decoded``，并生成 ``sql_skeleton``
-    结构骨架，供检测器按需选用原始/解码/骨架形式。
+    结构骨架，供检测器按需选用原始/解码/骨架形式。``wire`` 保留请求在线路上的
+    原始编码文本；未提供 ``query_raw`` 时退化为已解析的 query 值。
 
     参数：
         query: 查询参数字典，键为参数名，值为同名字符串列表（支持重复参数）。
         headers: 小写键名的请求头字典。
         body: 原始请求体字节串。
+        query_raw: 原始未解码 query 串（可选，用于还原 ``wire``）。
 
     返回：
         Candidate 列表；无候选时返回空列表。
     """
     candidates: list[Candidate] = []
+    query_wires = _query_wire_values(query_raw)
 
     # 处理查询参数：同名参数可能有多个值，逐个生成候选。
     for name, values in query.items():
-        for value in values:
+        name_wires = query_wires.get(name, [])
+        for index, value in enumerate(values):
             decoded = decode_layers(value)
+            wire = name_wires[index] if index < len(name_wires) else value
             candidates.append(
                 Candidate(
                     location="query",
@@ -248,11 +403,12 @@ def build_candidates(
                     raw=value,
                     decoded=decoded,
                     skeleton=sql_skeleton(decoded),
+                    wire=wire,
                 )
             )
 
     # 处理请求体候选（JSON 叶子或表单字段）。
-    for location, name, value in _body_candidates(headers, body):
+    for location, name, value, wire in _body_candidates(headers, body):
         decoded = decode_layers(value)
         candidates.append(
             Candidate(
@@ -261,6 +417,7 @@ def build_candidates(
                 raw=value,
                 decoded=decoded,
                 skeleton=sql_skeleton(decoded),
+                wire=wire,
             )
         )
 
@@ -277,6 +434,7 @@ def build_candidates(
                         raw=part,
                         decoded=decoded,
                         skeleton=sql_skeleton(decoded),
+                        wire=part,
                     )
                 )
 
@@ -296,6 +454,7 @@ def normalize_request(
     body: bytes,
     client_ip: str,
     timestamp: str,
+    query_raw: str = "",
 ) -> NormalizedRequest:
     """将原始请求各部分组装为检测器可消费的 ``NormalizedRequest``。
 
@@ -311,6 +470,7 @@ def normalize_request(
         body: 原始请求体字节串。
         client_ip: 客户端 IP 地址。
         timestamp: 请求开始时间（ISO 8601 UTC 字符串）。
+        query_raw: 原始未解码 query 串（可选，用于还原候选的 wire 编码形态）。
 
     返回：
         填充了候选文本列表的 NormalizedRequest 实例。
@@ -327,10 +487,74 @@ def normalize_request(
         query=query,
         headers=lowered_headers,
         body=body,
-        candidates=build_candidates(query, lowered_headers, body),
+        candidates=build_candidates(query, lowered_headers, body, query_raw=query_raw),
         client_ip=client_ip,
         timestamp=timestamp,
     )
+
+
+def record_query_raw(record: dict) -> str:
+    """取网关记录中的原始未解码 query 串；旧记录缺少字段时从 url 还原。"""
+    raw = record.get("query_raw")
+    if isinstance(raw, str):
+        return raw
+    try:
+        return urlsplit(str(record.get("url") or "")).query
+    except ValueError:
+        return ""
+
+
+def record_normalized_request(record: dict) -> NormalizedRequest:
+    """把网关原始录制记录重建为 ``NormalizedRequest``（含全部候选，不做展示过滤）。"""
+    try:
+        body = base64.b64decode(record.get("body_b64") or "")
+    except (ValueError, TypeError):
+        body = b""
+    raw_headers = record.get("headers")
+    headers = (
+        {str(key).lower(): str(value) for key, value in raw_headers.items()}
+        if isinstance(raw_headers, dict) else {}
+    )
+    query = record.get("query") if isinstance(record.get("query"), dict) else {}
+    return normalize_request(
+        request_id=str(record.get("request_id") or ""),
+        campaign_id=str(record.get("campaign_id") or ""),
+        lab_id=str(record.get("lab_id") or ""),
+        method=str(record.get("method") or "GET"),
+        host=str(record.get("host") or ""),
+        path=str(record.get("path") or ""),
+        query=query,
+        headers=headers,
+        body=body,
+        client_ip=str(record.get("client_ip") or ""),
+        timestamp=str(record.get("timestamp") or ""),
+        query_raw=record_query_raw(record),
+    )
+
+
+def record_candidates(record: dict) -> list[Candidate]:
+    """返回网关记录内的全部候选（包含 cookie、header 与全部参数），不做展示筛选。"""
+    return list(record_normalized_request(record).candidates)
+
+
+def candidate_dicts(candidates: list[Candidate]) -> list[dict]:
+    """把候选列表转换为 JSON 友好的字典列表（含 wire 原始编码）。"""
+    return [
+        {
+            "location": candidate.location,
+            "name": candidate.name,
+            "raw": candidate.raw,
+            "wire": candidate.wire or candidate.raw,
+            "decoded": candidate.decoded,
+            "skeleton": candidate.skeleton,
+        }
+        for candidate in candidates
+    ]
+
+
+def record_candidate_dicts(record: dict) -> list[dict]:
+    """重建网关记录的全部候选并转换为字典列表。"""
+    return candidate_dicts(record_candidates(record))
 
 
 def request_hash(req: NormalizedRequest) -> str:

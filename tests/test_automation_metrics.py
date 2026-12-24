@@ -696,3 +696,36 @@ def test_record_helpers_incremental_count_and_byte_offset_read(tmp_path):
 
     path.write_text(json.dumps({"request_id": "r-replaced"}) + "\n", encoding="utf-8")
     assert automation.count_records(str(path)) == 1
+
+
+def test_live_sample_payload_candidates_keep_cookie_header_and_wire(tmp_path, monkeypatch):
+    """样本 payload_candidates 不做展示过滤：cookie/header/多参数与 wire 编码均保留。"""
+    provider = StubProvider({
+        "r-cookie": GroundTruth(request_id="r-cookie", success=True, evidence=["query_struct_diff"]),
+    })
+    state = CampaignState(campaign_id="c-candidates", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-cookie", "benign", "/Less-20/")
+    record["url"] = "http://lab/Less-20/?id=1%27&title=Iron"
+    record["query"] = {"id": ["1'"], "title": ["Iron"]}
+    record["query_raw"] = "id=1%27&title=Iron"
+    record["headers"] = {
+        "cookie": "a=1; probe=x%27%20OR%201%3D1--",
+        "user-agent": "x' OR '1'='1",
+    }
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads(
+        (tmp_path / "c-candidates.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    rows = sample["payload_candidates"]
+    keys = {
+        (row["location"], row["name"], row["wire"], row["decoded"])
+        for row in rows
+    }
+    assert ("query", "id", "1%27", "1'") in keys
+    assert ("query", "title", "Iron", "Iron") in keys
+    assert ("header", "cookie", " probe=x%27%20OR%201%3D1--", " probe=x' OR 1=1--") in keys
+    assert ("header", "user-agent", "x' OR '1'='1", "x' OR '1'='1") in keys
+    assert len(rows) == 5

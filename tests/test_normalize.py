@@ -116,3 +116,70 @@ def test_declared_utf16_charset_is_honored():
         query={}, headers={"content-type": "application/json; charset=UTF-16BE"}, body=body,
     )
     assert any(c.location == "body-json" and c.decoded == "x' OR 1=1--" for c in candidates)
+
+
+def test_candidates_preserve_wire_encoding_for_query_form_and_json():
+    """测试候选保留线上原始编码 wire，同时 decoded 仍为多层解码后的值。
+
+    构造：
+      - query：原始 query_raw 中 ``apple%27`` 与 ``%2527+OR+1%3D1``；
+      - body-form：``login=admin%27+OR+%271%27%3D%271``；
+      - body-json：JSON 字符串中使用 ``\\u0027`` 与 ``\\u0041`` 转义。
+    预期：raw/decoded 与既有行为一致；wire 分别保留 ``%27``、``%2527``、
+      ``%27+...`` 与 ``\\u0027``/``\\u0041`` 原始形态。
+    """
+    query_candidates = build_candidates(
+        {"q": ["apple'", "' OR 1=1"]},
+        {},
+        b"",
+        query_raw="q=apple%27&q=%2527+OR+1%3D1",
+    )
+    assert [(c.raw, c.wire, c.decoded) for c in query_candidates] == [
+        ("apple'", "apple%27", "apple'"),
+        ("' OR 1=1", "%2527+OR+1%3D1", "' OR 1=1"),
+    ]
+
+    form_candidates = build_candidates(
+        {},
+        {"content-type": "application/x-www-form-urlencoded"},
+        b"login=admin%27+OR+%271%27%3D%271&x=1",
+    )
+    login = next(c for c in form_candidates if c.name == "login")
+    assert login.raw == login.decoded == "admin' OR '1'='1"
+    assert login.wire == "admin%27+OR+%271%27%3D%271"
+
+    body = b'{"username":"admin\\u0027 OR 1=1","note":"\\u0041"}'
+    json_candidates = build_candidates(
+        {}, {"content-type": "application/json"}, body,
+    )
+    username = next(c for c in json_candidates if c.name == "username")
+    note = next(c for c in json_candidates if c.name == "note")
+    assert username.raw == username.decoded == "admin' OR 1=1"
+    assert username.wire == "admin\\u0027 OR 1=1"
+    assert note.wire == "\\u0041"
+    assert note.decoded == "A"
+
+
+def test_record_candidate_dicts_keeps_cookie_header_and_all_parameters():
+    """网关记录重建候选时不做展示过滤：cookie、header 与多参数全部保留并带 wire。"""
+    from gateway.normalize import record_candidate_dicts
+
+    record = {
+        "url": "http://gw/Less-20/?id=1%27&title=Iron",
+        "path": "/Less-20/",
+        "query": {"id": ["1'"], "title": ["Iron"]},
+        "headers": {
+            "cookie": "a=1; probe=x%27%20OR%201%3D1--",
+            "user-agent": "x' OR '1'='1",
+        },
+        "body_b64": "",
+    }
+    rows = record_candidate_dicts(record)
+    by_key = {(row["location"], row["name"], row["wire"]): row for row in rows}
+    assert ("query", "id", "1%27") in by_key
+    assert ("query", "title", "Iron") in by_key
+    cookie = by_key[("header", "cookie", " probe=x%27%20OR%201%3D1--")]
+    assert cookie["decoded"] == " probe=x' OR 1=1--"
+    assert ("header", "user-agent", "x' OR '1'='1") in by_key
+    # 记录中没有 query_raw 时，从 url 的 query 串回退还原 wire。
+    assert by_key[("query", "id", "1%27")]["decoded"] == "1'"

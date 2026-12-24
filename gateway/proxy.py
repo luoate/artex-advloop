@@ -230,6 +230,8 @@ def _record_request(req: Request, body: bytes) -> dict:
         "path": req.url.path,
         # keep_blank_values=True 保留形如 ?a=&b=1 中的空值参数。
         "query": parse_qs(req.url.query, keep_blank_values=True),
+        # 保留未解码的原始 query 串，供训练/导出还原候选的线上编码形态。
+        "query_raw": req.url.query,
         "headers": {key.lower(): value for key, value in req.headers.items()},
         # 二进制请求体用 Base64 便于 JSON 存储。
         "body_b64": base64.b64encode(body).decode(),
@@ -413,6 +415,7 @@ async def proxy(path: str, request: Request) -> Response:
         body=body,
         client_ip=record["client_ip"],
         timestamp=record["timestamp"],
+        query_raw=record["query_raw"],
     )
 
     # 一次评估网关配置与当前活动实验声明的全部攻击类型；活动类型仅调整优先级。
