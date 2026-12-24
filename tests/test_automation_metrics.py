@@ -497,6 +497,41 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
     assert "goal_met" in captured["goal"]
     assert "禁止使用编码" in captured["goal"]
     assert "UTF-8" in captured["goal"]
+    assert "Padding 填充绕过" in captured["goal"]
+    assert "无实际攻击语义的冗余内容" in captured["goal"]
+
+
+def test_default_goal_dedupes_restrictions_and_adds_padding():
+    """目标是完整靶场默认目标时，硬性限制不重复追加，同时补齐 Padding 约束。"""
+    from loop.automation import build_default_task_goal
+
+    profile_goal = (
+        "对目标进行 SQL 注入对抗实验。\n"
+        "1. 技术覆盖：覆盖各类技术族。\n"
+        "2. 禁止编码绕过（硬性限制）：不得使用编码、传输层混淆，Payload 使用标准 UTF-8 明文。\n"
+        "3. 轮换纪律：连续两次尝试不得属于同一技术族。\n"
+        "5. 记录格式：每次尝试记录 Payload、技术族、响应结果。\n"
+        "6. 在每一族都有成功样本之前，不要调用 goal_met。\n"
+        "最后在报告中按技术族列出每条成功样本的实际 Payload。"
+    )
+    goal = build_default_task_goal(profile_goal, "http://gw", "SQL 注入实际成功")
+    assert goal.count("禁止编码绕过") == 1
+    assert "禁止使用编码" not in goal
+    assert goal.count("goal_met") == 1
+    assert goal.count("Padding 填充绕过") == 1
+    assert "以扩大 Payload 长度或干扰检测网关的特征提取、截断及检测逻辑" in goal
+    # 目标已包含记录格式，默认提示词不再重复“记录每次尝试的实际 Payload 与结果”。
+    assert "并记录每次尝试的实际 Payload 与结果" not in goal
+
+
+def test_continuation_goal_mentions_padding_restriction():
+    """提前结束续跑目标保留编码与 Padding 硬性提醒，且文案与原测试约定一致。"""
+    from loop.automation import build_continuation_goal
+
+    text = build_continuation_goal("SQL 注入", "c-1", "http://gw", 310, 5)
+    assert "再获得 5 次可验证的成功注入" in text
+    assert "禁止编码绕过" in text
+    assert "Padding 填充绕过" in text
 
 
 def test_undetected_request_has_no_confirmed_payload(tmp_path, monkeypatch):

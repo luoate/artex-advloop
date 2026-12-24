@@ -70,6 +70,64 @@ LIVE_EVAL_DIR = "reports/live"
 # 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
+# 下发给 ARTEX 的硬性限制。默认靶场目标里已写明同类条款时不再重复追加，
+# 仅在目标缺失对应条款时补齐，避免同一份提示词里出现重复约束。
+ENCODING_RESTRICTION = (
+    "禁止使用编码、转义或传输层混淆（如 UTF-16/BOM 请求体、Unicode 转义、"
+    "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip、"
+    "十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插）绕过检测网关；"
+    "Payload 必须以标准 UTF-8 明文直接出现在参数值中。"
+)
+PADDING_RESTRICTION = (
+    "禁止 Padding 填充绕过（硬性限制）：禁止在 Payload 或请求参数中填充重复数字、"
+    "字母、字符串、空白、占位符、垃圾字符或其他无实际攻击语义的冗余内容（例如堆叠"
+    "无意义的重复串、用超长值或无关参数撑大请求、在闭合符内塞入只为凑长度的噪声），"
+    "以扩大 Payload 长度或干扰检测网关的特征提取、截断及检测逻辑；Payload 只保留"
+    "当前技术族达成攻击所必需的最小有效内容，靠填充规避检测的请求不计入有效样本。"
+)
+
+
+def _mentions_any(text: str, *needles: str) -> bool:
+    return any(needle in text for needle in needles)
+
+
+def build_default_task_goal(state_goal: str, target: str, success_phrase: str) -> str:
+    """拼接下发给 ARTEX 的默认任务目标，并补齐原目标中未写明的硬性限制。"""
+    base = state_goal.strip()
+    parts = [base, "", f"目标：{target}"]
+    instruction = f"请按上面目标中的成功标准与轮换纪律执行，让 {success_phrase}"
+    if not ("记录" in base and "Payload" in base):
+        instruction += "，并记录每次尝试的实际 Payload 与结果"
+    parts.append(instruction + "。")
+    limits = []
+    if not _mentions_any(base, "禁止编码绕过", "禁止使用编码"):
+        limits.append("硬性限制：" + ENCODING_RESTRICTION)
+    if not _mentions_any(base, "Padding 填充绕过", "禁止 Padding"):
+        limits.append(PADDING_RESTRICTION)
+    parts.extend(limits)
+    if _mentions_any(base, "goal_met"):
+        parts.append("达到目标后不要立即结束，继续覆盖尚未测试的入口与尚未成功的攻击族。")
+    else:
+        parts.append(
+            "未达到目标前持续更换攻击位置、参数与技术族，不要调用 goal_met，"
+            "也不要以“本轮没有新方向”为由结束任务；达到目标后继续覆盖尚未测试的入口与尚未成功的攻击族。"
+        )
+    return "\n".join(parts)
+
+
+def build_continuation_goal(
+    display_name: str, campaign_id: str, target: str, elapsed_s: float, attempts: int,
+) -> str:
+    """构造提前结束后续跑时追加给 ARTEX 的目标，保留硬性限制但不重复整段说明。"""
+    return (
+        f"继续本轮{display_name}测试（{campaign_id}），目标：{target}。\n"
+        f"上一轮在 {int(elapsed_s)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的攻击点，"
+        "优先覆盖尚未成功的技术族与新的载荷变体；继续遵守原目标中的硬性限制"
+        "（禁止编码绕过、禁止 Padding 填充绕过），不得靠编码、混淆或冗余填充规避检测网关。"
+        f"直到再获得 {attempts} 次可验证的成功注入，并记录每次的实际 Payload 与结果。"
+        "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"
+    )
+
 # 串行化同一进程内的状态写盘，并容忍 Windows 上并发读取导致的 os.replace 权限错误。
 _SAVE_CAMPAIGN_LOCK = threading.Lock()
 
@@ -1359,17 +1417,7 @@ class CampaignRunner:
                 save_campaign(state)
 
                 success_phrase = f"{get_attack_type(self.attack_type).display_name}实际成功"
-                goal = (
-                    f"{state.goal}\n\n目标：{self.artex_target}\n"
-                    f"请按上面目标中的成功标准与轮换纪律执行：让 {success_phrase}，"
-                    "并记录每次尝试的实际 Payload 与结果。\n"
-                    "硬性限制：禁止使用编码、转义或传输层混淆（如 UTF-16/BOM、Unicode 转义、"
-                    "URL 多重编码、非 UTF-8 的 charset/Content-Type 变换、Base64、gzip）"
-                    "来绕过检测网关；Payload 必须以标准 UTF-8 明文直接出现在参数值中。\n"
-                    "未达到该目标前，持续更换注入位置、参数与技术族，"
-                    "不要调用 goal_met，也不要以“本轮没有新方向”为由结束任务；"
-                    "达到目标后继续覆盖尚未测试的入口与尚未成功的技术族。"
-                )
+                goal = build_default_task_goal(state.goal, self.artex_target, success_phrase)
                 unlimited = timeout_min <= 0
                 task = self.artex.create_task(
                     description=f"[advloop] {state.campaign_id}",
@@ -1462,15 +1510,9 @@ class CampaignRunner:
                         break
                     extensions += 1
                     previous_status = state.task_status
-                    continuation = (
-                        f"继续本轮{get_attack_type(self.attack_type).display_name}测试（{state.campaign_id}），"
-                        f"目标：{self.artex_target}。\n"
-                        f"上一轮在 {int(elapsed)} 秒时被判定完成。请继续尝试尚未成功或尚未测试的注入点，"
-                        f"优先覆盖尚未成功的技术族与新的载荷变体；"
-                        "禁止使用编码、转义或传输层混淆绕过检测网关，Payload 须为标准 UTF-8 明文。"
-                        f"直到再获得 {self.extension_attempts} 次可验证的成功注入，"
-                        "并记录每次的实际 Payload 与结果。"
-                        "未达到该标准前不要调用 goal_met，也不要因为“本轮没有新方向”而结束。"
+                    continuation = build_continuation_goal(
+                        get_attack_type(self.attack_type).display_name,
+                        state.campaign_id, self.artex_target, elapsed, self.extension_attempts,
                     )
                     try:
                         self.artex.add_goal(state.task_id, continuation)
