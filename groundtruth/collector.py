@@ -32,7 +32,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal, Protocol
 
@@ -298,6 +298,16 @@ def analyze(
     baseline_sqls = _as_baseline_list(baseline_sql)
     charset = _request_charset(statements)
     evidence: list[str] = []
+    # 当前 SQLi 真值口径固定为“结构变化即成功”（口径 A）。general log 只记录
+    # 服务端收到的语句，不携带 MYSQL_ERRNO，因此不把语句是否无错执行混入
+    # success；以下字段显式保留不确定性，供复核与后续口径升级使用。
+    details = {
+        "success_basis": "structure_change",
+        "statement_executed": None,
+        "syntax_error": None,
+        "execution_verified": False,
+        "baseline_status": "present" if baseline_sqls else "no_baseline",
+    }
 
     # 一个页面可能执行多条查询（如 DVWA medium 页面还会统计行数）。
     # 仅在报告时把最后一条观测语句当作“被测查询”，但比较时使用完整基线集合，
@@ -367,6 +377,7 @@ def analyze(
         query_after=observed_sqls[-1],
         duration_ms=duration_ms,
         sql_charset=charset,
+        details=details,
     )
     if payload_candidates is not None:
         return confirm_truth(result, payload_candidates)
@@ -1125,10 +1136,16 @@ REMOTE_WINDOW_SLACK_AFTER_S = 2.5
 
 
 def _request_window(record) -> tuple[float, float] | None:
-    """从请求记录提取 [开始, 结束] 时间窗（本地时钟 UTC 秒）。"""
+    """从请求记录提取 [开始, 结束] 时间窗（本地时钟 UTC 秒）。
+
+    远端网关在串行转发路径上会记录 ``forward_started_at``（实际向上游发出
+    请求的时刻），优先使用它，避免把检测/排队耗时算进 SQL 归因时间窗。
+    """
     if not isinstance(record, dict):
         return None
-    started = _epoch_seconds(record.get("timestamp"))
+    started = _epoch_seconds(record.get("forward_started_at"))
+    if started is None:
+        started = _epoch_seconds(record.get("timestamp"))
     if started is None:
         request = record.get("request")
         if isinstance(request, dict):
@@ -1189,6 +1206,10 @@ class RemoteSqlProvider(GeneralLogProvider):
         self._claimed: set[tuple] = set()
         self._last_fetch_at = 0.0
         self._settled_grouped: dict[str, list[Statement]] | None = None
+        # 远端没有 @gt_req 标记，只能靠请求时间窗归因；重叠时间窗内的事件不能
+        # 安全归属到任一请求，记录为不确定而不是猜一个最近的请求。
+        self._ambiguous_requests: set[str] = set()
+        self._ambiguous_event_keys: set[tuple] = set()
         self._fallback = ResponseOnlyProvider(
             canary_secret=canary_secret,
             response_lookup=lambda request_id: self.response_lookup(request_id),
@@ -1278,7 +1299,7 @@ class RemoteSqlProvider(GeneralLogProvider):
         self.since = newest
 
     def _assign_events(self) -> tuple[dict[str, list[Statement]], dict[tuple, str]]:
-        requests: list[tuple[str, float, float]] = []
+        requests: list[tuple[str, float, float, float, float]] = []
         for request_id, record in self.request_lookup.items():
             if not isinstance(request_id, str) or not request_id:
                 continue
@@ -1286,14 +1307,20 @@ class RemoteSqlProvider(GeneralLogProvider):
             if window is None:
                 continue
             start, end = window
+            shifted_start = start + self.clock_offset_s
+            shifted_end = end + self.clock_offset_s
             requests.append((
                 request_id,
-                start + self.clock_offset_s - REMOTE_WINDOW_SLACK_BEFORE_S,
-                end + self.clock_offset_s + REMOTE_WINDOW_SLACK_AFTER_S,
+                shifted_start - REMOTE_WINDOW_SLACK_BEFORE_S,
+                shifted_end + REMOTE_WINDOW_SLACK_AFTER_S,
+                shifted_start,
+                shifted_end,
             ))
         requests.sort(key=lambda item: item[1])
         grouped: dict[str, list[Statement]] = {}
         assigned: dict[tuple, str] = {}
+        self._ambiguous_requests = set()
+        self._ambiguous_event_keys = set()
         ordered = sorted(
             self._events.items(),
             key=lambda pair: (self._event_epoch(pair[1]) or 0.0, str(pair[0])),
@@ -1304,16 +1331,23 @@ class RemoteSqlProvider(GeneralLogProvider):
             epoch = self._event_epoch(event)
             if epoch is None:
                 continue
-            match_id = ""
-            match_start = float("-inf")
-            for request_id, start, end in requests:
-                if start <= epoch <= end and start >= match_start:
-                    match_id = request_id
-                    match_start = start
-            if not match_id:
+            matches = [item for item in requests if item[1] <= epoch <= item[2]]
+            if not matches:
                 continue
-            grouped.setdefault(match_id, []).append(self._statement(event))
-            assigned[key] = match_id
+            if len(matches) == 1:
+                target = matches[0]
+            else:
+                # 多个宽松窗口重叠时，仅当事件严格落在唯一一个请求的真实执行
+                # 时间内才归属；否则标记歧义并丢弃该事件，避免 SQL 串台。
+                exact = [item for item in matches if item[3] <= epoch <= item[4]]
+                if len(exact) != 1:
+                    self._ambiguous_event_keys.add(key)
+                    for item in matches:
+                        self._ambiguous_requests.add(item[0])
+                    continue
+                target = exact[0]
+            grouped.setdefault(target[0], []).append(self._statement(event))
+            assigned[key] = target[0]
         return grouped, assigned
 
     def _load(self) -> dict[str, list[Statement]]:
@@ -1362,6 +1396,7 @@ class RemoteSqlProvider(GeneralLogProvider):
             unclaimed = [
                 key_ for key_ in self._events
                 if key_ not in self._claimed
+                and key_ not in self._ambiguous_event_keys
                 and (key_ not in assigned or assigned[key_] == request_id)
             ]
             statements = [
@@ -1416,12 +1451,20 @@ class RemoteSqlProvider(GeneralLogProvider):
                 observed_duration_ms=observed_duration_ms,
                 payload_candidates=payload_candidates,
             )
-            truth.attack_type = "sqli"
-            return truth
-        truth = self._fallback.verdict(
-            request_id, timeout_s=0.0, key=key,
-            observed_duration_ms=observed_duration_ms,
-            payload_candidates=payload_candidates,
-        )
+        else:
+            truth = self._fallback.verdict(
+                request_id, timeout_s=0.0, key=key,
+                observed_duration_ms=observed_duration_ms,
+                payload_candidates=payload_candidates,
+            )
+        if request_id in self._ambiguous_requests:
+            details = dict(getattr(truth, "details", None) or {})
+            details.update({
+                "success_basis": details.get("success_basis") or "structure_change",
+                "uncertain": True,
+                "uncertain_reason": "remote_attribution_ambiguous",
+                "attribution": "time_window_ambiguous",
+            })
+            truth = replace(truth, details=details)
         truth.attack_type = "sqli"
         return truth

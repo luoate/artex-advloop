@@ -802,6 +802,22 @@ def confirm_csrf_truth(truth: Any, candidates: list | None) -> Any:
     return replace(truth, success=True, evidence=["state_change"], confidence="high")
 
 
+def _mark_sql_uncertain(truth: Any, evidence: list[str], reason: str) -> Any:
+    """保留被请求级绑定拒绝的结构差异，避免静默降级为普通失败。"""
+    details = dict(getattr(truth, "details", None) or {})
+    if evidence:
+        rejected = details.get("rejected_evidence")
+        merged = list(rejected) if isinstance(rejected, list) else []
+        for item in evidence:
+            if item not in merged:
+                merged.append(item)
+        details["rejected_evidence"] = merged
+    details["uncertain"] = True
+    details["uncertain_reason"] = reason
+    details["success_basis"] = details.get("success_basis") or "structure_change"
+    return replace(truth, success=False, evidence=[], confidence="low", details=details)
+
+
 def confirm_truth(truth: Any, candidates: list | None) -> Any:
     """按请求级口径收敛 GroundTruth 的 success/evidence。
 
@@ -852,6 +868,8 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         ]
         quote_probe_fallback = bool(structural)
     if not structural:
+        if evidence:
+            return _mark_sql_uncertain(truth, evidence, "no_structural_candidate")
         return replace(truth, success=False, evidence=[], confidence="low")
 
     sqls = list(getattr(truth, "queries", None) or [])
@@ -888,8 +906,12 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
         if "canary_exfil" in evidence and correlated:
             kept.append("canary_exfil")
     if not kept:
+        if evidence:
+            return _mark_sql_uncertain(truth, evidence, "candidate_not_correlated_with_sql")
         return replace(truth, success=False, evidence=[], confidence="low")
-    return replace(truth, success=True, evidence=kept, confidence="high")
+    details = dict(getattr(truth, "details", None) or {})
+    details["success_basis"] = details.get("success_basis") or "structure_change"
+    return replace(truth, success=True, evidence=kept, confidence="high", details=details)
 
 
 def payload_candidates_from_sample(payload: dict | None) -> list[dict]:

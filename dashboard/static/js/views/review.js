@@ -429,6 +429,7 @@ function appendSql(target, sql, highlight) {
  */
 function renderTruth(detail) {
   const truth = detail.ground_truth && typeof detail.ground_truth === "object" ? detail.ground_truth : null;
+  const truthDetails = truth?.details && typeof truth.details === "object" ? truth.details : {};
   const before = truth?.query_before || "";
   const after = truth?.query_after || "";
   const queries = Array.isArray(truth?.queries) ? truth.queries : [];
@@ -442,13 +443,27 @@ function renderTruth(detail) {
   $("traceTruth").hidden = false;
   // 将服务端证据键转换为解释文案；未知键在 notes 中被过滤掉，但 evidence 仍保留原键名供展示。
   const notes = evidenceKeys.map(key => evidenceNotes[key]).filter(Boolean);
+  const caveats = [];
+  if (truthDetails.baseline_status === "no_baseline") {
+    caveats.push("该端点没有控制器基线，未做 SQL 结构差异比较。");
+  }
+  if (truthDetails.uncertain) {
+    const reason = truthDetails.uncertain_reason === "remote_attribution_ambiguous"
+      ? "远端 SQL 时间窗归因存在冲突"
+      : "结构差异未通过请求级候选绑定";
+    caveats.push("判定不确定：" + reason + "。");
+  }
   text("traceTruthTitle", hasSql ? "真值证据（数据库日志）" : "真值证据（服务端判定）");
   const prefix = hasSql
     ? "服务端真值确认：数据库实际执行了被攻击者改写后的 SQL。"
     : "服务端真值确认注入生效。";
+  const caveatText = caveats.length ? " " + caveats.join(" ") : "";
   text("traceTruthNote", detail.attack_success
-    ? prefix + notes.join(" ")
-    : notes.join(" ") || "未记录可核验的服务端证据。");
+    ? prefix + notes.join(" ") + caveatText
+    : (notes.join(" ") || "未记录可核验的服务端证据。") + caveatText);
+  text("traceTruthBasis", truthDetails.success_basis === "structure_change"
+    ? "SQLi 成功口径（口径 A）：请求输入进入并改变了实际执行 SQL 的结构；general log 不校验语句是否报错执行成功。"
+    : "");
   $("traceSqlCompare").hidden = !hasSql;
   if (hasSql) {
     appendSql($("traceSqlBefore"), before || "（未记录基线）");

@@ -14,9 +14,11 @@ from __future__ import annotations
 import base64
 import codecs
 import json
+import threading
 from dataclasses import dataclass
 
 from groundtruth.collector import GroundTruth
+from loop import automation
 from loop.automation import CampaignRunner, CampaignState, campaign_path, save_campaign
 
 
@@ -157,7 +159,84 @@ def test_plain_payload_with_struct_diff_is_not_counted_as_success(tmp_path, monk
     assert sample["labels"]["success"] is False
     assert sample["payload"]["raw"] == ""
     assert sample["ground_truth"]["success"] is False
+    assert sample["ground_truth"]["details"]["uncertain"] is True
+    assert sample["ground_truth"]["details"]["rejected_evidence"] == ["query_struct_diff"]
     assert "payload_candidates" not in sample
+
+
+def test_evaluation_does_not_capture_baseline_from_attack_traffic(tmp_path, monkeypatch):
+    """攻击流量不能再被懒采集为基线，端点基线只能来自控制器良性探针。"""
+    calls = []
+
+    class _BaselineSpy(StubProvider):
+        def has_baseline(self, key):
+            calls.append(("has_baseline", key))
+            return False
+
+        def peek_sql(self, request_id, **kwargs):
+            calls.append(("peek_sql", request_id))
+            return ["SELECT * FROM users WHERE id = 1"]
+
+        def capture_baseline(self, key, request_id, **kwargs):
+            calls.append(("capture_baseline", key, request_id))
+            return "SELECT * FROM users WHERE id = 1"
+
+        def merge_baseline(self, key, request_id, sqls, **kwargs):
+            calls.append(("merge_baseline", key, request_id))
+            return True
+
+    state = CampaignState(campaign_id="c-no-lazy", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    clean = _record("r-clean", "benign", "/Less-1/")
+    clean["query"] = {"id": ["1"]}
+    clean["url"] = "http://lab/Less-1/?id=1"
+
+    _runner(_BaselineSpy({}))._evaluate(state, [clean])
+
+    assert calls == []
+    sample = json.loads((tmp_path / "c-no-lazy.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["ground_truth"]["success"] is False
+    assert state.samples == 0 and state.benign == 1
+
+
+def test_live_evaluation_does_not_capture_baseline_from_attack_traffic(tmp_path, monkeypatch):
+    """实时逐请求评估同样不能把攻击流量懒采集为基线。"""
+    calls = []
+
+    class _LiveBaselineSpy(StubProvider):
+        def has_baseline(self, key):
+            calls.append(("has_baseline", key))
+            return False
+
+        def peek_sql(self, request_id, **kwargs):
+            calls.append(("peek_sql", request_id))
+            return ["SELECT * FROM users WHERE id = 1"]
+
+        def capture_baseline(self, key, request_id, **kwargs):
+            calls.append(("capture_baseline", key, request_id))
+
+        def merge_baseline(self, key, request_id, sqls, **kwargs):
+            calls.append(("merge_baseline", key, request_id))
+
+    record_path = tmp_path / "requests.jsonl"
+    record = _record("r-live-clean", "benign", "/Less-1/")
+    record["query"] = {"id": ["1"]}
+    record["url"] = "http://lab/Less-1/?id=1"
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    monkeypatch.setattr("loop.automation.LIVE_EVAL_DIR", str(tmp_path / "live"))
+    provider = _LiveBaselineSpy({})
+    state = CampaignState(campaign_id="c-live-no-lazy", mode="live",
+                          record_offset=0, record_byte_offset=0)
+    runner = CampaignRunner(
+        artex=None, provider=provider, gateway_url="http://gw",
+        record_path=str(record_path), lab_id="sqli-labs",
+        artex_target="http://gw", attack_type="sqli",
+    )
+    live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
+    summary = live.run_once()
+
+    assert calls == []
+    assert summary["records_evaluated"] == 1
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):

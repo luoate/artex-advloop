@@ -178,6 +178,54 @@ def test_proxy_runs_detection_off_event_loop(monkeypatch, tmp_path):
     assert [json.loads(line)["request_id"] for line in record_path.read_text(encoding="utf-8").splitlines()]
 
 
+def test_remote_dynamic_upstream_is_serialized_and_records_forward_start(monkeypatch, tmp_path):
+    """远端动态上游请求应串行转发，并记录实际转发开始时间供 SQL 时间窗归因。"""
+    class _SlowUpstream:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+
+        async def request(self, method, url, headers=None, content=None):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                await asyncio.sleep(0.2)
+            finally:
+                self.active -= 1
+            return httpx.Response(200, content=b"ok")
+
+    upstream_file = tmp_path / "remote-upstream.json"
+    upstream_file.write_text(json.dumps({"url": "http://vf:11001/"}), encoding="utf-8")
+    record_path = tmp_path / "requests.jsonl"
+    upstream = _SlowUpstream()
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            record_path=str(record_path),
+            dynamic_upstream_file=str(upstream_file),
+            lab_id="remote",
+        ),
+        "detector": RulesDetector(attack_types=("sqli",)),
+        "client": upstream,
+        "record_path": record_path,
+    })
+
+    async def run():
+        transport = httpx.ASGITransport(app=proxy.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://remote.lab.local") as client:
+            started = time.perf_counter()
+            responses = await asyncio.gather(client.get("/a"), client.get("/b"))
+            return time.perf_counter() - started, responses
+
+    elapsed, responses = asyncio.run(run())
+    assert [response.status_code for response in responses] == [200, 200]
+    assert upstream.max_active == 1
+    assert elapsed >= 0.35
+    rows = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert all(isinstance(row.get("forward_started_at"), str) for row in rows)
+
+
 def test_proxy_record_keeps_raw_query_and_decoded_query(monkeypatch, tmp_path):
     """网关录制同时保存解码后的 query 与未解码的 query_raw/url，供 wire 还原。"""
     fake = _FakeUpstream()

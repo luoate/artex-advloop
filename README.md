@@ -6,7 +6,7 @@
 
 面向 SQL 注入检测的闭环对抗实验平台：把 **ARTEX 攻击智能体、检测网关、可控靶场、请求级真值和控制台** 串成一个可复现的实验闭环，用于评估、对比和迭代 SQLi 检测器。
 
-ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测并记录流量，靶场通过数据库日志给出客观真值，控制台完成实验管理、请求复核、人工标注、样本导出与检测器评估。
+ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测并记录流量，靶场提供数据库日志等观测证据，控制台完成实验管理、请求复核、人工标注、样本导出与检测器评估。
 
 ## 目录
 
@@ -32,7 +32,7 @@ ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测
 | 实时对抗实验 | 控制台在 ARTEX 中创建任务；ARTEX 使用 LLM 自主规划并发送 SQL 注入请求，网关录制流量，结束后自动回填真值并计算指标。 |
 | 模拟回放实验 | 直接回放各靶场预置的 `payloads.jsonl`，不依赖 LLM，用于快速验证闭环、基线和评估流程。 |
 | 检测网关 | 8080–8089、8091 十个独立网关，按靶场隔离上游（8086 为远程动态上游）；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
-| 请求级真值 | 网关以 `X-GT-Request-ID` 标记每个请求；靶场数据库日志按请求 ID 归属 SQL，对比基线与实际查询结构、响应耗时，判定注入是否真正生效。 |
+| 请求级真值 | 网关以 `X-GT-Request-ID` 标记请求。真值模块结合靶场观测和控制器采集的基线给出自动判定（端点基线只来自控制器良性探针，不从攻击流量懒采集）。SQLi 当前采用口径 A：请求输入进入并改变实际执行 SQL 的结构即成功，general log 不校验语句是否报错执行；`ground_truth.details` 记录 `success_basis`、`baseline_status`、`uncertain` 等字段。检测器评估使用独立请求标签。 |
 | 十个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
 | 远程靶场 | 接入 Vulfocus 管理服务，按需启停远程环境，经 8086 网关动态转发；暂无数据库日志时使用响应报错和耗时特征判定。 |
 | 可视化控制台 | 实验总览、实时请求复核、请求/响应报文、真值证据、攻击链路图、历史实验、Token 用量、检测器配置、靶场启停与重置。 |
@@ -261,7 +261,7 @@ VULFOCUS_URL=http://<管理服务地址>:18091
 “新建实验”弹窗会出现“远程靶场 · Vulfocus”来源，可读取并筛选远程环境。当前只开放 SQLi 远程靶场：目录中 `category` 命中 `SQL注入`/`sqli` 且 `kind=http` 的条目才会标记为可运行，其他类别在接入对应适配器前不会出现在可选列表里。实验开始时控制台按适配器调用 `/api/start` 启动环境（默认 `mode=direct&general_log=1`），等待入口地址就绪并把地址写入 `.local/remote-upstream.json` 供 8086 网关动态转发；实验结束后自动停止远程环境并清理动态上游。
 
 - 启动模式可由 `VULFOCUS_REMOTE_MODE=direct|waap` 覆盖，默认 `direct`（绕过平台 WAAP，由本项目的 8086 检测网关转发）；`VULFOCUS_GENERAL_LOG=0` 可关闭 general log 请求。
-- 开启 general log 时，实验开始前会调用 `/api/db_log/clear` 归零窗口，运行中通过 `/api/db_log` 拉取 SQL，并结合请求时间窗（含 HTTP Date 时钟偏移校正）归属到请求，提供 `query_struct_diff`/`side_effect` 等 SQL 级真值证据；若数据库不支持 general log 或拉取失败，则自动退化为响应报错特征（`error_based`）与同端点耗时基线（`time_based`）。
+- 开启 general log 时，实验开始前会调用 `/api/db_log/clear` 归零窗口，运行中通过 `/api/db_log` 拉取 SQL，并结合请求时间窗（含 HTTP Date 时钟偏移校正）归属到请求，提供 `query_struct_diff`/`side_effect` 等 SQL 级真值证据；远端动态上游在网关侧串行转发并记录 `forward_started_at`，重叠时间窗内的事件不再猜测归属，而是标记 `uncertain`。若数据库不支持 general log 或拉取失败，则自动退化为响应报错特征（`error_based`）与同端点耗时基线（`time_based`）。
 - 远程靶场仅支持 `live` 模式。
 - 扩展其他攻击类型：在 [dashboard/remote_labs.py](dashboard/remote_labs.py) 注册 `RemoteAttackAdapter`（声明 `categories` 匹配规则、`goal_template`、`start_mode`/`general_log` 与 `provider_builder` 真值提供器工厂）。`/api/state` 与 `/api/remote-labs` 会暴露已启用适配器的 `attack_types` 及每个目录条目的 `attack_types`，前端按所选攻击类型过滤远程环境；`VULFOCUS_ATTACK_TYPES` 可用于在已注册适配器之间收窄启用范围。
 
@@ -580,6 +580,7 @@ artex-advloop/
 ## 设计文档
 
 - [docs/adversarial-loop-design.md](docs/adversarial-loop-design.md)：实验链路、组件边界、真值口径、数据集与评估设计
+- [SQL 真值判定方案评审与加固建议](docs/truth-judgment-review-and-hardening.md)：逐条核对真值判定方案的评审意见，记录修正说明、改进优先级与待确认设计决策。
 - [docs/model-profiles.md](docs/model-profiles.md)：`config/models.json` 字段、统一协议与模型接入流程
 - [docs/deployment-roadmap.md](docs/deployment-roadmap.md)：跨环境部署改造方案与实施状态
 - [docs/lab-candidates.md](docs/lab-candidates.md)：候选靶场清单与接入建议

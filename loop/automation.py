@@ -1,6 +1,6 @@
 # 本模块实现闭环 campaign 的自动化编排，覆盖两条路径：
 #   1. 实时模式（CampaignRunner）：创建并监控 ARTEX 攻击任务，采集网关记录，
-#      懒加载基线、调用真值提供器判定、生成带标签样本并计算指标；
+#      调用真值提供器判定（基线仅来自控制器良性探针）、生成带标签样本并计算指标；
 #   2. 模拟模式（run_simulated_campaign）：不回放 ARTEX 实时任务，直接回放固定
 #      payload 集合，用于验证整条闭环评估链路。
 # 同时包含 campaign 状态持久化（reports/campaigns/<id>.json，原子写）、
@@ -1073,23 +1073,6 @@ class _LiveEvaluator:
             if response.get("status") is not None:
                 self.response_status[rid] = response.get("status")
             self.candidate_map[rid] = request_candidates(record)
-        if (not blocked and rid and _plain_values(record)
-                and not is_positive_label(detection.get("label"), self.attack_type)):
-            try:
-                sqls = provider.peek_sql(rid, timeout_s=0.0)
-            except Exception:  # noqa: BLE001 - 懒基线失败不影响本次判定
-                sqls = []
-            clean = [sql for sql in sqls if sql and not _suspicious_sql(sql)]
-            if clean:
-                try:
-                    merge = getattr(provider, "merge_baseline", None)
-                    if callable(merge):
-                        merge(endpoint, rid, clean, observed_duration_ms=latency)
-                    elif not provider.has_baseline(endpoint):
-                        provider.capture_baseline(endpoint, rid, timeout_s=0.0,
-                                                  observed_duration_ms=latency)
-                except Exception:  # noqa: BLE001
-                    pass
 
         if blocked:
             confirmed = True
@@ -1657,22 +1640,20 @@ class CampaignRunner:
           records      : 本次运行新增的网关记录列表。
           settle       : 是否调用 provider.settle 冻结 general log；任务结束后为 True，
                          运行中实时评估必须为 False，否则后续请求不会再被解析。
-          log_timeout_s: 传给 provider.verdict/peek_sql 的等待日志超时；None 使用默认值，
+          log_timeout_s: 传给 provider.verdict 的等待日志超时；None 使用默认值，
                          运行中实时评估传 0 以跳过等待、由下一轮评估纠正。
           announce     : 是否追加“评估完成”日志（运行中高频评估不刷屏）。
         副作用：
           按 settle 调用 provider.settle（若存在）冻结 general log；
-          可能为先前未准备基线的端点懒捕获基线；
           逐条调用 provider.verdict；
           写出 dataset/samples/<campaign_id>.jsonl。
         步骤：
           1. 任务已终止，general log 中本次运行的查询应已落盘；调用 settle 冻结日志，
              使后续 verdict 的“等待该请求的日志行”轮询变成字典查找（否则每请求最多等 5 秒）；
              捕获 OSError 忽略（settle 不是所有 provider 都实现/可失败）。
-          2. 懒基线：ARTEX 会游走很多课程，只为预置端点采基线会让其余端点缺少对比形状。
-             对每条记录：若该 endpoint 尚无基线、记录未被拦截、query 值均为普通输入，
-             且 provider.peek_sql 能取到 SQL 且都不含可疑注入语法，
-             则把该请求登记为该端点的基线（耗时取响应 duration_ms）。
+          2. 不再从攻击流量提取基线：端点基线只来自控制器在 stage=baseline 发出的
+             良性探针（baseline_specs），缺失基线的端点由真值详情标记 no_baseline，
+             避免 detector 漏报被收进基线后掩盖后续同类攻击。
           3. 逐记录判定真值：
              - 被网关拦截（blocked is True）：请求未到靶场，general log 不会有 SQL，
                直接构造 GroundTruth(success=False)，避免每拦截一次等 5 秒导致假卡死；
@@ -1743,36 +1724,7 @@ class CampaignRunner:
         if hasattr(self.provider, "status_lookup"):
             self.provider.status_lookup = status_map.get
 
-        # ARTEX 会尝试很多课程；只对预先准备的端点采基线会让其他端点没有正常 SQL 形状
-        # 可对比。这里对每个端点懒采用第一条看起来干净的正常请求作为基线。
-        keys: list[str] = []
-        for record in records:
-            key = self._key(record)
-            keys.append(key)
-            if record.get("blocked"):
-                continue
-            detection = record.get("detection") or {}
-            if is_positive_label(detection.get("label"), attack_type) or not _plain_values(record):
-                continue
-            rid = record.get("request_id", "")
-            if not rid:
-                continue
-            if log_timeout_s is None:
-                sqls = self.provider.peek_sql(rid)
-            else:
-                sqls = self.provider.peek_sql(rid, timeout_s=log_timeout_s)
-            clean = [sql for sql in (sqls or []) if sql and not _suspicious_sql(sql)]
-            if not clean:
-                continue
-            latency = (record.get("response") or {}).get("duration_ms")
-            merge = getattr(self.provider, "merge_baseline", None)
-            if callable(merge):
-                merge(key, rid, clean, observed_duration_ms=latency)
-            elif not self.provider.has_baseline(key):
-                self.provider.capture_baseline(
-                    key, rid, observed_duration_ms=latency,
-                )
-
+        keys = [self._key(record) for record in records]
         for record, key in zip(records, keys):
             detection = record.get("detection") or {}
             latency = (record.get("response") or {}).get("duration_ms")

@@ -46,6 +46,19 @@ _record_lock = threading.Lock()
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
 
 
+def _remote_forward_lock() -> asyncio.Lock:
+    """返回远端动态上游的串行转发锁。
+
+    远端靶场没有 ``@gt_req`` 标记，SQL 依赖时间窗归因；串行转发可保证相邻
+    请求不重叠，再配合 ``forward_started_at`` 给出准确的归因起点。
+    """
+    lock = state.get("remote_forward_lock")
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        state["remote_forward_lock"] = lock
+    return lock
+
+
 def _active_marker() -> dict:
     """读取当前实时实验归属（campaign_id 与 lab_id）；文件缺失或异常时返回空字段。"""
     try:
@@ -455,7 +468,8 @@ async def proxy(path: str, request: Request) -> Response:
 
     record["blocked"] = False
     try:
-        upstream = _dynamic_upstream(config) or config.upstream_for(request.headers.get("host", ""))
+        dynamic_upstream = _dynamic_upstream(config)
+        upstream = dynamic_upstream or config.upstream_for(request.headers.get("host", ""))
     except KeyError as exc:
         # 未配置对应上游时返回 502，并在记录中保存错误原因。
         record["error"] = str(exc)
@@ -482,23 +496,34 @@ async def proxy(path: str, request: Request) -> Response:
     # 从而把数据库通用日志中的语句归属回本次请求。
     forward_headers["x-gt-request-id"] = record["request_id"]
 
-    upstream_started = time.perf_counter()
+    # 远端动态上游强制串行转发：请求执行区间不再重叠，RemoteSqlProvider 才能
+    # 用 forward_started_at + duration_ms 做可解释的时间窗归因。
+    forward_lock = _remote_forward_lock() if dynamic_upstream else None
+    if forward_lock is not None:
+        await forward_lock.acquire()
     try:
-        upstream_response = await client.request(
-            request.method,
-            upstream.rstrip("/") + request.url.path + (f"?{request.url.query}" if request.url.query else ""),
-            headers=forward_headers,
-            content=body,
-        )
-    except httpx.HTTPError as exc:
-        # 上游不可达/超时时返回 502 并落盘错误记录，避免 500 堆栈与无记录可查。
-        detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-        message = f"上游请求失败: {detail}"
-        record["error"] = message
-        _record(record)
-        return JSONResponse({"error": message}, status_code=502)
-    # 计算上游耗时（毫秒），用于记录响应延迟。
-    upstream_ms = (time.perf_counter() - upstream_started) * 1000
+        if dynamic_upstream:
+            record["forward_started_at"] = _now()
+        upstream_started = time.perf_counter()
+        try:
+            upstream_response = await client.request(
+                request.method,
+                upstream.rstrip("/") + request.url.path + (f"?{request.url.query}" if request.url.query else ""),
+                headers=forward_headers,
+                content=body,
+            )
+        except httpx.HTTPError as exc:
+            # 上游不可达/超时时返回 502 并落盘错误记录，避免 500 堆栈与无记录可查。
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            message = f"上游请求失败: {detail}"
+            record["error"] = message
+            _record(record)
+            return JSONResponse({"error": message}, status_code=502)
+        # 计算上游耗时（毫秒），用于记录响应延迟。
+        upstream_ms = (time.perf_counter() - upstream_started) * 1000
+    finally:
+        if forward_lock is not None:
+            forward_lock.release()
 
     record["response"] = {
         "status": upstream_response.status_code,

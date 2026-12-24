@@ -338,6 +338,50 @@ def test_remote_sql_provider_clock_offset_and_response_fallback(monkeypatch):
     assert fallback.settle() == {}
 
 
+def test_request_window_prefers_forward_started_at():
+    from groundtruth.collector import _request_window
+
+    start, end = _request_window({
+        "timestamp": "2026-12-24T03:00:00+00:00",
+        "forward_started_at": "2026-12-24T03:00:05+00:00",
+        "response": {"duration_ms": 250},
+    })
+    assert _iso_epoch("2026-12-24T03:00:05Z") == start
+    assert _iso_epoch("2026-12-24T03:00:05.250000Z") == end
+
+
+def test_remote_sql_provider_marks_overlapping_window_as_ambiguous():
+    """两个请求的真实执行区间重叠时，区间内 SQL 不猜归属而标记 uncertain。"""
+    event_time = "2026-12-24T03:00:05.500000Z"
+    events = [{
+        "event_time": event_time,
+        "epoch": _iso_epoch(event_time),
+        "conn_id": 1,
+        "command_type": "Query",
+        "sql": "SELECT * FROM users WHERE id=1 UNION SELECT username,password FROM users",
+    }]
+    provider = RemoteSqlProvider(lambda *, since="", limit=500: {"items": list(events)})
+    provider.request_lookup = {
+        "r-1": {
+            "timestamp": "2026-12-24T03:00:00.000000+00:00",
+            "response": {"duration_ms": 6000},
+        },
+        "r-2": {
+            "timestamp": "2026-12-24T03:00:05.000000+00:00",
+            "response": {"duration_ms": 2000},
+        },
+    }
+    provider._fetch_events(force=True)
+    grouped, assigned = provider._assign_events()
+    assert grouped == {} and assigned == {}
+    assert provider._ambiguous_requests == {"r-1", "r-2"}
+
+    truth = provider.verdict("r-1", timeout_s=0.0, observed_duration_ms=200)
+    assert truth.success is False
+    assert truth.details["uncertain"] is True
+    assert truth.details["uncertain_reason"] == "remote_attribution_ambiguous"
+
+
 def test_read_dynamic_upstream(tmp_path):
     missing = tmp_path / "missing.json"
     assert read_dynamic_upstream(str(missing)) == ""

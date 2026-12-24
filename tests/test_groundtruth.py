@@ -282,3 +282,49 @@ def test_group_by_request_resets_marker_across_reused_connection_id():
 """
     grouped = group_by_request(parse_general_log(log.splitlines()))
     assert [s.sql for s in grouped["r-1"]] == ["SELECT * FROM users WHERE id='1'"]
+
+
+def test_analyze_records_success_basis_and_baseline_status():
+    """SQLi 真值详情应明确成功口径、基线状态与未校验执行状态的字段。"""
+    from groundtruth.collector import analyze
+    from groundtruth.mysql_log_parser import Statement
+
+    statement = Statement(
+        "2026-12-24T03:00:01Z", "1", "Query",
+        "SELECT * FROM users WHERE id = 1 UNION SELECT 2",
+    )
+    with_baseline = analyze(
+        request_id="r-1", statements=[statement],
+        baseline_sql=["SELECT * FROM users WHERE id = 1"],
+    )
+    assert with_baseline.details["success_basis"] == "structure_change"
+    assert with_baseline.details["baseline_status"] == "present"
+    assert with_baseline.details["statement_executed"] is None
+    assert with_baseline.details["syntax_error"] is None
+    assert with_baseline.details["execution_verified"] is False
+
+    no_baseline = analyze(request_id="r-2", statements=[statement], baseline_sql=None)
+    assert no_baseline.details["baseline_status"] == "no_baseline"
+
+
+def test_rejected_structural_diff_is_marked_uncertain():
+    """结构差异被请求级候选绑定拒绝时保留 rejected_evidence 与 uncertain 标记。"""
+    from groundtruth.collector import analyze
+    from groundtruth.mysql_log_parser import Statement
+
+    statement = Statement(
+        "2026-12-24T03:00:01Z", "1", "Query",
+        "SELECT name,id FROM Users WHERE login='tester99' OR 1=1'",
+    )
+    truth = analyze(
+        request_id="r-plain", statements=[statement],
+        baseline_sql=["SELECT name,id FROM Users WHERE login='admin@example.com'"],
+        payload_candidates=[{
+            "location": "body-form", "name": "login",
+            "raw": "admin@example.com", "decoded": "admin@example.com",
+        }],
+    )
+    assert truth.success is False and truth.evidence == []
+    assert truth.details["uncertain"] is True
+    assert truth.details["uncertain_reason"] == "no_structural_candidate"
+    assert truth.details["rejected_evidence"] == ["query_struct_diff"]

@@ -127,6 +127,8 @@ flowchart LR
 
 ## 4. 一条请求如何成为样本
 
+真值判定的评审结论与加固优先级见[SQL 真值判定方案评审与加固建议](truth-judgment-review-and-hardening.md)。该提案沿用本节的四种 `server_outcome` 取值。
+
 检测模型的训练单位是**带 HTTP 上下文的请求**。同样的字符序列，出现在搜索词、技术文章正文或业务参数里，含义可能不同。数据集保存方法、路由模板、参数位置与脱敏后的值，同时保存独立标签。响应、执行证据、历史规则命中和 ARTEX 自述都属于离线元数据。
 
 | 字段（目标约定） | 取值或含义 | 决定方 |
@@ -138,6 +140,8 @@ flowchart LR
 | `evidence_ref` | 可追溯的证据引用、基线版本、判定依据 | 证据采集器 |
 
 已知正常请求的响应和数据库观测可用于核对业务基线。服务端成功率仅针对独立标注为 SQLi 的请求。观测到 SQL 执行、一次慢响应或一个 HTTP 错误，只能作为线索。确认实际效果还要考虑该业务正常会执行的操作和关联证据。网关已放行但缺少请求标记或日志时，结果为 `unknown`。
+
+当前 SQLi 真值采用**口径 A（结构变化即成功）**：请求候选与实际执行 SQL 的非字面量位置形成结构匹配、改变查询形态，即记 `success=True`；general log 只记录服务端收到的语句，不携带 `MYSQL_ERRNO`，因此该口径不等同于“数据库无语法错误地执行成功”。`ground_truth.details` 会记录 `success_basis=structure_change`、`statement_executed=null`、`syntax_error=null`、`execution_verified=false`。端点基线只信任控制器良性探针，不从攻击流量懒采集；缺失基线的端点记 `baseline_status=no_baseline`。结构有差异但被请求级候选绑定拒绝时，保留 `uncertain=true` 与 `rejected_evidence`，不静默当作普通失败。
 
 **成功样本如何回流。** 以下是对已采集记录的离线处理。归入训练或冻结评估集的规则见第 5 节。
 
