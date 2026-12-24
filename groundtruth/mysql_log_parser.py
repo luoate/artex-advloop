@@ -164,8 +164,11 @@ def group_by_request(statements: list[Statement]) -> dict[str, list[Statement]]:
 def data_statements(statements: list[Statement]) -> list[Statement]:
     """过滤掉会话/管道类语句，只保留访问数据的查询。
 
-    被忽略的语句包括：协议层命令（quit/connect/ping/init db），以及以
-    ``set``、``use``、``select @@``、``show`` 开头的会话设置或元信息查询。
+    被忽略的语句包括：协议层命令（quit/connect/ping/init db）、Prepared Statement
+    的 Prepare/Close stmt/Statistics/Field List，以及以 ``set``、``use``、
+    ``select @@``、``show`` 开头的会话设置或元信息查询。MariaDB general log
+    对预编译语句先记录 Prepare（带 ? 占位符的模板），再记录 Execute（服务端
+    填入实际字面量后的语句）；只有 Execute 代表本次请求的数据执行。
 
     参数:
         statements: 某请求名下的全部语句。
@@ -173,7 +176,10 @@ def data_statements(statements: list[Statement]) -> list[Statement]:
     返回:
         过滤后的语句列表，保持原有顺序。
     """
-    ignored_commands = {"quit", "connect", "ping", "init db"}
+    ignored_commands = {
+        "quit", "connect", "ping", "init db", "prepare", "close stmt",
+        "statistics", "field list",
+    }
     result: list[Statement] = []
     for statement in statements:
         command = statement.command.lower()

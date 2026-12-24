@@ -61,6 +61,9 @@ CAMPAIGN_DIR = "reports/campaigns"
 SAMPLE_DIR = "dataset/samples"
 # 运行中后台实时评估的最小间隔（秒）。实时评估只写轻量汇总/判定缓存，不重写样本归档。
 LIVE_EVAL_INTERVAL_S = 8.0
+# 三态真值健康度阈值：uncertain 占比超过 2% 时应抽查对应样本，排查动态 SQL、
+# 特殊编码或解析器边界问题。
+UNCERTAIN_HEALTH_WARNING_RATE = 0.02
 # 每次实时评估最多处理的请求数，避免单轮占用过多 CPU/日志解析时间。
 LIVE_EVAL_BATCH = 200
 # 未确认（日志尚未落盘）的请求最长按正常节奏重试的时间（秒），之后降频继续重试。
@@ -730,6 +733,9 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
     request_id = record.get("request_id", "")
     blocked = bool(record.get("blocked"))
     result = canonical_result(blocked, (record.get("response") or {}).get("status"), truth, request_id)
+    truth_payload = asdict(truth) if truth is not None else {}
+    if truth is not None:
+        truth_payload["status"] = truth.status
     return {
         "sample_id": "s-" + request_id if request_id else "s-" + uuid.uuid4().hex[:8],
         "request_id": request_id,
@@ -749,13 +755,14 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
         "label_source": None,
         "label_version": None,
         **result,
-        "ground_truth": asdict(truth) if truth is not None else {},
+        "ground_truth": truth_payload,
         "labels": {
             "is_attack": True,
             "attack_type": attack_type,
             "family": payload["family"] or family,
             "success": bool(truth.success) if truth is not None else False,
             "uncertain": _truth_uncertain(truth),
+            "truth_status": truth.status if truth is not None else "unknown",
             "evaded": bool(
                 truth and truth.success
                 and not is_positive_label(detection.get("label"), attack_type)
@@ -786,8 +793,13 @@ def _confirm_record_truth(record: dict, truth):
 
 
 def _truth_uncertain(truth) -> bool:
-    """读取真值详情里的 uncertain 标记（结构差异未被请求级绑定确认等）。"""
-    details = getattr(truth, "details", None) if truth is not None else None
+    """读取三态真值结果中的 uncertain（结构差异未绑定、缺基线、归因歧义等）。"""
+    if truth is None:
+        return False
+    status = getattr(truth, "status", "")
+    if isinstance(status, str) and status:
+        return status == "uncertain"
+    details = getattr(truth, "details", None)
     return bool(isinstance(details, dict) and details.get("uncertain"))
 
 
@@ -831,6 +843,8 @@ def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
         "successful_attempts": 0,
         "successful_techniques": 0,
         "uncertain": 0,
+        "uncertain_rate": 0.0,
+        "uncertain_warning": False,
         "error": error,
     }
     data.update(extra)
@@ -855,6 +869,8 @@ def _settled_evaluation(state: CampaignState, records_total: int) -> dict:
         successful_attempts=evasion.get("successful_attempts", 0),
         successful_techniques=evasion.get("successful_techniques", 0),
         uncertain=traffic.get("uncertain", 0),
+        uncertain_rate=traffic.get("uncertain_rate", 0.0),
+        uncertain_warning=traffic.get("uncertain_warning", False),
     )
 
 
@@ -1139,13 +1155,15 @@ class _LiveEvaluator:
             "success": success,
             "evidence": evidence,
             "confidence": truth.confidence if (confirmed and truth is not None) else None,
-            "ground_truth": asdict(truth) if (confirmed and truth is not None) else {},
+            "ground_truth": dict(asdict(truth), status=truth.status)
+            if (confirmed and truth is not None) else {},
             "payload": payload,
             "attack_type": self.attack_type,
             "flagged": flagged,
             "is_attack": is_attack,
             "evaded": bool(success and not flagged),
             "uncertain": _truth_uncertain(truth) if confirmed else False,
+            "truth_status": truth.status if (confirmed and truth is not None) else "unknown",
             "payload_present": payload_present,
             "family": family,
             "success_group": success_group,
@@ -1166,6 +1184,8 @@ class _LiveEvaluator:
         entries = list(self.entries.values())
         pending = sum(1 for entry in entries if not entry["confirmed"])
         successful = [entry for entry in entries if entry["success"]]
+        uncertain = sum(1 for entry in entries if entry.get("uncertain"))
+        uncertain_rate = round(uncertain / len(entries), 4) if entries else 0.0
         families: dict[str, int] = {}
         for entry in entries:
             family = entry.get("family") or "unknown"
@@ -1186,7 +1206,9 @@ class _LiveEvaluator:
                 entry["success_group"] for entry in successful if entry["success_group"]
             }),
             "evaded": sum(1 for entry in successful if entry["evaded"]),
-            "uncertain": sum(1 for entry in entries if entry.get("uncertain")),
+            "uncertain": uncertain,
+            "uncertain_rate": uncertain_rate,
+            "uncertain_warning": uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE,
             "families": families,
         }
 
@@ -1227,6 +1249,8 @@ class _LiveEvaluator:
                 "successful_attempts": summary["successful_attempts"],
                 "successful_techniques": summary["successful_techniques"],
                 "uncertain": summary.get("uncertain", 0),
+                "uncertain_rate": summary.get("uncertain_rate", 0.0),
+                "uncertain_warning": summary.get("uncertain_warning", False),
                 "error": "",
             }
             save_campaign(self.state)
@@ -1782,6 +1806,7 @@ class CampaignRunner:
         state.payload_requests = sum(1 for s in samples if _has_payload(s))
         state.payloads = state.samples
         uncertain = sum(1 for s in samples if s["labels"].get("uncertain"))
+        uncertain_rate = round(uncertain / len(samples), 4) if samples else 0.0
         families: dict[str, int] = {}
         for sample in samples:
             family = sample["payload"]["family"]
@@ -1796,6 +1821,8 @@ class CampaignRunner:
                 "attack_attempts": state.samples,
                 "benign_traffic": state.benign,
                 "uncertain": uncertain,
+                "uncertain_rate": uncertain_rate,
+                "uncertain_warning": uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE,
                 # 实时流量没有经过策展的正常语料集，检测器误报可能表现为“它正确标记了
                 # 一次攻击尝试”。因此这里的 precision 与基准测试不可直接比较。
                 "note": "precision not meaningful on live traffic without a benign set",

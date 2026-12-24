@@ -493,11 +493,15 @@ function renderTraffic(detail) {
   text("traceTrafficStatus", "");
   const evidence = (detail.success_evidence || []).map(key => evidenceNames[key] || key);
   const response = detail.response;
+  // 三态真值状态：success / fail / uncertain；旧归档没有 status 时不显示。
+  const truthStatusLabels = { success: "成功", fail: "失败", uncertain: "不确定" };
+  const truthStatus = detail.ground_truth?.status;
   // 基础元信息始终展示；耗时与响应体长度只有响应存在且为有限数字时才追加。
   const meta = [
     ...pair("成功标志", success ? "攻击成功（服务端真值确认）" : "未确认成功"),
     ...pair("成功依据", evidence.length ? evidence.join("、") : "—"),
     ...pair("置信度", detail.success_confidence || "—"),
+    ...(truthStatusLabels[truthStatus] ? pair("真值状态", truthStatusLabels[truthStatus]) : []),
     ...pair("请求", [detail.request?.method, detail.request?.url || detail.request?.path].filter(Boolean).join(" ") || "—"),
     ...pair("响应状态", response ? "HTTP " + response.status : "无响应"),
   ];

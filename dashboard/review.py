@@ -90,6 +90,11 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
     outcome = "not_observed" if action == "blocked" else "unknown"
     if action == "forwarded" and documented and sample.get("server_outcome") in ("success", "failure"):
         outcome = sample["server_outcome"]
+    truth_status = (
+        truth.get("status")
+        if truth.get("status") in ("success", "fail", "uncertain")
+        else None
+    )
 
     method = request.get("method")
     payload = _object(sample.get("payload"))
@@ -129,6 +134,7 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
         # 仅转发成功时才展示后端状态码（被拦截时展示无意义）。
         "status": status if action == "forwarded" else None,
         "server_outcome": outcome,
+        "truth_status": truth_status,
         # 被网关拦截时请求未到达后端，证据一律为空。
         "evidence": evidence if action != "blocked" else [],
         "has_evidence": action != "blocked" and (bool(evidence) or documented),

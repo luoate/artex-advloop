@@ -89,3 +89,47 @@ def test_single_digit_hour_lines_are_parsed():
     grouped = group_by_request(parse_general_log(log.splitlines()))
     kept = data_statements(grouped["r-94ed"])
     assert [stmt.sql for stmt in kept] == ["SELECT * FROM users WHERE id=('1') LIMIT 0,1"]
+
+
+# 真实 bWAPP MariaDB general log 中的 Prepared Statement 片段（261218 12:56:02）：
+# Prepare 记录带 ? 占位符的模板，Execute 记录服务端代入实际参数后的语句。
+PREPARED_LOG = """\
+261218 12:56:02\t  1917 Connect\tbwapp@172.27.0.3 on bWAPP using TCP/IP
+\t  1917 Query\tSET @gt_req='r-prep'
+\t  1917 Query\tselect * from movies
+\t  1917 Prepare\tSELECT title, release_year, genre, main_character, imdb FROM movies WHERE id =?
+\t  1917 Execute\tSELECT title, release_year, genre, main_character, imdb FROM movies WHERE id ='2-1'
+\t  1917 Close stmt\t
+\t  1917 Quit\t
+"""
+
+
+def test_prepared_statement_prepare_and_close_are_filtered():
+    """Prepare/Close stmt 是协议准备命令，data_statements 只应保留 Query 与 Execute。"""
+    grouped = group_by_request(parse_general_log(PREPARED_LOG.splitlines()))
+    kept = data_statements(grouped["r-prep"])
+    assert [stmt.command for stmt in kept] == ["Query", "Execute"]
+    assert kept[1].sql.endswith("WHERE id ='2-1'")
+    assert all(stmt.command != "Prepare" for stmt in kept)
+
+
+def test_prepared_statement_execute_shape_does_not_false_positive():
+    """真实 Execute 行代入的字面量归一化后与正常基线一致，不能误报为注入。"""
+    from groundtruth.collector import analyze
+    from groundtruth.query_diff import normalize_sql
+
+    grouped = group_by_request(parse_general_log(PREPARED_LOG.splitlines()))
+    statements = data_statements(grouped["r-prep"])
+    normal_sql = "SELECT title, release_year, genre, main_character, imdb FROM movies WHERE id ='1'"
+    attack_sql = statements[1].sql
+    assert normalize_sql(normal_sql) == normalize_sql(attack_sql)
+
+    baseline = ["select * from movies", normal_sql]
+    truth = analyze(
+        request_id="r-prep",
+        statements=statements,
+        baseline_sql=baseline,
+    )
+    assert truth.success is False
+    assert truth.evidence == []
+    assert truth.status == "fail"

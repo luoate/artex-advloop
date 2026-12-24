@@ -145,6 +145,8 @@ flowchart LR
 
 SQL 规范化会展开 MySQL 可执行注释（`/*!...*/`）、区分 `ORDER BY` 列名与数字索引、折叠可变长度 `IN (...)` 列表；数字上下文算术/位运算表达式单独判定；`side_effect` 要求写语句本身与候选结构匹配。多参数拼接、二阶注入和应用层变换暂保留为 `uncertain`，并在实时/结算统计中计数。
 
+真值结果提供三态字段 `status`：`success`（结构证据保留且候选强绑定）、`fail`（无结构差异或候选只是普通值/纯字面量）、`uncertain`（结构差异被请求级绑定拒绝、缺基线、归因歧义等）。`uncertain` 占比作为真值系统健康度指标记录在 `traffic.uncertain_rate`，超过 2% 时置 `uncertain_warning` 并应抽查样本。Prepared Statement 已用真实 MariaDB `Prepare`/`Execute` 日志验证：`Prepare`/`Close stmt` 作为协议命令过滤，`Execute` 文本按实际字面量正常归一化，暂不引入 MySQL 方言 AST 解析器。
+
 **成功样本如何回流。** 以下是对已采集记录的离线处理。归入训练或冻结评估集的规则见第 5 节。
 
 | 已核验的记录 | 数据用途 |

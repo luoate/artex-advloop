@@ -1438,6 +1438,16 @@ function historyRowElement(c, now) {
   const evalTitle = [];
   if (Number.isFinite(successAttempts)) evalTitle.push(`成功请求 ${count(successAttempts)} 条`);
   if (Number.isFinite(successTechniques)) evalTitle.push(`去重后 ${count(successTechniques)} 组（入口 × 技术族）`);
+  const trafficMetrics = metrics.traffic || {};
+  const uncertainCount = Number.isFinite(evaluation.uncertain)
+    ? evaluation.uncertain : trafficMetrics.uncertain;
+  const uncertainRate = Number.isFinite(evaluation.uncertain_rate)
+    ? evaluation.uncertain_rate : trafficMetrics.uncertain_rate;
+  if (Number.isFinite(uncertainCount) && uncertainCount > 0) {
+    const rateText = Number.isFinite(uncertainRate) ? `（${(uncertainRate * 100).toFixed(1)}%）` : "";
+    const warnText = evaluation.uncertain_warning || trafficMetrics.uncertain_warning ? "，超过健康阈值" : "";
+    evalTitle.push(`判定不确定 ${count(uncertainCount)} 条${rateText}${warnText}`);
+  }
   if (liveEval) {
     evalTitle.push(`实时评估更新于 ${beijingTime(evaluation.updated_at) || "—"}`);
     if (Number.isFinite(evaluation.records_pending) && evaluation.records_pending > 0) {

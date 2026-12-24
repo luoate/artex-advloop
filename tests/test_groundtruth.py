@@ -302,9 +302,15 @@ def test_analyze_records_success_basis_and_baseline_status():
     assert with_baseline.details["statement_executed"] is None
     assert with_baseline.details["syntax_error"] is None
     assert with_baseline.details["execution_verified"] is False
+    assert with_baseline.status == "success"
 
     no_baseline = analyze(request_id="r-2", statements=[statement], baseline_sql=None)
     assert no_baseline.details["baseline_status"] == "no_baseline"
+    assert no_baseline.status == "uncertain"
+    assert analyze(
+        request_id="r-3", statements=[statement],
+        baseline_sql=["SELECT * FROM users WHERE id = 1 UNION SELECT 2"],
+    ).status == "fail"
 
 
 def test_rejected_structural_diff_is_marked_uncertain():
@@ -328,6 +334,7 @@ def test_rejected_structural_diff_is_marked_uncertain():
     assert truth.details["uncertain"] is True
     assert truth.details["uncertain_reason"] == "no_structural_candidate"
     assert truth.details["rejected_evidence"] == ["query_struct_diff"]
+    assert truth.status == "uncertain"
 
 
 def test_executable_comment_is_expanded_for_structure_and_matching():

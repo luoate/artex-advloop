@@ -202,6 +202,11 @@ def sample_summary(sample: dict, known_paths: set[str]) -> dict:
         },
         "ground_truth": {
             "success": truth.get("success") if type(truth.get("success")) is bool else None,
+            "status": (
+                truth.get("status")
+                if truth.get("status") in ("success", "fail", "uncertain")
+                else None
+            ),
             "evidence": [item for item in EVIDENCE if item in evidence] if isinstance(evidence, list) else [],
             "attack_type": _identifier(truth.get("attack_type")) or attack_type,
         },

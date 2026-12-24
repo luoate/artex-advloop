@@ -105,6 +105,20 @@ class GroundTruth:
     details: dict = field(default_factory=dict)
     sql_charset: str = ""
 
+    @property
+    def status(self) -> str:
+        """三态真值结果：success / fail / uncertain。
+
+        success 仅在保留结构化证据且通过请求级绑定时成立；缺基线、结构差异被
+        请求级绑定拒绝、远端归因歧义等保留为 uncertain；其余无证据情况为 fail。
+        """
+        if self.success:
+            return "success"
+        details = self.details if isinstance(self.details, dict) else {}
+        if details.get("uncertain") or details.get("baseline_status") == "no_baseline":
+            return "uncertain"
+        return "fail"
+
 
 class GroundTruthProvider(Protocol):
     """真值提供者的协议接口，供网关/评测循环以多态方式调用。"""

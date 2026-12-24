@@ -162,7 +162,10 @@ def test_plain_payload_with_struct_diff_is_not_counted_as_success(tmp_path, monk
     assert sample["ground_truth"]["details"]["uncertain"] is True
     assert sample["ground_truth"]["details"]["rejected_evidence"] == ["query_struct_diff"]
     assert sample["labels"]["uncertain"] is True
+    assert sample["labels"]["truth_status"] == "uncertain"
+    assert sample["ground_truth"]["status"] == "uncertain"
     assert state.metrics["traffic"]["uncertain"] == 1
+    assert state.metrics["traffic"]["uncertain_rate"] == 1.0
     assert "payload_candidates" not in sample
 
 
@@ -267,8 +270,11 @@ def test_live_summary_counts_uncertain_samples(tmp_path, monkeypatch):
     summary = live.run_once()
 
     assert summary["uncertain"] == 1
+    assert summary["uncertain_rate"] == 1.0
     cached = automation.load_live_verdicts("c-live-uncertain")["r-live-plain"]
     assert cached["uncertain"] is True
+    assert cached["truth_status"] == "uncertain"
+    assert cached["ground_truth"]["status"] == "uncertain"
     assert cached["ground_truth"]["details"]["uncertain"] is True
 
 
