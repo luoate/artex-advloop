@@ -1660,8 +1660,9 @@ def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
         "verdict_confirmed": confirmed,
     }
     verdict_payload = verdict.get("payload")
-    if isinstance(verdict_payload, dict):
+    if isinstance(verdict_payload, dict) and (verdict_payload.get("raw") or verdict_payload.get("decoded")):
         # 实时评估已按真值确认唯一 payload；用它覆盖网关记录上的暂定观察值。
+        # 判定缓存里 payload 为空时保留网关已观测到的值（例如被拦截请求没有真值）。
         merged["payload"] = {
             "raw": verdict_payload.get("raw") or "",
             "decoded": verdict_payload.get("decoded") or "",
@@ -1669,6 +1670,7 @@ def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
             "parameter": verdict_payload.get("param") or "",
             "family": verdict_payload.get("family") or row.get("payload", {}).get("family", ""),
         }
+        merged["payload_present"] = True
     return merged
 
 

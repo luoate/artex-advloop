@@ -218,7 +218,8 @@ def test_live_review_integrates_live_verdict_cache(archive, monkeypatch, tmp_pat
          "blocked": False, "response": {"status": 200}},
         {"request_id": "r-blocked", "campaign_id": "c-a", "timestamp": "2026-12-14T07:37:54+00:00",
          "method": "GET", "url": "http://gw/?id=2", "path": "/", "query": {"id": ["2' OR 1=1--"]},
-         "headers": {}, "detection": {"label": "sqli", "score": 1.0},
+         "headers": {}, "detection": {"label": "sqli", "score": 1.0,
+                                      "evidence": {"id": {"location": "query"}}},
          "blocked": True},
     ]
     record_path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
@@ -226,11 +227,14 @@ def test_live_review_integrates_live_verdict_cache(archive, monkeypatch, tmp_pat
     verdicts_path.parent.mkdir(parents=True)
     verdicts_path.write_text("".join(json.dumps(row) + "\n" for row in [
         {"request_id": "r-hit", "confirmed": True, "success": True,
-         "evidence": ["query_struct_diff"], "blocked": False},
+         "evidence": ["query_struct_diff"], "blocked": False,
+         "payload": {"raw": "1' OR 1=1--", "decoded": "1' OR 1=1--",
+                     "location": "query", "param": "id", "family": "boolean"}},
         {"request_id": "r-page", "confirmed": False, "success": False,
          "evidence": [], "blocked": False},
         {"request_id": "r-blocked", "confirmed": True, "success": False,
-         "evidence": [], "blocked": True},
+         "evidence": [], "blocked": True,
+         "payload": {"raw": "", "decoded": "", "location": "", "param": "", "family": ""}},
     ]), encoding="utf-8")
     campaign = {"campaign_id": "c-a", "stage": "running", "record_byte_offset": 0,
                 "evaluation": {"state": "live", "records_pending": 1, "successful_attempts": 1}}
@@ -246,10 +250,18 @@ def test_live_review_integrates_live_verdict_cache(archive, monkeypatch, tmp_pat
     assert by_id["r-hit"]["evidence"] == ["query_struct_diff"]
     assert by_id["r-hit"]["has_evidence"] is True
     assert by_id["r-hit"]["verdict_confirmed"] is True
+    assert by_id["r-hit"]["payload"]["raw"] == "1' OR 1=1--"
+    assert by_id["r-hit"]["payload"]["parameter"] == "id"
+    assert by_id["r-hit"]["payload_present"] is True
     assert by_id["r-page"]["server_outcome"] == "unknown"
     assert by_id["r-page"]["verdict_confirmed"] is False
     assert by_id["r-blocked"]["server_outcome"] == "not_observed"
     assert by_id["r-blocked"]["verdict_confirmed"] is True
+    assert by_id["r-blocked"]["payload"]["raw"] == "2' OR 1=1--"
+    assert by_id["r-blocked"]["payload_present"] is True
+    payload_only = client.get("/api/campaigns/c-a/live-review",
+                              params={"limit": 10, "payload_only": 1}).json()
+    assert [row["request_id"] for row in payload_only["items"]] == ["r-hit", "r-blocked"]
 
 
 def test_live_review_hides_benign_header_candidates_but_keeps_positive_headers(archive, monkeypatch, tmp_path):

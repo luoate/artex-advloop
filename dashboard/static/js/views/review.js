@@ -601,7 +601,7 @@ function renderDetail(row) {
       detailRows.push(el("dt", "解码后 Payload"), decodedValue);
     }
   } else {
-    detailRows.push(...pair("实际 Payload", "归档未记录（旧数据或正常流量）"));
+    detailRows.push(...pair("实际 Payload", "归档未记录"));
   }
   $("traceDetails").replaceChildren(...detailRows);
   // 证据说明带优先级：网关阻断 > 真值成功 > 历史证据列表 > 仅证据引用 > 无证据。
