@@ -349,11 +349,19 @@
 .campaign-dialog-head h2 { margin: 0; font: 700 22px/1.2 var(--display); color: #0e2b57; }
 .campaign-dialog-head p { margin: 5px 0 0; color: var(--muted); font-size: 12.5px; }
 .campaign-dialog-head button { min-width: 32px; padding: 2px; font-size: 19px; line-height: 1.2; }
-/* 表单两列网格：label 自身改为 grid 以让控件位于文字下方；测试目标跨两列。 */
-.campaign-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+/* 表单六轨网格：默认两列（来源/靶场、攻击/运行方式、超时/提示）；分级靶场时首行
+   变为三列（来源/靶场/安全等级），测试目标跨整行。 */
+.campaign-form-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 13px; }
 .campaign-form-grid label { display: grid; gap: 5px; margin: 0; }
 .campaign-form-grid #runDvwaLevelField[hidden] { display: none; }
 .campaign-form-grid label[hidden] { display: none; }
+#runSourceField { grid-column: span 2; }
+#runLabField, #runRemoteLabField { grid-column: span 4; }
+.campaign-form-grid.has-level #runLabField { grid-column: span 2; }
+#runDvwaLevelField { grid-column: span 2; }
+#runAttackTypeField, #runRemoteSearchField { grid-column: span 3; }
+#runModeField, #runTimeoutField { grid-column: span 3; }
+.campaign-target-note { grid-column: span 3; }
 .campaign-form-grid .campaign-goal { grid-column: 1 / -1; }
 .campaign-goal small { color: var(--muted); font-size: 11px; font-weight: 400; line-height: 1.5; }
 /* 靶场提示块：与相邻控件底部对齐，浅底小字，允许 URL 换行。 */
@@ -407,7 +415,7 @@
   .token-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .campaign-dialog { padding: 17px; }
   .campaign-form-grid { grid-template-columns: minmax(0, 1fr); }
-  .campaign-form-grid .campaign-goal { grid-column: auto; }
+  #campaignDialog .campaign-form-grid > * { grid-column: 1 / -1; }
   .history-tools { flex-wrap: wrap; justify-content: flex-end; }
   .history-pager { justify-content: center; flex-wrap: wrap; }
   .llm-profile-toolbar { grid-template-columns: minmax(0, 1fr) auto; }

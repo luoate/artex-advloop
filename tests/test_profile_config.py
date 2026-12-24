@@ -176,3 +176,23 @@ def test_frontend_reads_api_metadata_instead_of_sqli_fallbacks():
     assert "runDvwaLevel" in overview and "security_levels" in overview
     assert ">sqli<" not in html
     assert 'placeholder="sqli,xss"' not in html
+
+
+def test_new_experiment_bidirectional_lab_attack_type_and_history_column():
+    overview = (ROOT / "dashboard/static/js/views/overview.js").read_text(encoding="utf-8")
+    html = (ROOT / "dashboard/static/index.html").read_text(encoding="utf-8")
+    # 新建实验：靶场与攻击类型双向联动，均按元数据分组并自动收敛到兼容选项。
+    assert "runnableLocalLabs" in overview and "orderedAttackTypeIds" in overview
+    assert "syncRunLabOptions(state, attackType" in overview
+    assert "preferLab" in overview and "其他靶场" in overview and "其他攻击类型" in overview
+    assert 'renderRunControls(stateData(), "lab")' in overview
+    assert 'renderRunControls(stateData(), "attack")' in overview
+    assert overview.count('$("runLab").addEventListener("change"') == 1
+    # 重建下拉选项前必须先保存原选择，避免 replaceChildren 后 select.value 被重置为第一项。
+    for function in ("syncRunLabOptions", "syncRunAttackTypeOptions"):
+        body = overview.split(f"function {function}(", 1)[1].split("\n}", 1)[0]
+        assert body.index("const previous = select.value;") < body.index("select.replaceChildren(fragment);"), function
+    # 历史实验表格：增加攻击类型列，单元格复用统一展示名映射。
+    assert '<th scope="col">攻击类型</th>' in html
+    assert 'colspan="13"' in html
+    assert 'history-attack-type' in overview and 'attackTypeLabel(c)' in overview

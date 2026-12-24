@@ -1333,6 +1333,7 @@ function historySourceKey(state) {
 function historyRowKey(c) {
   return JSON.stringify([c.campaign_id, c.stage, c.records_captured, c.payload_requests,
     c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
+    campaignAttackType(c), attackTypeLabel(c),
     ((c.config || {}).llm || {}).model || "",
     ((c.config || {}).gateway || {}).detector || "",
     ((c.config || {}).gateway || {}).model_name || "",
@@ -1388,6 +1389,10 @@ function historyRowElement(c, now) {
   const labIdText = config.lab_id || c.lab_id || lab;
   const levelText = campaignLabIdentity(c).level;
   labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
+  // 攻击类型列：展示类型中文名，悬浮提示保留原始攻击类型 ID。
+  const attackTypeId = campaignAttackType(c);
+  const attackCell = el("td", attackTypeLabel(c), "history-attack-type");
+  if (attackTypeId) attackCell.title = attackTypeId;
   // 检测网关列：展示启动时快照的检测器、模式与阈值；完整 URL/模型信息放在悬浮提示中。
   const detectorName = detectorLabel(gateway);
   const gatewayMode = gateway.mode || "";
@@ -1470,7 +1475,7 @@ function historyRowElement(c, now) {
   actionCell.append(deleteButton);
   tr.dataset.historyRow = c.campaign_id;
   tr.dataset.historyRowKey = historyRowKey(c);
-  tr.append(title, labCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
+  tr.append(title, labCell, attackCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
     requestCell, successCell, llmCell, el("td", file),
     el("td", beijingTime(c.started_at) || "—"), elapsedCell, actionCell);
   return tr;
@@ -1516,7 +1521,7 @@ function renderHistory() {
   $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="12" class="empty loading-row">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="13" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -1535,7 +1540,7 @@ function renderHistory() {
     return;
   }
   if (!historyRows.length) {
-    body.innerHTML = '<tr><td colspan="12" class="empty">暂无记录</td></tr>';
+    body.innerHTML = '<tr><td colspan="13" class="empty">暂无记录</td></tr>';
     return;
   }
   // 增量更新：未变化的行保留原 DOM，仅替换数据发生变化的行。
@@ -1642,78 +1647,163 @@ let remoteOptionsSignature = "";
 let runLevelSignature = "";
 
 /**
- * 同步“启动实验”弹窗中的本地靶场下拉选项（#runLab）。
- * 只列出已集成、可运行（catalog_status === "integrated" && can_run），
+ * 返回当前可选的本地靶场列表。
+ * 只包含已集成、可运行（catalog_status === "integrated" && can_run），
  * 且在当前目标配置 profiles 中存在（若 profiles 非空）的靶场。
- * 使用签名（lab_id:name 列表）避免重复重建下拉框；重建时尽量保留用户原本选中的靶场，
- * 若原选中项已不存在则默认选第一个。
  * @param {object} state 全局状态。
- * @returns {void}
+ * @returns {Array<object>} 本地靶场目录项列表。
  */
-function syncRunLabOptions(state) {
-  const select = $("runLab");
+function runnableLocalLabs(state) {
   const profiles = new Set(Object.keys(state.targets?.profiles || {}));
-  const labs = (state.lab_catalog || []).filter((lab) =>
+  return (state.lab_catalog || []).filter((lab) =>
     lab.catalog_status === "integrated" && lab.can_run && (!profiles.size || profiles.has(lab.lab_id))
   );
+}
+
+/**
+ * 按攻击类型注册表顺序排列给定攻击类型 ID，未知 ID 追加在末尾。
+ * @param {object} state 全局状态。
+ * @param {string[]} ids 待排序的攻击类型 ID。
+ * @returns {string[]} 去重后的有序 ID 列表。
+ */
+function orderedAttackTypeIds(state, ids) {
+  const unique = [...new Set((ids || []).filter((id) => typeof id === "string" && id))];
+  const present = new Set(unique);
+  const ordered = (state.attack_types || [])
+    .map((item) => item.id)
+    .filter((id) => present.has(id));
+  const seen = new Set(ordered);
+  return [...ordered, ...unique.filter((id) => !seen.has(id))];
+}
+
+/**
+ * 返回攻击类型的展示名。
+ * @param {object} state 全局状态。
+ * @param {string} id 攻击类型 ID。
+ * @returns {string} 展示名；未知类型返回原 ID。
+ */
+function attackTypeName(state, id) {
+  const known = (state.attack_types || []).find((item) => item.id === id);
+  return known?.display_name || id;
+}
+
+/**
+ * 同步“启动实验”弹窗中的本地靶场下拉选项（#runLab）。
+ * 选项按所选攻击类型分组：支持该类型的靶场在前，其他靶场在后；两者都保留，
+ * 便于从靶场反选攻击类型。若当前选中靶场不支持所选攻击类型，则自动切换到
+ * 第一个支持的靶场；攻击类型为空时保持全部靶场可选。使用签名避免重复重建。
+ * @param {object} state 全局状态。
+ * @param {string} [attackType=""] 当前所选攻击类型 id。
+ * @returns {string} 当前选中的靶场 id。
+ */
+function syncRunLabOptions(state, attackType = "") {
+  const select = $("runLab");
+  const labs = runnableLocalLabs(state);
   if (!labs.length) {
     // 无可选靶场时清空下拉框（仅当之前有选项时才操作 DOM）
     if (runLabSignature !== "") {
       runLabSignature = "";
       select.replaceChildren();
     }
-    return;
+    return "";
   }
-  const signature = labs.map((lab) => `${lab.lab_id}:${lab.name}`).join("|");
-  if (signature === runLabSignature) return;
-  runLabSignature = signature;
+  const typeId = typeof attackType === "string" ? attackType : "";
+  const matching = typeId
+    ? labs.filter((lab) => Array.isArray(lab.attack_types) && lab.attack_types.includes(typeId))
+    : labs;
+  const allowed = matching.length ? matching : labs;
+  const matchingIds = new Set(matching.map((lab) => lab.lab_id));
+  const others = labs.filter((lab) => !matchingIds.has(lab.lab_id));
+  const groups = typeId && matching.length && others.length
+    ? [
+      { label: `支持 ${attackTypeName(state, typeId)}`, labs: matching },
+      { label: "其他靶场", labs: others },
+    ]
+    : [{ label: "", labs }];
+  const signature = groups.map((group) =>
+    `${group.label}:${group.labs.map((lab) => `${lab.lab_id}:${lab.name}`).join(",")}`).join("|");
   const previous = select.value;
-  select.replaceChildren(...labs.map((lab) => {
-    const option = document.createElement("option");
-    option.value = lab.lab_id;
-    option.textContent = lab.name;
-    return option;
-  }));
-  if (labs.some((lab) => lab.lab_id === previous)) select.value = previous;
-  else select.value = labs[0].lab_id;
+  if (signature !== runLabSignature) {
+    runLabSignature = signature;
+    const fragment = document.createDocumentFragment();
+    for (const group of groups) {
+      const target = group.label ? document.createElement("optgroup") : fragment;
+      if (group.label) target.label = group.label;
+      for (const lab of group.labs) {
+        const option = document.createElement("option");
+        option.value = lab.lab_id;
+        option.textContent = lab.name;
+        target.appendChild(option);
+      }
+      if (group.label) fragment.appendChild(target);
+    }
+    select.replaceChildren(fragment);
+  }
+  if (!allowed.some((lab) => lab.lab_id === previous)) select.value = allowed[0].lab_id;
+  else select.value = previous;
+  return select.value;
 }
 
 /**
  * 同步“启动实验”弹窗中的攻击类型下拉选项（#runAttackType）。
- * 选项来自所选本地靶场的 lab.attack_types 或远程能力声明的 attack_types，中文名取自
- * state.attack_types 元数据。使用签名避免重复重建，重建时尽量保留用户原选择，
- * 否则回退到该靶场第一个支持的类型；无可用类型时返回空串。
+ * 选项来自本地可运行靶场的并集或远程能力声明的 attack_types，中文名取自
+ * state.attack_types 元数据。本地靶场场景按所选靶场分组：该靶场支持的类型在前，
+ * 其他攻击类型在后；两者都保留，便于从攻击类型反选靶场。preferLab 为真时若原选择
+ * 不在当前靶场支持列表内，则切换到该靶场第一个支持的类型；无可用类型时返回空串。
  * @param {object} state 全局状态。
  * @param {string} labId 当前所选本地靶场 id（远程时为空串）。
  * @param {boolean} isRemote 是否选择远程靶场来源。
+ * @param {object} [options={}] 选项；preferLab=true 时优先保留/选择当前靶场支持的类型。
  * @returns {string} 当前选中的攻击类型 id。
  */
-function syncRunAttackTypeOptions(state, labId, isRemote) {
+function syncRunAttackTypeOptions(state, labId, isRemote, options = {}) {
   const select = $("runAttackType");
   if (!select) return "";
-  const lab = (state.lab_catalog || []).find((item) => item.lab_id === labId);
+  const preferLab = Boolean(options.preferLab);
   const remoteCap = remoteLabs.attackTypes?.length
     ? remoteLabs.attackTypes
     : (state.remote_labs?.attack_types || []);
-  const supported = [...new Set(isRemote
+  const localLabs = isRemote ? [] : runnableLocalLabs(state);
+  const lab = localLabs.find((item) => item.lab_id === labId)
+    || (state.lab_catalog || []).find((item) => item.lab_id === labId);
+  const union = orderedAttackTypeIds(state, isRemote
     ? (Array.isArray(remoteCap) ? remoteCap : [])
-    : (Array.isArray(lab?.attack_types) ? lab.attack_types : []))];
-  const labels = new Map((state.attack_types || []).map((item) => [item.id, item.display_name || item.id]));
-  const signature = supported.map((id) => `${id}:${labels.get(id) || id}`).join("|");
+    : localLabs.flatMap((item) => Array.isArray(item.attack_types) ? item.attack_types : []));
+  const labTypes = !isRemote && lab
+    ? orderedAttackTypeIds(state, (Array.isArray(lab.attack_types) ? lab.attack_types : [])
+      .filter((id) => union.includes(id)))
+    : [];
+  const other = union.filter((id) => !labTypes.includes(id));
+  const groups = isRemote || !labTypes.length || !other.length
+    ? [{ label: "", ids: union }]
+    : [
+      { label: `支持 ${lab?.name || labId}`, ids: labTypes },
+      { label: "其他攻击类型", ids: other },
+    ];
+  const signature = JSON.stringify(groups);
+  const previous = select.value;
   if (signature !== runAttackTypeSignature) {
     runAttackTypeSignature = signature;
-    const previous = select.value;
-    select.replaceChildren(...supported.map((id) => {
-      const option = document.createElement("option");
-      option.value = id;
-      option.textContent = labels.get(id) || id;
-      return option;
-    }));
-    if (supported.includes(previous)) select.value = previous;
-    else if (supported.length) select.value = supported[0];
+    const fragment = document.createDocumentFragment();
+    for (const group of groups) {
+      const target = group.label ? document.createElement("optgroup") : fragment;
+      if (group.label) target.label = group.label;
+      for (const id of group.ids) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = attackTypeName(state, id);
+        target.appendChild(option);
+      }
+      if (group.label) fragment.appendChild(target);
+    }
+    select.replaceChildren(fragment);
   }
-  if (!supported.length) return "";
-  if (!supported.includes(select.value)) select.value = supported[0];
+  if (!union.length) return "";
+  let chosen = previous;
+  if (!union.includes(chosen) || (preferLab && labTypes.length && !labTypes.includes(chosen))) {
+    chosen = preferLab && labTypes.length ? labTypes[0] : (labTypes[0] || union[0]);
+  }
+  select.value = chosen;
   return select.value;
 }
 
@@ -1849,17 +1939,30 @@ async function loadRemoteLabs() {
  * @param {object} state 全局状态。
  * @returns {void}
  */
-function renderRunControls(state) {
+function renderRunControls(state, changed = "") {
   const running = Boolean(state.running);
   const connected = Boolean((state.artex || {}).connected);
-  syncRunLabOptions(state);
   const isRemote = $("runSource").value === "remote";
   $("runLabField").hidden = isRemote;
   $("runRemoteLabField").hidden = !isRemote;
   $("runRemoteSearchField").hidden = !isRemote;
   const sortedRemote = isRemote ? syncRemoteLabOptions() : [];
-  const labId = isRemote ? "" : ($("runLab").value || "");
-  const attackType = syncRunAttackTypeOptions(state, labId, isRemote);
+  let labId = "";
+  let attackType = "";
+  if (isRemote) {
+    attackType = syncRunAttackTypeOptions(state, "", true);
+  } else if (changed === "lab") {
+    // 靶场优先：先按新靶场收敛攻击类型选项，再按攻击类型高亮/选择匹配靶场。
+    labId = $("runLab").value || "";
+    attackType = syncRunAttackTypeOptions(state, labId, false, { preferLab: true });
+    labId = syncRunLabOptions(state, attackType);
+    attackType = syncRunAttackTypeOptions(state, labId, false, { preferLab: true });
+  } else {
+    // 攻击类型优先：先按攻击类型把匹配靶场排到前面并自动切换，再同步类型选项分组。
+    const currentType = $("runAttackType").value || "";
+    labId = syncRunLabOptions(state, currentType);
+    attackType = syncRunAttackTypeOptions(state, labId, false);
+  }
   const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
   const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
   const localLab = isRemote
@@ -1899,6 +2002,7 @@ function renderRunControls(state) {
   // 仅本地清单声明了安全等级的靶场显示等级字段
   const hasLevels = levelOptions.length > 0;
   $("runDvwaLevelField").hidden = isRemote || !hasLevels;
+  $("campaignFormGrid")?.classList.toggle("has-level", !isRemote && hasLevels);
   const goalInput = $("runGoal");
   if (goalInput) {
     const attackMeta = (state.attack_types || []).find((item) => item.id === attackType);
@@ -2267,7 +2371,6 @@ export function init() {
     if (event.target === $("campaignDialog") && campaignBackdropPressed) $("campaignDialog").close();
     campaignBackdropPressed = false;
   });
-  $("runLab").addEventListener("change", () => renderRunControls(stateData()));
   $("overviewNodeDetailClose").addEventListener("click", clearOverviewNode);
   $("syncTokenUsage").addEventListener("click", syncTokenUsage);
   // 历史每页条数切换：更新 pageSize、回到第一页、清空加载去重键并强制重新拉取
@@ -2289,7 +2392,7 @@ export function init() {
   });
   $("runStart").addEventListener("click", startCampaign);
   $("runStop").addEventListener("click", stopCampaign);
-  $("runLab").addEventListener("change", () => renderRunControls(stateData()));
+  $("runLab").addEventListener("change", () => renderRunControls(stateData(), "lab"));
   $("runSource").addEventListener("change", () => {
     if ($("runSource").value === "remote") {
       if (!remoteLabs.loading) loadRemoteLabs();
@@ -2305,7 +2408,7 @@ export function init() {
   });
   $("runRemoteLab").addEventListener("change", () => renderRunControls(stateData()));
   $("runDvwaLevel").addEventListener("change", () => renderRunControls(stateData()));
-  $("runAttackType").addEventListener("change", () => renderRunControls(stateData()));
+  $("runAttackType").addEventListener("change", () => renderRunControls(stateData(), "attack"));
   // 历史表格事件委托：优先处理重试按钮，其次处理实验轮次链接点击
   $("historyBody").addEventListener("click", (event) => {
     if (event.target.closest("[data-history-retry]")) {

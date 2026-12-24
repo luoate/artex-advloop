@@ -174,13 +174,13 @@
         <div class="table-scroll">
           <table class="history" aria-label="历史实验">
             <thead><tr>
-              <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
+              <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">攻击类型</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
               <th scope="col" class="mono" title="网关录制的请求数 / 含 Payload 的请求数">请求 / 含 Payload</th>
               <th scope="col" class="mono" title="服务端真值确认成功的请求数（与请求复核“成功注入”口径一致，悬浮查看去重技术组数）">成功注入</th>
               <th scope="col" title="真实攻击模式使用的 LLM 模型">LLM</th>
               <th scope="col">归档文件</th><th scope="col">开始时间</th><th scope="col" title="实验结束前的耗时按当前时间实时刷新">耗时</th><th scope="col">操作</th>
             </tr></thead>
-            <tbody id="historyBody"><tr><td colspan="12" class="empty">暂无记录</td></tr></tbody>
+            <tbody id="historyBody"><tr><td colspan="13" class="empty">暂无记录</td></tr></tbody>
           </table>
         </div>
         <!-- 历史分页器：按钮通过 data-history-page 属性供脚本委托处理。 -->
@@ -202,10 +202,10 @@
         <!-- 右上角关闭按钮，同时也可通过 Esc 关闭原生对话框。 -->
         <button type="button" id="campaignDialogClose" aria-label="关闭">×</button>
       </div>
-      <!-- 表单两列网格：靶场来源/靶场、DVWA 难度、运行方式、超时时间、靶场提示与测试目标。 -->
-      <div class="campaign-form-grid">
+      <!-- 表单网格：首行靶场来源/靶场/安全等级（分级靶场），其后攻击类型/运行方式、超时/提示与跨列的测试目标。 -->
+      <div class="campaign-form-grid" id="campaignFormGrid">
         <!-- 靶场来源：本地 Docker 靶场，或读取 Vulfocus 123 管理服务的远程环境列表。 -->
-        <label for="runSource">靶场来源
+        <label for="runSource" id="runSourceField">靶场来源
           <select id="runSource">
             <option value="local">本地靶场</option>
             <option value="remote">远程靶场 · Vulfocus</option>
@@ -214,6 +214,10 @@
         <!-- 本地靶场选择：选项由 /api/state 靶场目录填充，改变选择时联动刷新等级与提示。 -->
         <label for="runLab" id="runLabField">靶场
           <select id="runLab"></select>
+        </label>
+        <!-- 安全等级选择：选项由所选靶场清单元数据填充，仅分级靶场显示。 -->
+        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>安全等级
+          <select id="runDvwaLevel"></select>
         </label>
         <!-- 远程环境选择：打开弹窗时从 /api/remote-labs 读取并填充。 -->
         <label for="runRemoteLab" id="runRemoteLabField" hidden>远程环境
@@ -226,19 +230,15 @@
         <label for="runRemoteSearch" id="runRemoteSearchField" hidden>筛选远程环境
           <input id="runRemoteSearch" type="search" autocomplete="off" placeholder="名称 / 编号 / 类别">
         </label>
-        <!-- 安全等级选择：选项由所选靶场清单元数据填充，仅分级靶场显示。 -->
-        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>安全等级
-          <select id="runDvwaLevel"></select>
-        </label>
         <!-- 运行方式：live 走真实 ARTEX 攻击链路，simulated 使用固定样本回放。 -->
-        <label for="runMode">运行方式
+        <label for="runMode" id="runModeField">运行方式
           <select id="runMode">
             <option value="live">真实攻击 · ARTEX 自主探索</option>
             <option value="simulated">固定样本 · 模拟回放</option>
           </select>
         </label>
         <!-- 最长运行时间（分钟）：任意整数，小于等于 0 表示不限时（一直运行）。 -->
-        <label for="runTimeout">最长运行时间（分钟，≤0 不限时）
+        <label for="runTimeout" id="runTimeoutField">最长运行时间（分钟，≤0 不限时）
           <input id="runTimeout" type="number" step="1" value="30" title="填 0 或负数表示一直运行">
         </label>
         <!-- 靶场配置提示（地址、说明等）由脚本更新，role=status 便于读屏播报变化。 -->
