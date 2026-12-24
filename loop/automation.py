@@ -33,7 +33,7 @@ from artex_adapter.capture import classify_family, extract_payloads
 from artex_adapter.client import ArtexClient, ArtexError
 from artex_adapter.replay import ReplayHarness
 from gateway.detector.rules_v0 import RulesDetector
-from gateway.normalize import normalize_request, record_candidate_dicts, record_normalized_request
+from gateway.normalize import normalize_request, record_normalized_request
 from groundtruth.attack_types import (
     get_attack_type,
     is_positive_label,
@@ -43,8 +43,11 @@ from groundtruth.collector import GroundTruth, GroundTruthProvider, decode_respo
 from groundtruth.criteria import (
     OPERATOR_PARAM_RE,
     PLAIN_VALUE_RE,
+    candidate_can_change_structure,
     confirm_truth,
     is_suspicious_sql,
+    looks_like_quote_probe,
+    matched_sql_candidates,
     payload_candidates_from_sample,
     record_plain_values,
     request_candidates,
@@ -533,15 +536,15 @@ def _suspicion_score(value: str, attack_type: str) -> int:
 
 
 def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dict:
-    """从实时网关记录中还原具体的注入字符串（payload 记录提取）。
+    """从网关记录中选出唯一一条已确认的 payload。
 
-    网关记录保留原始 query/form/header 参数值。这里重建检测器看到的同一组候选值
-    （normalize_request 的 candidates），并保留规则检测器评分最高的那个，使实时样本
-    能展示例如 ``1' OR 1=1`` 而不是空占位。
+    只保留一条确定的 payload，不再保存/展示候选列表：
+      - SQLi：必须真值确认成功，且候选与实际执行 SQL 形成结构匹配
+        （或操作符/堆叠/报错引号兜底），仅允许命中字面量/标识符的候选不算；
+        在匹配候选中按规则检测器评分选出唯一一条；没有匹配项时返回空载荷；
+      - 其他攻击类型：仅保留规则检测器明确判为当前攻击类型的候选，不再回退
+        到第一个普通字段（如 enews=login）。
 
-    参数：
-      record: 网关记录字典（含 query/headers/body_b64/detection 等）。
-      truth : 可选的真值对象；其 success 为真表示注入确认成功。
     返回：
       {
         "raw"      : 候选原始值,
@@ -549,18 +552,7 @@ def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dic
         "location" : 输入位置（query/body-form/body-json/header）,
         "param"    : 参数名,
         "family"   : 分类得到的技术家族
-      }；没有可用候选或候选值为空时返回全空占位（family 仍按检测 hits 推断）。
-    筛选与排序逻辑：
-      - 先无条件剔除 cookie 头候选（会话标识噪音）；
-      - flagged_request = 检测器判为当前攻击类型或真值成功。若未被标记/未成功，
-        进一步剔除所有 header 候选——只保留观察到的参数值供人工复核；
-        被检测器标记时 header（如 User-Agent）才参与展示；
-      - 若过滤后没有候选，返回 empty；
-      - 对每个候选单独构造 replace(normalized, candidates=[candidate]) 交给
-        RulesDetector 打分，排序键为 (是否判当前攻击类型 1/0, 分数四舍五入 4 位)；
-        取最优候选；
-      - 家族优先由 result.hits 经 classify_family 推断，hits 为空时回退
-        _guess_family(candidate.decoded)。
+      }；无确定 payload 或候选值为空时返回全空占位（family 仍按检测 hits 推断）。
     """
     kind = normalize_attack_type(attack_type)
     detection = record.get("detection") or {}
@@ -572,33 +564,51 @@ def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dic
         "family": classify_family(detection.get("hits") or [], kind),
     }
     normalized = record_normalized_request(record)
-    # cookie 头基本是会话状态噪音，不可能是我们关注的注入 payload。
-    candidates = [candidate for candidate in normalized.candidates
-                  if not (candidate.location == "header" and candidate.name == "cookie")]
-    success = bool(getattr(truth, "success", False))
-    flagged_request = is_positive_label(detection.get("label"), attack_type) or success
-    if not flagged_request:
-        # 未被检测器标记且未注入成功的请求：保留观察到的参数值供复核，
-        # 头部字段（User-Agent 等）只有在检测器标记该请求时才展示。
-        candidates = [candidate for candidate in candidates if candidate.location != "header"]
+    candidates = list(normalized.candidates)
     if not candidates:
         return empty
 
+    if kind == "sqli":
+        if truth is None or not getattr(truth, "success", False):
+            return empty
+        sqls = list(getattr(truth, "queries", None) or [])
+        if not sqls:
+            return empty
+        evidence = list(getattr(truth, "evidence", None) or [])
+        allow_quote_probe = "error_based" in evidence
+        matched = matched_sql_candidates(
+            candidates, sqls,
+            sql_charset=getattr(truth, "sql_charset", "") or "",
+            allow_quote_probe=allow_quote_probe,
+        )
+        matched = [
+            candidate for candidate in matched
+            if candidate_can_change_structure(candidate) or (
+                allow_quote_probe
+                and looks_like_quote_probe(candidate.decoded or candidate.raw)
+            )
+        ]
+        if not matched:
+            return empty
+        pool = matched
+    else:
+        success = bool(getattr(truth, "success", False))
+        flagged_request = is_positive_label(detection.get("label"), attack_type) or success
+        # 未被检测器标记且未注入成功时，header 不作为 payload 来源。
+        if not flagged_request:
+            candidates = [c for c in candidates if c.location != "header"]
+        pool = candidates
+
     detector = RulesDetector(attack_types=(kind,))
     best = None
-    for candidate in candidates:
-        # 单候选重打分：先看是否命中当前攻击类型，其次看规则分数。
+    for candidate in pool:
         result = detector.detect(replace(normalized, candidates=[candidate]))
-        if (
-            candidate.location == "header"
-            and not is_positive_label(result.label, attack_type)
-        ):
-            # 头部候选只保留确实像注入载荷的值（如 UA 中的 UNION/OR 注入），
-            # 避免真值误判或超时为真时把普通的 curl/浏览器 UA 当成 payload。
+        positive = is_positive_label(result.label, attack_type)
+        if kind != "sqli" and not positive:
+            # 非 SQL 类型只保留规则明确判为当前攻击类型的候选，丢弃普通字段。
             continue
-        # 规则命中与分数相同时，优先更像注入载荷的参数（例如 password 而非 username）。
         rank = (
-            1 if is_positive_label(result.label, attack_type) else 0,
+            1 if positive else 0,
             round(result.score, 4),
             _suspicion_score(candidate.decoded, kind),
         )
@@ -608,7 +618,10 @@ def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dic
         return empty
 
     (_flagged, _score, _suspicion), candidate, result = best
-    family = classify_family(result.hits, kind, candidate.decoded) if result.hits else _guess_family(candidate.decoded, kind)
+    family = (
+        classify_family(result.hits, kind, candidate.decoded)
+        if result.hits else _guess_family(candidate.decoded, kind)
+    )
     return {
         "raw": candidate.raw,
         "decoded": candidate.decoded,
@@ -616,7 +629,6 @@ def _payload_from_record(record: dict, truth=None, attack_type: str = "") -> dic
         "param": candidate.name,
         "family": family,
     }
-
 
 def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str, lab_id: str,
                         attack_type: str) -> dict:
@@ -674,8 +686,6 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "headers": record.get("headers", {}),
         },
         "payload": payload,
-        # 请求内全部候选（含 cookie/header 与原始 wire 编码），供训练侧完整消费。
-        "payload_candidates": record_candidate_dicts(record),
         "prediction": dict(detection),
         "request_label": "unknown",
         "label_source": None,

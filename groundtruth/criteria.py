@@ -19,7 +19,12 @@ from dataclasses import replace
 from typing import Any
 
 from gateway.normalize import record_candidates
-from groundtruth.query_diff import STRING_LITERAL_RE, decode_sql_for_charset, normalize_sql
+from groundtruth.query_diff import (
+    MULTIBYTE_ESCAPE_CHARSETS,
+    STRING_LITERAL_RE,
+    decode_sql_for_charset,
+    normalize_sql,
+)
 from groundtruth.side_channel import (
     looks_like_command_injection,
     looks_like_csrf_candidate,
@@ -283,55 +288,252 @@ def _operator_predicate(candidate: Any) -> str | None:
     return _OPERATOR_PREDICATES.get(ops[0].lower(), "=")
 
 
-def _candidate_matches_sql(
-    candidate: Any, sql: str, *, allow_quote_probe: bool = False,
-) -> bool:
-    """判断候选 payload 是否以未转义形式出现在观测 SQL 中。"""
+# SQL 词法分类使用的关键字集合：用于区分真正的 SQL 结构与普通标识符，
+# 避免候选仅命中表名/列名（如 login 命中 phome_enewsloginfail）就被当成注入。
+_SQL_KEYWORDS = frozenset("""
+    select from where union all or and xor not insert into update set delete drop
+    alter truncate create replace values value order by group having limit offset
+    join on as case when then else end null true false is like in between exists
+    distinct sleep benchmark pg_sleep extractvalue updatexml load_file
+    information_schema outfile dumpfile waitfor delay exec call show regexp rlike
+    if ifnull coalesce cast convert concat group_concat floor rand ascii substr
+    substring mid length char_length left right ord database version user
+    current_user schema strcmp locate position md5 sha1 hex unhex unix_timestamp
+    now sysdate connection_id master_gtid_wait get_lock
+""".split())
+
+_QUOTE_PROBE_CHARS = "'\"`\\"
+
+
+def _tokenize_sql(sql: str) -> list[tuple[str, int, int]]:
+    """把 SQL 切成 (kind, start, end) 词法片段，供结构/字面量匹配使用。
+
+    支持单/双引号字符串（含反斜杠转义与双写引号）、反引号标识符、
+    ``--`` / ``#`` / ``/* */`` 注释、裸单词与运算符。字符串和注释内部
+    的引号、分号、关键字不会参与结构判断。
+    """
+    tokens: list[tuple[str, int, int]] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if sql.startswith("--", i) or ch == "#":
+            j = sql.find("\n", i)
+            j = n if j < 0 else j
+            tokens.append(("comment", i, j))
+            i = j
+            continue
+        if sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            tokens.append(("comment", i, j))
+            i = j
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                c = sql[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == quote:
+                    if j + 1 < n and sql[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("string", i, j))
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if sql[j] == "`":
+                    if j + 1 < n and sql[j + 1] == "`":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("ident", i, j))
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (sql[j].isdigit() or sql[j] == "."):
+                j += 1
+            tokens.append(("number", i, j))
+            i = j
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in ("_", "$")):
+                j += 1
+            word = sql[i:j].lower()
+            tokens.append(("keyword" if word in _SQL_KEYWORDS else "word", i, j))
+            i = j
+            continue
+        tokens.append(("op", i, i + 1))
+        i += 1
+    return tokens
+
+
+def _masked_sql(sql: str, tokens: list[tuple[str, int, int]]) -> str:
+    """把字符串与注释替换为空格（长度不变），仅保留可执行的 SQL 结构。"""
+    chars = list(sql)
+    for kind, start, end in tokens:
+        if kind in ("string", "comment"):
+            for index in range(start, end):
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _match_value_in_sql(
+    sql: str, tokens: list[tuple[str, int, int]], value: str,
+) -> str | None:
+    """在 SQL 中查找候选值，返回 ``structure`` / ``literal`` / None。
+
+    - 命中的 span 必须对齐词边界，排除标识符内部子串；
+    - span 完全落在一个字符串字面量内时只返回 ``literal``（不会被当作注入结构）；
+    - span 完全落在一个注释内时返回 None；
+    - 只命中普通单词/反引号标识符（表名、列名）时返回 None。
+    """
+    if len(value) < 1:
+        return None
     lowered = sql.lower()
+    needle = value.lower()
+    if not needle:
+        return None
+    starts_word = _is_word_char(needle[0])
+    ends_word = _is_word_char(needle[-1])
+    pos = 0
+    while True:
+        start = lowered.find(needle, pos)
+        if start < 0:
+            break
+        pos = start + 1
+        end = start + len(needle)
+        if starts_word and start > 0 and _is_word_char(sql[start - 1]):
+            continue
+        if ends_word and end < len(sql) and _is_word_char(sql[end]):
+            continue
+        overlapping = [
+            (kind, tok_start, tok_end)
+            for kind, tok_start, tok_end in tokens
+            if tok_end > start and tok_start < end
+        ]
+        if not overlapping:
+            continue
+        # 完全处于一个注释内：不参与执行，不能作为注入证据。
+        if any(kind == "comment" and tok_start <= start and end <= tok_end
+               for kind, tok_start, tok_end in overlapping):
+            continue
+        # 完全处于一个字符串字面量内：只算字面量命中，不算结构注入。
+        if any(kind == "string" and tok_start <= start and end <= tok_end
+               for kind, tok_start, tok_end in overlapping):
+            return "literal"
+        # 只命中普通单词或反引号标识符：表名/列名不算 payload。
+        if all(kind in ("word", "ident") for kind, _, _ in overlapping):
+            continue
+        return "structure"
+    return None
+
+
+def _operator_matches_sql(candidate: Any, sql: str, tokens) -> bool:
+    """操作符参数（如 id[$ne]）按基础参数名 + 谓词结构匹配活跃 SQL。"""
+    lowered = sql.lower()
+    masked = _masked_sql(sql, tokens).lower()
     name = str(_field(candidate, "name") or "")
     raw = str(_field(candidate, "raw") or "")
     decoded = str(_field(candidate, "decoded") or "")
     values = {value.lower() for value in (raw, decoded) if len(value) >= 2}
-    if allow_quote_probe:
-        values |= {
-            value for value in (raw, decoded)
-            if len(value) == 1 and value in "'\"`\\"
-        }
-    if "[" in name:
-        base = name.split("[", 1)[0].lower()
-        if not base:
-            return False
-        if not re.search(r"(?<![\w])" + re.escape(base) + r"(?![\w])", lowered):
-            return False
-        predicate = _operator_predicate(candidate) or "="
-        pattern = _PREDICATE_PATTERNS.get(predicate)
-        if pattern is not None and pattern.search(lowered) is None:
-            return False
-        if values and any(value in lowered for value in values):
-            return True
-        if name.count("[") >= 2 and (
-            "[object object]" in lowered or re.search(r"\bnull\b", lowered)
-        ):
-            return True
+    base = name.split("[", 1)[0].lower()
+    if not base:
         return False
-    if not values:
+    if not re.search(r"(?<![\w])" + re.escape(base) + r"(?![\w])", masked):
         return False
-    return any(value in lowered for value in values)
-
-
-def _candidate_matches_sqls(
-    candidate: Any, sqls: list[str], *, allow_quote_probe: bool = False,
-) -> bool:
-    """判断候选是否与任一观测 SQL 相关（兼容堆叠语句被驱动拆分/截断）。"""
-    if any(
-        _candidate_matches_sql(candidate, sql, allow_quote_probe=allow_quote_probe)
-        for sql in sqls
+    predicate = _operator_predicate(candidate) or "="
+    pattern = _PREDICATE_PATTERNS.get(predicate)
+    if pattern is not None:
+        return pattern.search(masked) is not None
+    if values and any(value in lowered for value in values):
+        return True
+    if name.count("[") >= 2 and (
+        "[object object]" in lowered or re.search(r"\bnull\b", masked)
     ):
         return True
+    return False
+
+
+def _quote_probe_matches_sql(candidate: Any, sql: str, tokens) -> bool:
+    """引号探测仅在响应报错证据存在时作为兜底：SQL 中需出现未转义引号。"""
     raw, decoded = _candidate_texts(candidate)
-    for value in {raw, decoded}:
-        if not value:
-            continue
+    probe = decoded or raw
+    if not probe or len(probe) > 2:
+        return False
+    if not any(ch in _QUOTE_PROBE_CHARS for ch in probe):
+        return False
+    masked = _masked_sql(sql, tokens)
+    return any(ch in masked for ch in _QUOTE_PROBE_CHARS)
+
+
+def _normalize_charset_escapes(text: str, charset: str) -> str:
+    """多字节字符集下，紧跟在非 ASCII 字符后的反斜杠会被服务端吞掉。
+
+    例如 UTF-8 字节按 GBK 解释时 ``丁\'`` 的双字节字符吞掉反斜杠，引号实际
+    闭合了字符串；匹配前去掉这类反斜杠，避免仍把它当作转义引号。
+    """
+    name = (charset or "").strip().strip("'\"").lower()
+    if name not in MULTIBYTE_ESCAPE_CHARSETS:
+        return text
+    return re.sub(r"(?<=[^\x00-\x7f])\\(?=['\"`\\])", "", text)
+
+
+def _candidate_sql_match(
+    candidate: Any, sql: str, *, allow_quote_probe: bool = False, charset: str = "",
+) -> str | None:
+    """判断候选与实际执行 SQL 的匹配类型。
+
+    返回 ``structure`` / ``stacked`` / ``operator`` / ``literal`` / ``quote_probe``，
+    未匹配返回 None。只有 structure/stacked/operator/quote_probe 可作为注入证据。
+    """
+    if charset:
+        sql = _normalize_charset_escapes(sql, charset)
+        if isinstance(candidate, dict):
+            candidate = {
+                **candidate,
+                "raw": _normalize_charset_escapes(str(candidate.get("raw") or ""), charset),
+                "decoded": _normalize_charset_escapes(str(candidate.get("decoded") or ""), charset),
+            }
+        else:
+            candidate = {
+                "name": getattr(candidate, "name", ""),
+                "raw": _normalize_charset_escapes(str(getattr(candidate, "raw", "") or ""), charset),
+                "decoded": _normalize_charset_escapes(str(getattr(candidate, "decoded", "") or ""), charset),
+            }
+    tokens = _tokenize_sql(sql)
+    name = str(_field(candidate, "name") or "")
+    if "[" in name:
+        return "operator" if _operator_matches_sql(candidate, sql, tokens) else None
+    raw, decoded = _candidate_texts(candidate)
+    values: list[str] = []
+    for value in (decoded, raw):
+        if value and len(value) >= 2 and value not in values:
+            values.append(value)
+    for value in values:
+        kind = _match_value_in_sql(sql, tokens, value)
+        if kind == "structure":
+            return "structure"
+        # literal 暂存：若后续片段/其他表示能形成结构匹配则优先结构。
+    for value in values:
         for fragment in re.split(r";", value):
             fragment = re.sub(r"(?:--|#|/\*).*$", "", fragment, flags=re.DOTALL).strip()
             if len(fragment) < 4:
@@ -342,10 +544,61 @@ def _candidate_matches_sqls(
                 or SQL_BOOL_RE.search(fragment)
             ):
                 continue
-            lowered = fragment.lower()
-            if any(lowered in sql.lower() for sql in sqls):
-                return True
+            if _match_value_in_sql(sql, tokens, fragment) == "structure":
+                return "stacked"
+    literal_hit = any(
+        _match_value_in_sql(sql, tokens, value) == "literal" for value in values
+    )
+    if literal_hit:
+        return "literal"
+    if allow_quote_probe and _quote_probe_matches_sql(candidate, sql, tokens):
+        return "quote_probe"
+    return None
+
+
+def _candidate_matches_sql(
+    candidate: Any, sql: str, *, allow_quote_probe: bool = False,
+) -> bool:
+    """判断候选是否以结构/抛错形式出现在观测 SQL 中（兼容旧调用方）。"""
+    kind = _candidate_sql_match(candidate, sql, allow_quote_probe=allow_quote_probe)
+    if kind is None:
+        return False
+    return kind != "literal"
+
+
+def _candidate_matches_sqls(
+    candidate: Any, sqls: list[str], *, allow_quote_probe: bool = False,
+    charset: str = "",
+) -> bool:
+    """判断候选是否与任一观测 SQL 相关（兼容堆叠语句被驱动拆分/截断）。"""
+    for sql in sqls:
+        kind = _candidate_sql_match(
+            candidate, sql, allow_quote_probe=allow_quote_probe, charset=charset,
+        )
+        if kind is not None and kind != "literal":
+            return True
     return False
+
+
+def matched_sql_candidates(
+    candidates: list, sqls: list[str], *, sql_charset: str = "",
+    allow_quote_probe: bool = False,
+) -> list:
+    """返回与任意观测 SQL 形成结构匹配（或操作符/堆叠/引号兜底）的候选。
+
+    纯字面量命中（候选只出现在字符串字面量里）不算，供真值确认和唯一 payload
+    选择共同使用。
+    """
+    matched: list = []
+    for candidate in candidates:
+        if any(
+            (_candidate_sql_match(
+                candidate, sql, allow_quote_probe=allow_quote_probe, charset=sql_charset,
+            ) or "literal") != "literal"
+            for sql in sqls
+        ):
+            matched.append(candidate)
+    return matched
 
 
 def _strip_sql_literals(sql: str, *, charset: str = "") -> str:
@@ -605,11 +858,12 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     if not sqls and not evidence:
         # 调用方/桩只给出 success=True 时仍要求存在结构候选；不伪造证据。
         return truth
-    correlated = any(
-        _candidate_matches_sqls(
-            candidate, sqls, allow_quote_probe=quote_probe_fallback,
+    charset = getattr(truth, "sql_charset", "")
+    correlated = bool(
+        matched_sql_candidates(
+            structural, sqls, sql_charset=charset,
+            allow_quote_probe=quote_probe_fallback,
         )
-        for candidate in structural
     )
     kept: list[str] = []
     if not sqls:
@@ -624,7 +878,6 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
             if correlated and has_write:
                 kept.append("side_effect")
         if "time_based" in evidence:
-            charset = getattr(truth, "sql_charset", "")
             active_time = any(
                 TIME_SQL_RE.search(_strip_sql_literals(sql, charset=charset)) for sql in sqls
             )

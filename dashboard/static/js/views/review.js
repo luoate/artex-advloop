@@ -163,36 +163,6 @@ function pair(label, value) {
 }
 
 /**
- * 构造“输入候选”详情行：列出请求内全部候选（含 cookie/header 与 wire 原始编码），
- * 使用折叠 <details> 避免默认占用过多空间；没有候选时返回空数组。
- * @param {Array<object>} candidates 后端返回的 payload_candidates 列表。
- * @returns {Array<HTMLElement>} [dt, dd] 或空数组。
- */
-function candidateDetailRow(candidates) {
-  if (!Array.isArray(candidates) || !candidates.length) return [];
-  const list = el("ul", null, "payload-candidates");
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const meta = [candidate.location, candidate.name].filter(Boolean).join(" · ") || "未知位置";
-    const item = el("li");
-    item.append(el("span", meta, "payload-candidate-label"));
-    const wire = candidate.wire || candidate.raw || candidate.decoded || "";
-    if (wire) item.append(el("code", wire, "payload-value"));
-    if (candidate.decoded && candidate.decoded !== wire) {
-      item.append(el("span", "解码后", "payload-candidate-arrow"));
-      item.append(el("code", candidate.decoded, "payload-value"));
-    }
-    list.append(item);
-  }
-  if (!list.children.length) return [];
-  const details = el("details", null, "payload-candidates-details");
-  details.append(el("summary", `全部候选（${list.children.length}）`), list);
-  const cell = el("dd");
-  cell.append(details);
-  return [el("dt", "输入候选"), cell];
-}
-
-/**
  * 将视图重置为“加载中 / 空 / 错误”占位状态，并清理上一次的详情与报文明细 DOM。
  * @param {string} message 提示文案，写入 #sampleHint。
  * @param {boolean} [error=false] 是否为错误状态（显示重试按钮、标记标签为失败样式）。
@@ -516,7 +486,6 @@ function renderTraffic(detail) {
     if (Number.isFinite(response.duration_ms)) meta.push(...pair("响应耗时", response.duration_ms + " ms"));
     if (Number.isFinite(response.body_len)) meta.push(...pair("响应体长度", response.body_len + " 字节"));
   }
-  meta.push(...candidateDetailRow(detail.payload_candidates));
   $("traceTrafficMeta").replaceChildren(...meta);
   renderTruth(detail);
   text("traceRequestText", requestMessageText(detail.request));
@@ -634,7 +603,6 @@ function renderDetail(row) {
   } else {
     detailRows.push(...pair("实际 Payload", "归档未记录（旧数据或正常流量）"));
   }
-  detailRows.push(...candidateDetailRow(row.payload_candidates));
   $("traceDetails").replaceChildren(...detailRows);
   // 证据说明带优先级：网关阻断 > 真值成功 > 历史证据列表 > 仅证据引用 > 无证据。
   const evidence = row.evidence.map(key => evidenceNames[key]).filter(Boolean);

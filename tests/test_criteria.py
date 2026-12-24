@@ -245,3 +245,68 @@ def test_merge_baseline_cleans_loaded_file_and_expands_shapes(tmp_path):
     assert not provider.merge_baseline(
         "dvna|GET|/x|id", "r-bad", ["SELECT * FROM Products WHERE id='1' UNION SELECT 1,2"]
     )
+
+
+def test_sql_match_ignores_identifiers_and_table_substrings():
+    """候选只出现在表名/列名中不算 SQL 匹配，避免 login 命中 phome_enewsloginfail。"""
+    from groundtruth.criteria import matched_sql_candidates
+
+    sqls = ["SELECT count(*) AS total FROM phome_enewsloginfail WHERE ip='192.168.58.112'"]
+    candidates = [
+        {"location": "body-form", "name": "enews", "raw": "login", "decoded": "login"},
+        {"location": "body-form", "name": "table", "raw": "login", "decoded": "login"},
+    ]
+    assert matched_sql_candidates(candidates, sqls) == []
+    # 即使命中完整标识符 FROM login，普通候选也不应作为 SQL 注入匹配。
+    sqls = ["SELECT * FROM login WHERE id='1'"]
+    assert matched_sql_candidates(candidates, sqls) == []
+
+
+def test_structural_candidate_inside_string_literal_is_not_success():
+    """1 OR 1=1 仅作为字符串字面量内容出现在 SQL 中时不算结构注入。"""
+    payload = "1 OR 1=1"
+    truth = GroundTruth(
+        attack_type="sqli", request_id="r-literal", success=True,
+        evidence=["query_struct_diff"],
+        queries=["SELECT * FROM notes WHERE body='1 OR 1=1'"],
+    )
+    assert not confirm_truth(
+        truth, [_cand(payload, name="body", location="body-form")]
+    ).success
+
+
+def test_escaped_or_payload_quotes_do_not_match_sql_structure():
+    """应用把引号转义为 \\' 后，候选不能凭子串误判为命中 SQL 结构。"""
+    payload = "admin' OR '1'='1"
+    truth = GroundTruth(
+        attack_type="sqli", request_id="r-escaped-or", success=True,
+        evidence=["query_struct_diff"],
+        queries=[
+            "SELECT * FROM users WHERE username='admin\\' OR \\'1\\'=\\'1'"
+        ],
+    )
+    assert not confirm_truth(
+        truth, [_cand(payload, name="username", location="body-form")]
+    ).success
+
+
+def test_stacked_and_operator_candidates_match_sql():
+    """分号堆叠语句和操作符参数继续能被识别为匹配。"""
+    stacked = "1'; UPDATE Users SET name='pwn'-- "
+    truth = GroundTruth(
+        attack_type="sqli", request_id="r-stack-split", success=True,
+        evidence=["query_struct_diff", "side_effect"],
+        queries=[
+            "SELECT * FROM users WHERE id='1'",
+            "UPDATE Users SET name='pwn'",
+        ],
+    )
+    assert confirm_truth(truth, [_cand(stacked, name="id")]).success
+
+    operator = _cand("1", name="id[$ne]")
+    op_truth = GroundTruth(
+        attack_type="sqli", request_id="r-op", success=True,
+        evidence=["query_struct_diff"],
+        queries=["SELECT * FROM users WHERE id != '1'"],
+    )
+    assert confirm_truth(op_truth, [operator]).success

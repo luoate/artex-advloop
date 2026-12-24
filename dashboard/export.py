@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator
 
-from gateway.normalize import decode_body_text, record_candidate_dicts
+from gateway.normalize import decode_body_text
 from groundtruth.attack_types import is_known_attack_type, is_positive_label
 
 # 导出 JSONL 每行的 schema 版本标识，供下游消费者校验格式。
@@ -227,11 +227,6 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
     truth = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
     labels = sample.get("labels") if isinstance(sample.get("labels"), dict) else {}
     prediction = sample.get("prediction") if isinstance(sample.get("prediction"), dict) else {}
-    # 优先从原始网关记录重建请求内全部候选（保留 wire 编码形态与 cookie/header）；
-    # 原始记录缺失时退回样本归档中保存的 payload_candidates。
-    payload_candidates = record_candidate_dicts(record) if isinstance(record, dict) else []
-    if not payload_candidates and isinstance(sample.get("payload_candidates"), list):
-        payload_candidates = sample["payload_candidates"]
     attack_type = (
         sample.get("attack_type") or labels.get("attack_type")
         or truth.get("attack_type") or prediction.get("attack_type") or "unknown"
@@ -250,7 +245,6 @@ def _export_row(sample: dict, record: dict | None, campaign_id: str, lab_id: str
         "success_evidence": truth.get("evidence") if isinstance(truth.get("evidence"), list) else [],
         "success_confidence": truth.get("confidence"),
         "payload": sample.get("payload") if isinstance(sample.get("payload"), dict) else {},
-        "payload_candidates": payload_candidates,
         "prediction": prediction,
         "gateway_action": sample.get("gateway_action") or "unknown",
         "server_status": sample.get("server_status"),
@@ -408,7 +402,14 @@ def live_sample_detail(
         try:
             from loop.automation import _payload_from_record
             payload = _payload_from_record(
-                record, SimpleNamespace(success=success), attack_type,
+                record,
+                SimpleNamespace(
+                    success=success,
+                    queries=truth.get("queries") or [],
+                    sql_charset=truth.get("sql_charset") or "",
+                    evidence=truth.get("evidence") or [],
+                ),
+                attack_type,
             )
         except Exception:  # noqa: BLE001 - 详情构造不应因载荷推断失败而中断
             payload = {}

@@ -537,26 +537,6 @@ def record_candidates(record: dict) -> list[Candidate]:
     return list(record_normalized_request(record).candidates)
 
 
-def candidate_dicts(candidates: list[Candidate]) -> list[dict]:
-    """把候选列表转换为 JSON 友好的字典列表（含 wire 原始编码）。"""
-    return [
-        {
-            "location": candidate.location,
-            "name": candidate.name,
-            "raw": candidate.raw,
-            "wire": candidate.wire or candidate.raw,
-            "decoded": candidate.decoded,
-            "skeleton": candidate.skeleton,
-        }
-        for candidate in candidates
-    ]
-
-
-def record_candidate_dicts(record: dict) -> list[dict]:
-    """重建网关记录的全部候选并转换为字典列表。"""
-    return candidate_dicts(record_candidates(record))
-
-
 def request_hash(req: NormalizedRequest) -> str:
     """计算请求去重键：方法 + 路径结构 + 排序后的参数名 + 候选骨架集合。
 

@@ -33,7 +33,7 @@ from pathlib import Path
 from dashboard.annotations import decisions, fingerprint, revision, source_fingerprint
 from dashboard.read_views import (
     EVIDENCE, METHODS, PAYLOAD_LOCATIONS, _identifier, _number, _object, _payload_text,
-    _route, normalize_scores, payload_candidate_rows,
+    _route, normalize_scores,
 )
 from groundtruth.attack_types import is_known_attack_type, is_positive_label, labels_for
 from loop.archive import LABEL_SOURCES, detection_report
@@ -116,7 +116,6 @@ def _review_row(sample: dict, paths: frozenset[str]) -> dict:
             "location": location if location in PAYLOAD_LOCATIONS else None,
         },
         "payload_present": payload_present,
-        "payload_candidates": payload_candidate_rows(sample.get("payload_candidates")),
         "undetected": undetected,
         "request_label": label,
         "label_source": source,

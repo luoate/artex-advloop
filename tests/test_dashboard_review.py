@@ -323,9 +323,9 @@ def test_live_review_summary_and_detail_include_truth_evidence(archive, monkeypa
     verdicts_path.parent.mkdir(parents=True)
     truth = {
         "request_id": "r-hit", "success": True, "evidence": ["query_struct_diff"],
-        "confidence": "high", "queries": ["SELECT * FROM users WHERE id = 1 OR 1=1--"],
+        "confidence": "high", "queries": ["SELECT * FROM users WHERE id = 1' OR 1=1--"],
         "query_before": "SELECT * FROM users WHERE id = 1",
-        "query_after": "SELECT * FROM users WHERE id = 1 OR 1=1--",
+        "query_after": "SELECT * FROM users WHERE id = 1' OR 1=1--",
         "attack_type": "sqli", "details": {},
     }
     verdicts_path.write_text("".join(json.dumps(row) + "\n" for row in [
@@ -762,8 +762,8 @@ def test_live_review_incrementally_reads_growing_log(archive, monkeypatch, tmp_p
     assert grown["counts"]["detected"] == 1
 
 
-def test_live_review_and_detail_return_all_payload_candidates(archive, monkeypatch, tmp_path):
-    """实时复核与样本详情均返回请求内全部候选，包含不在主 payload 中的 cookie 载荷。"""
+def test_live_review_and_detail_do_not_expose_payload_candidates(archive, monkeypatch, tmp_path):
+    """实时复核与样本详情不再返回候选列表；普通引号探测不产生确定 payload。"""
     client, _write = archive
     record_path = tmp_path / "dataset/raw/requests.jsonl"
     record_path.parent.mkdir(parents=True)
@@ -788,25 +788,16 @@ def test_live_review_and_detail_return_all_payload_candidates(archive, monkeypat
 
     data = client.get("/api/campaigns/c-a/live-review", params={"limit": 10}).json()
     row = data["items"][0]
-    assert row["payload"]["raw"] == "1'"
-    cookie = next(
-        item for item in row["payload_candidates"]
-        if item["location"] == "header" and item["name"] == "cookie"
-        and "OR 1=1" in item["decoded"]
-    )
-    assert cookie["wire"] == "probe=x%27%20OR%201%3D1--"
-    assert cookie["decoded"] == "probe=x' OR 1=1--"
+    assert "payload_candidates" not in row
+    assert row["payload"]["raw"] == ""
 
     detail = client.get("/api/campaigns/c-a/samples/r-cookie").json()
-    assert any(
-        item["location"] == "header" and item["name"] == "cookie"
-        and item["wire"] == " probe=x%27%20OR%201%3D1--"
-        for item in detail["payload_candidates"]
-    )
+    assert "payload_candidates" not in detail
+    assert detail["payload"]["raw"] == ""
 
 
-def test_archive_review_keeps_payload_candidates(archive):
-    """归档复核投影保留样本中保存的全部候选及 wire 编码。"""
+def test_archive_review_ignores_payload_candidates(archive):
+    """归档评审投影不再透出 payload_candidates，只保留单一主 payload。"""
     client, write = archive
     write([{
         "request_id": "r-1", "source": "live",
@@ -823,7 +814,5 @@ def test_archive_review_keeps_payload_candidates(archive):
         "prediction": {"label": "benign", "score": 0.1},
     }])
     row = client.get(URL).json()["items"][0]
-    by_name = {item["name"]: item for item in row["payload_candidates"]}
-    assert by_name["id"]["wire"] == "1%27%20OR%201%3D1--"
-    assert by_name["cookie"]["location"] == "header"
-    assert by_name["cookie"]["wire"] == "probe=x%27%20OR%20%271%27%3D%271"
+    assert "payload_candidates" not in row
+    assert row["payload"]["raw"] == "1' OR 1=1--"

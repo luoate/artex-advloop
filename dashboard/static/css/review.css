@@ -91,11 +91,6 @@
   display: inline-block; padding: 1px 5px; border: 1px solid var(--signal-line); border-radius: 2px;
   background: var(--signal-soft); color: var(--signal); font: 11px/1.5 var(--mono); overflow-wrap: anywhere;
 }
-.payload-candidates-details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.payload-candidates { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 5px; }
-.payload-candidates li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
-.payload-candidate-label { color: var(--muted); font: 11px var(--mono); }
-.payload-candidate-arrow { color: var(--muted); font-size: 11px; }
 
 /* ==================== 报文与真值证据 ==================== */
 /* 报文详情区：顶部浅线分隔请求档案与流量内容。 */

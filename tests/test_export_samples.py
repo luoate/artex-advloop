@@ -347,8 +347,8 @@ def test_live_sample_detail_reuses_record_index_and_matches_campaign(tmp_path):
     assert detail is not None and detail["response"] is None
 
 
-def test_export_and_detail_rebuild_payload_candidates_with_wire(tmp_path):
-    """导出与样本详情从原始记录重建全部候选，保留 cookie/header 与 wire 原始编码。"""
+def test_export_and_detail_do_not_expose_payload_candidates(tmp_path):
+    """导出与样本详情不再携带 payload_candidates，只保留样本中的单一 payload。"""
     sample = _sample("r-enc", attack=True, success=True)
     samples = tmp_path / "samples.jsonl"
     records = tmp_path / "requests.jsonl"
@@ -367,11 +367,9 @@ def test_export_and_detail_rebuild_payload_candidates_with_wire(tmp_path):
     records.write_text(json.dumps(record) + "\n", encoding="utf-8")
 
     rows = export.export_samples(samples, records, "c-test")
-    candidates = rows[0]["payload_candidates"]
-    by_key = {(item["location"], item["name"], item["wire"]): item for item in candidates}
-    assert by_key[("query", "id", "1%27")]["decoded"] == "1'"
-    assert by_key[("header", "cookie", " probe=x%27%20OR%201%3D1--")]["decoded"] == " probe=x' OR 1=1--"
-    assert ("header", "user-agent", "x' OR '1'='1") in by_key
+    assert "payload_candidates" not in rows[0]
+    assert rows[0]["payload"]["raw"] == "admin' OR '1'='1"
 
     detail = export.sample_detail(samples, records, "c-test", "r-enc", lab_id="vulnado")
-    assert detail["payload_candidates"] == candidates
+    assert "payload_candidates" not in detail
+    assert detail["payload"]["raw"] == "admin' OR '1'='1"

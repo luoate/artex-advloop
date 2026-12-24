@@ -286,7 +286,10 @@ def test_running_campaign_live_evaluates_new_records(tmp_path, monkeypatch):
 
     class _SuccessProvider(_StubProvider):
         def verdict(self, request_id, *args, **kwargs):
-            return GroundTruth(request_id=request_id, success=True, evidence=["query_struct_diff"])
+            return GroundTruth(
+                request_id=request_id, success=True, evidence=["query_struct_diff"],
+                queries=["SELECT * FROM users WHERE id = 1' OR 1=1--"],
+            )
 
     state = CampaignState(campaign_id="c-live-eval", mode="live", goal="测试")
     runner = CampaignRunner(

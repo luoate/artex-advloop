@@ -53,10 +53,10 @@ from dashboard.annotations import Conflict as AnnotationConflict, append_decisio
 from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
 from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
 from dashboard.read_views import (
-    evaluation_reports, normalize_scores, payload_candidate_rows, recent_samples, sample_summary,
+    evaluation_reports, normalize_scores, recent_samples, sample_summary,
 )
 from gateway.detector.rules_v0 import RulesDetector
-from gateway.normalize import candidate_dicts, record_normalized_request
+from gateway.normalize import record_normalized_request
 from groundtruth.attack_types import (
     get_attack_type,
     is_known_attack_type,
@@ -1435,11 +1435,11 @@ def _live_request_view(record: dict) -> dict:
 
     处理步骤：
     1. 解码请求体并调用 gateway.normalize.normalize_request 切分出所有候选
-       输入位置（query/form/json/header 等；header 中的 cookie 不展示）；
-    2. 选择“最可能被检测/注入”的候选：非 header 输入始终展示，header 仅保留
-       规则检测确认载荷特征明显的值（避免把普通 curl/浏览器 User-Agent 当成
-       payload）；优先模型证据 distilbert_svm 指定的 candidate_index，否则按
-       检测证据中的 name/location 匹配，再否则取第一个非 header 候选；
+       输入位置（query/form/json/header 等；cookie 不展示）；
+    2. 只保留规则检测确认具有当前攻击载荷特征的值（避免把 enews=login 或
+       普通 curl User-Agent 当成 payload）；优先模型证据 distilbert_svm 指定
+       的 candidate_index，否则按检测证据中的 name/location 匹配；没有确认
+       候选时 payload 留空，不再回退到第一个普通参数；
     3. 归一化路由（优先 URL path，回退 record.path）、状态码、耗时等，并对
        所有字符串截断（request_id 100、timestamp 40、route 240、payload 2000）。
     容错：base64 解码失败时 body 视为空字节；detection 非 dict 视为空。
@@ -1454,30 +1454,24 @@ def _live_request_view(record: dict) -> dict:
         detection_attack_type = str(detection.get("label"))
     else:
         detection_attack_type = "unknown"
-    # 判断 header 值本身是否像注入载荷，而不是依赖检测器是否误报：否则模型把普通
-    # curl 请求误判为攻击时，User-Agent 仍会被当成 payload 展示。
-    header_detector = (
+    # 无论 header 还是普通参数，只有值本身被规则判为当前攻击载荷时才展示；
+    # 不再回退到第一个普通字段（避免把 enews=login 这类普通输入当 payload）。
+    candidate_detector = (
         RulesDetector(attack_types=(detection_attack_type,))
         if is_known_attack_type(detection_attack_type) else None
     )
 
-    def header_payload_like(candidate) -> bool:
-        if header_detector is None:
+    def candidate_payload_like(candidate) -> bool:
+        if candidate_detector is None:
             return False
-        result = header_detector.detect(replace(normalized, candidates=[candidate]))
+        result = candidate_detector.detect(replace(normalized, candidates=[candidate]))
         return is_positive_label(result.label, detection_attack_type)
 
-    # Cookie 不属于可展示的输入参数，先从展示候选中排除；header 只保留载荷特征明显的值。
-    input_candidates = [
+    # Cookie 不属于可展示的输入参数；其余候选仅保留载荷特征明显的值。
+    selectable = [
         candidate for candidate in candidates
-        if candidate.location != "header"
+        if candidate.name != "cookie" and candidate_payload_like(candidate)
     ]
-    header_candidates = [
-        candidate for candidate in candidates
-        if candidate.location == "header" and candidate.name != "cookie"
-        and header_payload_like(candidate)
-    ]
-    selectable = input_candidates + header_candidates
 
     evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
     chosen = None
@@ -1498,11 +1492,7 @@ def _live_request_view(record: dict) -> dict:
                            if candidate.name == name and candidate.location == location), None)
             if chosen:
                 break
-    # 第三优先级：第一个非 header 输入候选；最后才考虑确有注入特征的 header 候选。
-    if chosen is None and input_candidates:
-        chosen = input_candidates[0]
-    if chosen is None and header_candidates:
-        chosen = header_candidates[0]
+    # 没有规则确认的候选时 payload 留空，不再回退到第一个普通参数。
 
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
     blocked = record.get("blocked") is True
@@ -1525,8 +1515,6 @@ def _live_request_view(record: dict) -> dict:
             "location": chosen.location if show_payload else "",
             "parameter": chosen.name if show_payload else "",
         },
-        # 请求内全部候选（不做 cookie/header 过滤），供复核页与训练侧完整查看。
-        "payload_candidates": payload_candidate_rows(candidate_dicts(candidates)),
         "detection": {
             "label": (
                 "benign" if detection.get("label") == "benign"
@@ -1577,7 +1565,6 @@ def _live_row(record: dict, campaign_id: str) -> dict:
             **view["payload"],
             "family": "",
         },
-        "payload_candidates": view.get("payload_candidates") or [],
         "payload_present": payload_present,
         "undetected": label == "benign",
         "request_label": "unknown",
@@ -1664,7 +1651,7 @@ def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
         raw_evidence = verdict.get("evidence")
         if isinstance(raw_evidence, list):
             evidence = [item for item in raw_evidence if isinstance(item, str)]
-    return {
+    merged = {
         **row,
         "gateway_action": action,
         "server_outcome": outcome,
@@ -1672,6 +1659,17 @@ def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
         "has_evidence": action != "blocked" and (bool(evidence) or bool(confirmed and request_id)),
         "verdict_confirmed": confirmed,
     }
+    verdict_payload = verdict.get("payload")
+    if isinstance(verdict_payload, dict):
+        # 实时评估已按真值确认唯一 payload；用它覆盖网关记录上的暂定观察值。
+        merged["payload"] = {
+            "raw": verdict_payload.get("raw") or "",
+            "decoded": verdict_payload.get("decoded") or "",
+            "location": verdict_payload.get("location") or "",
+            "parameter": verdict_payload.get("param") or "",
+            "family": verdict_payload.get("family") or row.get("payload", {}).get("family", ""),
+        }
+    return merged
 
 
 def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:

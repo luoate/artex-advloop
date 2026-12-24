@@ -160,9 +160,9 @@ def test_candidates_preserve_wire_encoding_for_query_form_and_json():
     assert note.decoded == "A"
 
 
-def test_record_candidate_dicts_keeps_cookie_header_and_all_parameters():
-    """网关记录重建候选时不做展示过滤：cookie、header 与多参数全部保留并带 wire。"""
-    from gateway.normalize import record_candidate_dicts
+def test_record_candidates_keep_cookie_header_and_wire():
+    """从网关记录重建的临时候选仍保留 cookie/header 与 wire，供评估时匹配。"""
+    from gateway.normalize import record_candidates
 
     record = {
         "url": "http://gw/Less-20/?id=1%27&title=Iron",
@@ -174,12 +174,12 @@ def test_record_candidate_dicts_keeps_cookie_header_and_all_parameters():
         },
         "body_b64": "",
     }
-    rows = record_candidate_dicts(record)
-    by_key = {(row["location"], row["name"], row["wire"]): row for row in rows}
+    rows = record_candidates(record)
+    by_key = {(row.location, row.name, row.wire): row for row in rows}
     assert ("query", "id", "1%27") in by_key
     assert ("query", "title", "Iron") in by_key
     cookie = by_key[("header", "cookie", " probe=x%27%20OR%201%3D1--")]
-    assert cookie["decoded"] == " probe=x' OR 1=1--"
+    assert cookie.decoded == " probe=x' OR 1=1--"
     assert ("header", "user-agent", "x' OR '1'='1") in by_key
     # 记录中没有 query_raw 时，从 url 的 query 串回退还原 wire。
-    assert by_key[("query", "id", "1%27")]["decoded"] == "1'"
+    assert by_key[("query", "id", "1%27")].decoded == "1'"

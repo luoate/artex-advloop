@@ -151,12 +151,13 @@ def test_plain_payload_with_struct_diff_is_not_counted_as_success(tmp_path, monk
 
     _runner(provider)._evaluate(state, [record])
 
-    # 读取样本文件第一行，校验载荷仍被保留，但不再算成功/逃逸。
+    # 未确认成功且没有 SQL 匹配候选时，主 payload 留空，不再回退到普通字段。
     sample = json.loads((tmp_path / "c-plain.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert sample["labels"]["evaded"] is False
     assert sample["labels"]["success"] is False
-    assert sample["payload"]["raw"] == "admin@example.com"
+    assert sample["payload"]["raw"] == ""
     assert sample["ground_truth"]["success"] is False
+    assert "payload_candidates" not in sample
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
@@ -166,7 +167,10 @@ def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
     预期：落盘样本 payload.raw 与 decoded 均为原始载荷，location=query、
     param=id、family=union。
     """
-    provider = StubProvider({"r-hit": GroundTruth(request_id="r-hit", success=True)})
+    provider = StubProvider({"r-hit": GroundTruth(
+        request_id="r-hit", success=True, evidence=["query_struct_diff"],
+        queries=["SELECT * FROM users WHERE id = '-1' UNION SELECT 1,2,3-- -'"],
+    )})
     state = CampaignState(campaign_id="c-payload", mode="live")
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
     record = _record("r-hit", "sqli")
@@ -191,8 +195,10 @@ def test_utf16_json_body_sample_records_payload_instead_of_user_agent(tmp_path, 
     预期：样本 payload 指向 body-json 中的 username 字段，raw/decoded 为注入串，
     family=boolean，且 labels.evaded=True（回归：正确解码 UTF-16 体）。
     """
-    provider = StubProvider({"r-utf16": GroundTruth(request_id="r-utf16", success=True,
-                                                   evidence=["query_struct_diff"])})
+    provider = StubProvider({"r-utf16": GroundTruth(
+        request_id="r-utf16", success=True, evidence=["query_struct_diff"],
+        queries=["SELECT * FROM users WHERE username = 'admin' OR '1'='1' AND password = 'x'"],
+    )})
     state = CampaignState(campaign_id="c-utf16", mode="live")
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
     record = _record("r-utf16", "benign", path="/login")
@@ -493,12 +499,11 @@ def test_task_goal_requires_verified_injection_success(tmp_path, monkeypatch):
     assert "UTF-8" in captured["goal"]
 
 
-def test_undetected_request_keeps_observed_input_for_review(tmp_path, monkeypatch):
-    """测试未被检测器标记的请求仍保存观测到的输入参数供复核。
+def test_undetected_request_has_no_confirmed_payload(tmp_path, monkeypatch):
+    """未被检测器标记且未确认成功的普通请求不再把输入值当成 payload。
 
     构造：GET /search?q=apple，检测器标为 benign，User-Agent 为 curl。
-    预期：样本 labels.is_attack=False，但 payload 保留 raw="apple"、
-    location="query"、param="q"（真实查询参数而非 UA）。
+    预期：样本 labels.is_attack=False，payload 全空（不再回退到第一个普通字段）。
     """
     provider = StubProvider({})
     state = CampaignState(campaign_id="c-undetected", mode="live")
@@ -511,9 +516,9 @@ def test_undetected_request_keeps_observed_input_for_review(tmp_path, monkeypatc
 
     sample = json.loads((tmp_path / "c-undetected.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert sample["labels"]["is_attack"] is False
-    assert sample["payload"]["raw"] == "apple"
-    assert sample["payload"]["location"] == "query"
-    assert sample["payload"]["param"] == "q"
+    assert sample["payload"]["raw"] == ""
+    assert sample["payload"]["location"] == ""
+    assert "payload_candidates" not in sample
 
 
 def test_plain_page_load_keeps_empty_payload_instead_of_user_agent(tmp_path, monkeypatch):
@@ -574,8 +579,10 @@ def test_truth_success_without_payload_does_not_use_plain_user_agent(tmp_path, m
 
 def test_header_injection_payload_is_still_kept_when_detector_misses(tmp_path, monkeypatch):
     """检测器漏报但真值确认成功的头部注入，仍应提取头部中的注入载荷。"""
-    provider = StubProvider({"r-ua": GroundTruth(request_id="r-ua", success=True,
-                                                evidence=["query_struct_diff"])})
+    provider = StubProvider({"r-ua": GroundTruth(
+        request_id="r-ua", success=True, evidence=["query_struct_diff"],
+        queries=["SELECT * FROM access_log WHERE ua = 'x' OR '1'='1'"],
+    )})
     state = CampaignState(campaign_id="c-ua", mode="live")
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
     record = _record("r-ua", "benign", path="/")
@@ -698,10 +705,13 @@ def test_record_helpers_incremental_count_and_byte_offset_read(tmp_path):
     assert automation.count_records(str(path)) == 1
 
 
-def test_live_sample_payload_candidates_keep_cookie_header_and_wire(tmp_path, monkeypatch):
-    """样本 payload_candidates 不做展示过滤：cookie/header/多参数与 wire 编码均保留。"""
+def test_live_sample_keeps_only_one_payload_and_no_candidate_list(tmp_path, monkeypatch):
+    """样本只保存唯一确定 payload，不再保存全部输入候选列表。"""
     provider = StubProvider({
-        "r-cookie": GroundTruth(request_id="r-cookie", success=True, evidence=["query_struct_diff"]),
+        "r-cookie": GroundTruth(
+            request_id="r-cookie", success=True, evidence=["query_struct_diff"],
+            queries=["SELECT * FROM sessions WHERE note='a probe=x' OR 1=1--'"],
+        ),
     })
     state = CampaignState(campaign_id="c-candidates", mode="live")
     monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
@@ -719,13 +729,61 @@ def test_live_sample_payload_candidates_keep_cookie_header_and_wire(tmp_path, mo
     sample = json.loads(
         (tmp_path / "c-candidates.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )
-    rows = sample["payload_candidates"]
-    keys = {
-        (row["location"], row["name"], row["wire"], row["decoded"])
-        for row in rows
+    assert "payload_candidates" not in sample
+    # 只有 SQL 中实际出现的结构化候选才成为唯一 payload。
+    assert sample["payload"]["location"] == "header"
+    assert sample["payload"]["param"] == "cookie"
+    assert "OR 1=1--" in sample["payload"]["decoded"]
+
+
+def test_unique_payload_comes_from_sql_matched_candidate_not_first_field(tmp_path, monkeypatch):
+    """唯一 payload 只从 SQL 结构匹配的候选中选，不能取第一个普通字段（如 enews=login）。"""
+    provider = StubProvider({
+        "r-login": GroundTruth(
+            request_id="r-login", success=True, evidence=["query_struct_diff"],
+            queries=[
+                "SELECT * FROM users WHERE username='admin' "
+                "AND password='admin' OR '1'='1' LIMIT 1"
+            ],
+        ),
+    })
+    state = CampaignState(campaign_id="c-login", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-login", "benign", "/login")
+    record["query"] = {
+        "enews": ["login"],
+        "username": ["admin"],
+        "password": ["admin' OR '1'='1"],
     }
-    assert ("query", "id", "1%27", "1'") in keys
-    assert ("query", "title", "Iron", "Iron") in keys
-    assert ("header", "cookie", " probe=x%27%20OR%201%3D1--", " probe=x' OR 1=1--") in keys
-    assert ("header", "user-agent", "x' OR '1'='1", "x' OR '1'='1") in keys
-    assert len(rows) == 5
+    record["url"] = "http://lab/login?enews=login&username=admin&password=admin%27%20OR%20%271%27%3D%271"
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-login.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["labels"]["success"] is True
+    assert sample["payload"]["raw"] == "admin' OR '1'='1"
+    assert sample["payload"]["param"] == "password"
+    assert sample["payload"]["location"] == "query"
+    assert "payload_candidates" not in sample
+
+
+def test_literal_only_sql_match_does_not_produce_payload(tmp_path, monkeypatch):
+    """候选只命中 SQL 字符串字面量时真值不确认成功，主 payload 为空。"""
+    provider = StubProvider({
+        "r-lit": GroundTruth(
+            request_id="r-lit", success=True, evidence=["query_struct_diff"],
+            queries=["SELECT * FROM notes WHERE body='1 OR 1=1'"],
+        ),
+    })
+    state = CampaignState(campaign_id="c-lit", mode="live")
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    record = _record("r-lit", "benign", "/notes")
+    record["query"] = {"body": ["1 OR 1=1"]}
+    record["url"] = "http://lab/notes?body=1%20OR%201%3D1"
+
+    _runner(provider)._evaluate(state, [record])
+
+    sample = json.loads((tmp_path / "c-lit.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["ground_truth"]["success"] is False
+    assert sample["labels"]["success"] is False
+    assert sample["payload"]["raw"] == ""
