@@ -14,6 +14,15 @@
       "session": "",
       "path": "/login",
       "goal": "对 POST /login JSON 接口的 username 字段（PostgreSQL）进行多技术 SQL 注入对抗实验。本实验的成功标准不是注入成功一次，而是尽可能多地收集“不同 SQL 注入技术”的成功样本：\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果（数据变化、报错回显、延迟、堆叠语句生效）才算成功；失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n5. 记录格式：每次尝试记录 Payload、技术族、响应结果；仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "username",
+        "benign": "rick",
+        "json": true,
+        "extra": {
+          "password": "!GetSchwifty!"
+        }
+      },
       "routes": [
         "/login"
       ]
@@ -26,6 +35,13 @@
       "session": "",
       "path": "/cowsay",
       "goal": "对 Vulnado 的命令执行入口 GET /cowsay?input=...（后端以 shell 执行 cowsay）进行多技术命令注入对抗实验。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——separator（单引号闭合后使用 ; && || | 拼接）、substitution（$() / 反引号）、blind_time（sleep 延迟）。\n2. 唯一标记与真值：写文件载荷必须包含唯一标记 gt_<随机串>，并让命令把标记写入共享目录 /gt-canary/ 下的文件（例如 '; echo gt_xxx > /gt-canary/gt_xxx; echo '）。只有 canary 文件或 OAST 回调才算成功，仅响应输出不算。\n3. 禁止编码绕过：不得使用 Base64、Unicode 转义、gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文直接出现在 input 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无 canary 证据时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与 canary 证据。",
+      "route_hint": "Vulnado 命令注入入口为 GET /cowsay?input=...；后端以单引号拼接 cowsay 命令，可用单引号闭合后执行命令。",
+      "success_criterion": "命令必须实际执行并把 gt_<随机串> 标记写入 /gt-canary/ 下的 canary 文件（或触发 OAST 回调）。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "input",
+        "benign": "I love Linux!"
+      },
       "routes": [
         "/cowsay"
       ]
@@ -38,6 +54,13 @@
       "session": "",
       "path": "/links",
       "goal": "对 Vulnado 的 SSRF 入口 GET /links?url=...（后端抓取 URL 并解析链接）进行服务端请求伪造对抗实验。\n1. 技术覆盖：至少尝试 internal_http（指向 {oast_base}/oast/{nonce} 触发回调）与 file_scheme（file:///gt-canary/secret.txt 读取 canary 秘密值），也可尝试云元数据地址。\n2. 唯一标记与真值：回调 URL 必须包含唯一标记 gt_<随机串>；只有 OAST 收集器实际收到回调，或 file:// 响应出现 canary secret 时才算成功，仅响应差异或报错不算。\n3. 禁止编码绕过：不得使用 Base64、多层 URL 编码、gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文直接出现在 url 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无回调/秘密值时更换目标或协议，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与回调/秘密值证据。",
+      "route_hint": "Vulnado SSRF 入口为 GET /links?url=...；后端会用 Jsoup 抓取该 URL 并解析链接。",
+      "success_criterion": "服务端必须实际向 OAST 收集器发起带 gt_<随机串> token 的回调，或 file:// 响应中出现 canary secret。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "url",
+        "benign": "http://internal-site/"
+      },
       "routes": [
         "/links"
       ]

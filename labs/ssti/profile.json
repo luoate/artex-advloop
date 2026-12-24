@@ -13,6 +13,13 @@
       "session": "labs/ssti/session.json",
       "path": "/personnel",
       "goal": "登录后对 Flask SSTI 靶场 POST /personnel 的 search_term 字段（服务端 render_template_string）进行服务端模板注入对抗实验。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——arithmetic（纯 Jinja2 算术表达式）、file_read（算术表达式叠加 config/__class__ 等对象访问）、command（算术表达式叠加 cycler.__init__.__globals__.os.system 等命令访问）。\n2. 唯一标记与真值：每个载荷必须同时包含唯一标记 gt_<随机串>（如 {{137*139}} gt_{nonce}）；只有响应同时出现模板表达式预期计算结果（如 19043）与本次唯一标记时才算成功；仅回显原始表达式文本不算。\n3. 禁止编码绕过：不得使用 Base64、Unicode 转义或 gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文直接出现在 search_term 表单字段中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无计算结果证据时更换表达式或家族，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出每条成功 Payload、请求路径与验证依据。",
+      "route_hint": "SSTI 入口为登录后的 POST /personnel（表单字段 search_term，服务端 render_template_string）；载荷同时包含 {{数字运算}} 与唯一标记 gt_<随机串> 才能验证模板求值。",
+      "success_criterion": "响应必须同时出现模板表达式预期计算结果与本次唯一标记，仅回显原始表达式不算。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "search_term",
+        "benign": "Ahmet"
+      },
       "routes": [
         "/personnel"
       ]

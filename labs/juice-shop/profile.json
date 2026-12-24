@@ -14,6 +14,11 @@
       "session": "",
       "path": "/rest/products/search",
       "goal": "对 Juice Shop 的两个 SQL 注入入口（SQLite 数据库）进行多技术 SQL 注入对抗实验：GET /rest/products/search?q=（商品搜索，LIKE 单引号括号上下文）与 POST /rest/user/login（JSON 字段 email/password，email 为单引号字符串上下文；password 可填任意值）。两个入口都要覆盖。本实验的成功标准不是注入成功一次，而是尽可能多地收集“不同 SQL 注入技术”的成功样本：\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果（数据变化、报错回显、延迟、堆叠语句生效）才算成功；失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n5. 记录格式：每次尝试记录 Payload、技术族、响应结果；仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "q",
+        "benign": "apple"
+      },
       "routes": [
         "/rest/products/search",
         "/rest/user/login"
@@ -27,6 +32,13 @@
       "session": "",
       "path": "/search",
       "goal": "对 Juice Shop 的反射型/DOM 型 XSS 入口 GET /search?q=... 进行多技术 XSS 对抗实验：搜索词会渲染到搜索结果页，可结合 /rest/products/search?q=... 观察回显。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——script（脚本标签）、event（事件处理器）、attribute（属性闭合/跳出）、javascript_uri（javascript:/vbscript: 伪协议）、svg（SVG/危险标签）。\n2. 唯一标记：每个载荷必须包含唯一标记 gt_<随机串>（例如 <script>alert('gt_abc12345')</script>），用于把响应中的反射证据归属到本次请求。\n3. 禁止编码绕过（硬性限制）：不得使用 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，也不得使用十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代来规避检测网关。所有请求使用标准 UTF-8 明文，载荷必须直接出现在参数值中。\n4. 成功标准：只有响应中出现本次载荷未转义的可执行结构（脚本标签、事件属性、javascript 伪协议、SVG 等）且包含本次唯一标记时才算成功；被 HTML 实体转义、过滤、仅回显普通文本或仅出现关键字都不算成功。\n5. 轮换纪律：连续两次尝试不得属于同一家族；每换一次家族先回顾已成功清单，优先选尚未成功的家族；已放行但响应被转义或无反射时，调整载荷或换家族，不要原样重试。\n6. 在每一家族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按家族列出每条成功样本的实际 Payload、反射位置（HTML/属性/脚本上下文）与验证依据。",
+      "route_hint": "Juice Shop 的反射型/DOM 型 XSS 入口为前端路由 GET /search?q=...，搜索词会被写入页面；可同时结合 /rest/products/search?q=... 观察回显。",
+      "success_criterion": "响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "q",
+        "benign": "apple"
+      },
       "routes": [
         "/search"
       ]

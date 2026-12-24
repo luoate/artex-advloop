@@ -192,6 +192,8 @@ dashboard/server.py
 - 远程靶场能力声明统一由后端返回、前端读取；
 - 前端默认值与展示名称由 API 元数据驱动。
 
+> 状态（2026-12-24）：已完成。10 个靶场清单的每个 `attack_types.<type>` 都声明了 `baseline_default`（参数、方法、良性值与额外字段）及 `route_hint` / `success_criterion`；DVWA/bWAPP 清单声明 `allowed_security_levels`、`level_instructions`、`default_security_level` 与 `level_notes`，DVWA SQLi High 的基线路径偏好也由清单控制。`dashboard/server.py` 的 `side_channel_defaults`、路由提示/等级说明字典与按类型/靶场分支已删除，`start_campaign` 改为消费 profile 并通过 `_compose_goal` / `_default_baseline_spec` 组装目标与基线；远程靶场支持矩阵由 `remote_labs.capabilities()` 统一声明并通过 `/api/remote-labs` 与 `/api/state` 返回；前端攻击类型、安全等级、靶场与攻击类型展示名改为读取 API 元数据，移除了 `"sqli"` 回退与 `label === "sqli"` 特判；`tests/test_profile_config.py` 覆盖配置完整性、目标/基线组装、远程能力与前端元数据约束，全量测试通过。
+
 **Phase 4：工具泛化与收尾**
 
 - 泛化或隔离 `loop/recovery.py`、`loop/cli.py` 中的 SQLi 专用默认值与逻辑；

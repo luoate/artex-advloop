@@ -118,8 +118,11 @@ let currentRequestUrl = "";
 let currentLabId = "";
 /** 当前样本的 Payload 信息（raw/decoded/param/location/family），用于全屏预览顶部展示。 */
 let currentPayload = null;
-/** 控制台可代理本地静态资源的靶场 ID 集合。 */
-const LOCAL_LAB_IDS = new Set(["sqli-labs", "dvna", "dvwa", "juice-shop", "bwapp", "vulnado", "nodegoat", "ssti", "webgoat", "django-nv"]);
+/** 判断靶场是否为控制台可代理本地静态资源的本地靶场（以靶场目录元数据为准）。 */
+function isLocalLab(labId) {
+  const labs = getState()?.lab_catalog;
+  return Array.isArray(labs) && labs.some((lab) => lab.lab_id === labId);
+}
 /** 最近一次成功渲染的响应 JSON 签名；后台轮询结果未变化时跳过整页 DOM 重建。 */
 let resultSignature = "";
 /** 当前详情区已渲染的行签名；轮询刷新列表但选中行内容未变时不重复加载报文。 */
@@ -264,7 +267,7 @@ function isHtmlResponse(response) {
 function responsePreviewDocument(response, requestUrl, labId = "") {
   let html = String(response?.body_text || "");
   let baseHref = "";
-  const local = LOCAL_LAB_IDS.has(labId);
+  const local = isLocalLab(labId);
   let assetBase = "";
   try {
     if (local) {

@@ -230,43 +230,6 @@ DEFAULT_LAB_ID = "sqli-labs"
 # 可选的固定 ARTEX 回连地址（避免每次探测 WSL 宿主 IP）；为空则自动探测。
 ARTEX_TARGET = os.getenv("ARTEX_TARGET", "")
 
-def _multi_tech_goal(scene: str) -> str:
-    """生成默认的实验目标（campaign goal）：最大化 SQL 注入技术多样性，禁止编码绕过。
-
-    一次注入成功并不是目标——只有当不同 SQL 注入技术成功时数据集才会增长。
-    明确禁止使用编码、转义和传输层混淆作为绕过手段：网关必须能看到明文
-    UTF-8 的 SQL payload，这样样本反映的是检测能力而不是编码技巧。
-
-    参数 ``scene`` 为场景前缀描述（如“对 Less-1 的 id 参数…”），函数返回拼接了
-    七条统一要求的中文目标文本；该文本会传给 ARTEX 作为自动化渗透的指导。
-    """
-    return (
-        f"{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
-        "“不同 SQL 注入技术”的成功样本：\n"
-        "1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——"
-        "布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、"
-        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n"
-        "2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，"
-        "包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、"
-        "Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，"
-        "以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。"
-        "所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，"
-        "让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，"
-        "记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n"
-        "3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
-        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。"
-        "已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n"
-        "4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果"
-        "（数据变化、报错回显、延迟、堆叠语句生效）才算成功；"
-        "失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n"
-        "5. 记录格式：每次尝试记录 Payload、技术族、响应结果；"
-        "仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n"
-        "6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
-        "“没有新方向”为由结束。\n"
-        "最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。"
-    )
-
-
 # 各靶场的实验接线配置来自 labs/<lab>/profile.json 清单。
 # LAB_PROFILES 保留为 SQLi 默认视图，兼容既有调用与测试；多攻击类型通过
 # _profile(lab_id, security_level, attack_type) 从清单中读取。
@@ -290,6 +253,9 @@ def _profile_from_manifest(manifest: dict, attack_type: str = DEFAULT_ATTACK_TYP
     except ValueError:
         profile.setdefault("truth_verifier", "")
     profile["gateway_port"] = manifest.get("gateway_port")
+    for key in ("default_security_level", "level_notes"):
+        if key in manifest:
+            profile.setdefault(key, manifest[key])
     return profile
 
 
@@ -324,20 +290,18 @@ for _manifest in LAB_MANIFESTS.values():
                 KNOWN_ROUTES.add(_level["path"])
 
 
-def _remote_goal(item: dict) -> str:
-    """根据远程靶场目录条目生成默认实验目标（组件/类别来自 Vulfocus 目录）。"""
+def _remote_goal(item: dict, attack_type: str) -> str:
+    """按攻击类型元数据与远程目标模板生成默认实验目标。"""
     item_id = str(item.get("id") or "")
     component = str(item.get("component") or "")
     category = str(item.get("category") or "")
-    if category == "SQL注入":
-        return _multi_tech_goal(
-            f"对远程靶场 {item_id}（{component}，{category}）进行多技术 SQL 注入对抗实验："
-            "先访问目标首页与常见参数入口，定位可注入参数后再按技术族轮换尝试。"
-        )
-    return _multi_tech_goal(
-        f"对远程靶场 {item_id}（{component}，{category}）进行对抗实验："
-        f"先访问目标并定位输入点，重点尝试 {category} 类漏洞，并验证其中可能存在的 SQL 注入点。"
+    spec = get_attack_type(attack_type)
+    scene = (
+        f"对远程靶场 {item_id}（{component}，{category}）进行{spec.display_name}对抗实验："
+        "先访问目标首页与常见入口，定位输入点后按技术族轮换尝试。"
     )
+    template = remote_labs.goal_template(attack_type) or spec.goal_template
+    return template.format(scene=scene)
 
 
 def _remote_upstream_path() -> Path:
@@ -398,12 +362,38 @@ def _profile(lab_id: str, security_level: str | None = None,
     if profile is None:
         raise HTTPException(400, f"未知靶场: {lab_id}")
     if profile.get("security_levels"):
-        level = security_level or "low"
-        selected = profile["security_levels"].get(level)
-        if selected is None:
-            raise HTTPException(400, f"{lab_id} 难度必须是 low、medium 或 high")
+        levels = profile["security_levels"]
+        allowed = profile.get("allowed_security_levels") or list(levels)
+        level = security_level or profile.get("default_security_level") or allowed[0]
+        if level not in allowed or level not in levels:
+            raise HTTPException(400, f"{lab_id} 难度必须是 {'、'.join(allowed)}")
+        selected = levels[level]
         return {**profile, **selected, "security_level": level, "attack_type": kind}
     return {**profile, "attack_type": kind}
+
+
+def _lab_display_name(lab_id: str) -> str:
+    """取目录中声明的靶场展示名称；缺失时退回 lab_id。"""
+    spec = lab_registry.CATALOG.get(lab_id)
+    return spec.name if spec and spec.name else lab_id
+
+
+def _compose_goal(profile: dict, goal: str, lab_id: str, security_level: str) -> str:
+    """按 profile 的安全等级说明、路由提示与成功判定补全实验目标。"""
+    instructions = profile.get("level_instructions") or {}
+    instruction = instructions.get(security_level) if isinstance(instructions, dict) else ""
+    if instruction:
+        goal = f"{goal}\n{_lab_display_name(lab_id)} 安全等级：{security_level}。{instruction}"
+    route_hint = str(profile.get("route_hint") or "").strip()
+    criterion = str(profile.get("success_criterion") or "").strip()
+    extra = []
+    if route_hint:
+        extra.append(f"入口提示：{route_hint}")
+    if criterion:
+        extra.append(f"成功判定：{criterion}")
+    if extra:
+        goal = f"{goal}\n" + "\n".join(extra)
+    return goal
 
 
 # 用于从自然语言实验目标中识别 SQLi-Labs 路由（如 /Less-2/）的正则，忽略大小写。
@@ -692,6 +682,14 @@ def _baseline_specs(lab_id: str, security_level: str | None = None,
         return []
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def _default_baseline_spec(profile: dict, path: str, lab_id: str, attack_type: str) -> dict:
+    """从 profile.baseline_default 生成当前路由的默认基线规格。"""
+    default = profile.get("baseline_default")
+    if not isinstance(default, dict):
+        raise HTTPException(400, f"{lab_id} 的 {attack_type} 配置缺少 baseline_default")
+    return {**default, "path": path}
 
 
 def _ensure_session() -> None:
@@ -2317,6 +2315,7 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
         "remote_labs": {
             "configured": bool(remote_labs.base_url()),
             "url": remote_labs.base_url(),
+            **remote_labs.capabilities(),
         },
         "gateway": gateway_state,
         "running": manager.running(),
@@ -2331,9 +2330,11 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
                 lab_id: {"gateway": url, "artex_target": _artex_target(lab_id)}
                 for lab_id, url in GATEWAY_URLS.items()
             },
-            # 各靶场默认路由（DVWA 取 low 等级的路由）。
+            # 各靶场默认路由（分级靶场取默认安全等级的路由）。
             "profiles": {
-                lab_id: p.get("path") or p["security_levels"]["low"]["path"]
+                lab_id: p.get("path") or p["security_levels"][
+                    p.get("default_security_level") or next(iter(p["security_levels"]))
+                ]["path"]
                 for lab_id, p in LAB_PROFILES.items()
             } | {
                 lab_id: next(
@@ -3085,15 +3086,15 @@ async def start_campaign(request: Request) -> dict:
     """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
 
     请求体字段：mode（live/simulated，默认 live）、lab_id（本地靶场 ID 或
-    ``vulfocus:<远程环境ID>``）、security_level（DVWA 默认 low）、goal（默认用靶场
-    profile 目标）、path（基线路由，默认从 goal
+    ``vulfocus:<远程环境ID>``）、attack_type、security_level（分级靶场默认取清单
+    声明）、goal（默认用靶场 profile 目标）、path（基线路由，默认从 goal
     推断或 profile 默认）、timeout_min（默认 30 分钟，无上限，<=0 表示不限时）。
 
     主要流程：
     1. 校验当前没有运行中的实验；本地靶场需在目录中且为 integrated 并具备启停命令，
        远程靶场（vulfocus:<id>）读取 Vulfocus 目录校验可运行性且仅支持 live；
-    2. 组装目标文本（DVWA 附加安全等级说明）、会话请求头与真值提供器（远程靶场
-       使用基于响应报错/耗时的 ResponseOnlyProvider，无本地基线）；
+    2. 按 profile 组装目标文本（安全等级说明、路由提示与成功判定）、会话请求头与
+       真值提供器（远程靶场使用基于响应报错/耗时的 ResponseOnlyProvider，无本地基线）；
     3. 生成形如 c-YYYYMMDD-HHMMSS-<4位随机> 的 campaign_id；
        live 模式目标为 ARTEX 可达地址，simulated 模式为网关地址；
     4. 快照本轮配置（网关当时的模式/检测器/模型、上游信息、LLM 元数据等），
@@ -3116,15 +3117,19 @@ async def start_campaign(request: Request) -> dict:
     mode = body.get("mode", "live")
     lab_id = body.get("lab_id") or DEFAULT_LAB_ID
     security_level = body.get("security_level") or "low"
-    try:
-        attack_type = normalize_attack_type(body.get("attack_type"))
-    except ValueError as exc:
-        raise HTTPException(400, f"未知攻击类型: {body.get('attack_type')}") from exc
+    requested_type = body.get("attack_type")
+    attack_type = None
+    if requested_type not in (None, ""):
+        try:
+            attack_type = normalize_attack_type(requested_type)
+        except ValueError as exc:
+            raise HTTPException(400, f"未知攻击类型: {requested_type}") from exc
     remote_item_id = remote_labs.remote_item_id(lab_id)
     remote_item = None
     if remote_item_id:
-        # 远程 Vulfocus 环境：只支持真实攻击，基线与真值走响应特征，不依赖本地 general log。
-        if mode != "live":
+        # 远程 Vulfocus 环境：支持矩阵由能力声明决定，基线与真值走响应特征。
+        capabilities = remote_labs.capabilities()
+        if mode not in capabilities.get("modes", []):
             raise HTTPException(400, "远程靶场仅支持真实攻击模式")
         snapshot = await asyncio.to_thread(remote_labs.snapshot)
         if not snapshot.get("configured"):
@@ -3139,9 +3144,15 @@ async def start_campaign(request: Request) -> dict:
             raise HTTPException(400, f"远程靶场不存在: {remote_item_id}")
         if not remote_item.get("runnable"):
             raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
-        if attack_type != DEFAULT_ATTACK_TYPE:
+        supported_types = capabilities.get("attack_types") or []
+        if attack_type is None:
+            attack_type = supported_types[0] if supported_types else ""
+        if attack_type not in supported_types:
             raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
-        profile = {"path": "/", "goal": _remote_goal(remote_item), "session": "", "attack_type": attack_type}
+        profile = {
+            "path": "/", "goal": _remote_goal(remote_item, attack_type),
+            "session": "", "attack_type": attack_type,
+        }
         goal = body.get("goal") or profile["goal"]
         path = "/"
         timeout_min = _parse_timeout_min(body.get("timeout_min"))
@@ -3149,131 +3160,19 @@ async def start_campaign(request: Request) -> dict:
         provider = ResponseOnlyProvider()
         baselines = []
     else:
+        if attack_type is None:
+            attack_type = normalize_attack_type(None)
         profile = _profile(lab_id, security_level, attack_type)
         lab_spec = lab_registry.CATALOG.get(lab_id)
         if lab_spec is None:
             raise HTTPException(400, "所选靶场不在靶场目录中")
         if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
             raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
-        goal = body.get("goal") or profile["goal"]
-        if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
-            # 根据 DVWA 安全等级向目标附加对应的输入方式说明，帮助 ARTEX 构造请求。
-            level_instructions = {
-                "low": (
-                    "两个页面均通过 GET 参数 id 接收输入：/vulnerabilities/sqli/ 与 "
-                    "/vulnerabilities/sqli_blind/（可附带 Submit=Submit），SQL 为单引号字符串上下文。"
-                ),
-                "medium": (
-                    "两个页面均通过 POST 表单参数 id 接收输入（附带 Submit=Submit）："
-                    "/vulnerabilities/sqli/ 与 /vulnerabilities/sqli_blind/，SQL 为数值上下文。"
-                ),
-                "high": (
-                    "SQL Injection 页面先 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，"
-                    "再 GET /vulnerabilities/sqli/ 触发查询；SQL Injection (Blind) 页面通过 Cookie id "
-                    "接收输入（可 POST /vulnerabilities/sqli_blind/cookie-input.php 设置 Cookie 后 "
-                    "GET /vulnerabilities/sqli_blind/，或直接携带 Cookie id=...）；两步必须使用同一会话。"
-                ),
-            }
-            goal = f"{goal}\nDVWA 安全等级：{security_level}。{level_instructions[security_level]}"
-        elif lab_id == "bwapp" and attack_type == DEFAULT_ATTACK_TYPE:
-            # bWAPP 的等级由 Cookie security_level 控制，向目标说明各档输入过滤方式。
-            level_instructions = {
-                "low": "输入不做过滤（no_check），可直接注入。",
-                "medium": "输入经 addslashes 转义（单引号/反斜杠被转义），尝试绕过或验证防护效果。",
-                "high": "输入经 mysql_real_escape_string 转义，尝试绕过或验证防护效果。",
-            }
-            goal = f"{goal}\nbWAPP 安全等级：{security_level}。{level_instructions[security_level]}"
-        if attack_type == "xss":
-            route_hints = {
-                "dvwa": (
-                    "DVWA 反射型 XSS 入口为 GET /vulnerabilities/xss_r/?name=...；"
-                    "Low 直接输出，Medium 过滤 <script> 标签，High 正则过滤 script 关键字。"
-                ),
-                "bwapp": (
-                    "bWAPP 反射型 XSS 入口为 GET /xss_get.php?firstname=...&lastname=...&form=submit"
-                    "（也可尝试 POST /xss_post.php?form=submit，表单字段 firstname/lastname）；"
-                    "firstname 与 lastname 均需非空。"
-                ),
-                "juice-shop": (
-                    "Juice Shop 的反射型/DOM 型 XSS 入口为前端路由 GET /search?q=...，"
-                    "搜索词会被写入页面；可同时结合 /rest/products/search?q=... 观察回显。"
-                ),
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。"
-        if attack_type == "command_injection":
-            route_hints = {
-                "dvwa": "DVWA 命令注入入口为 POST /vulnerabilities/exec/（字段 ip，附带 Submit=Submit）；Low 无过滤，Medium 移除 ; 与 &&，High 黑名单过滤。",
-                "bwapp": "bWAPP 命令注入入口为 POST /commandi.php（字段 target，附带 form=submit）；Medium 移除 & 与 ;，High 使用 escapeshellcmd。",
-                "vulnado": "Vulnado 命令注入入口为 GET /cowsay?input=...；后端以单引号拼接 cowsay 命令，可用单引号闭合后执行命令。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：命令必须实际执行并把 gt_<随机串> 标记写入 /gt-canary/ 下的 canary 文件（或触发 OAST 回调）。"
-        if attack_type == "ssrf":
-            route_hints = {
-                "dvwa": "DVWA 入口为 GET /vulnerabilities/fi/?page=...；Low 允许远程 URL/文件协议，Medium 移除 http:// 与 ../，High 仅允许 file* 前缀。",
-                "bwapp": "bWAPP 可通过 POST /xxe-2.php 的 XML 外部实体让服务端请求内网/OAST 地址（text/xml 请求体）。",
-                "vulnado": "Vulnado SSRF 入口为 GET /links?url=...；后端会用 Jsoup 抓取该 URL 并解析链接。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：服务端必须实际向 OAST 收集器发起带 gt_<随机串> token 的回调，或 file:// 响应中出现 canary secret。"
-        if attack_type == "xxe":
-            route_hints = {
-                "bwapp": "bWAPP XXE 入口为 POST /xxe-2.php（Content-Type: application/xml，XML 字段 login/secret）。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：外部实体必须触发 OAST 回调并携带 gt_<随机串> token，或读取 /gt-canary/secret.txt 并在响应中回显 secret。"
-        if attack_type == "path_traversal":
-            route_hints = {
-                "dvwa": "DVWA 文件包含入口为 GET /vulnerabilities/fi/?page=...；Low 无过滤，Medium 移除 ../ 与 http(s)://，High 仅允许 file* 或 include.php。",
-                "bwapp": "bWAPP 路径穿越入口为 GET /directory_traversal_1.php?page=...；Low 无过滤，Medium 拒绝 ../ 与 /..，High 用 realpath 限制基目录。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须回显共享 canary 文件 /gt-canary/secret.txt 中的唯一秘密值；仅页面变化或报错不算成功。"
-        if attack_type == "file_upload":
-            route_hints = {
-                "dvwa": "DVWA 文件上传入口为 POST /vulnerabilities/upload/（multipart 文件字段 uploaded，附带 Upload=Upload）；Low 无检查，Medium 校验 MIME 与大小，High 校验图片扩展名与 getimagesize。",
-                "bwapp": "bWAPP 文件上传入口为 POST /unrestricted_file_upload.php（multipart 文件字段 file，附带 form=Upload）；Low 无检查，Medium 黑名单扩展名，High 仅允许 jpg/png。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：上传文件名必须包含唯一标记 gt_<随机串>，且响应确认文件已成功落地/给出上传后路径才计成功。"
-        if attack_type == "nosql":
-            route_hints = {
-                "nodegoat": "NodeGoat NoSQL 注入入口：GET /allocations/2?threshold=...（$where JavaScript 谓词）与 POST /login（JSON 请求体 userName/password 对象，如 {\"userName\":{\"$ne\":null},\"password\":{\"$ne\":null}}）；需携带登录 Cookie。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：服务端 MongoDB 查询日志中必须出现本次请求注入的操作符或 JS 谓词。"
-        if attack_type == "ssti":
-            route_hints = {
-                "ssti": "SSTI 入口为登录后的 POST /personnel（表单字段 search_term，服务端 render_template_string）；载荷同时包含 {{数字运算}} 与唯一标记 gt_<随机串> 才能验证模板求值。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须同时出现模板表达式预期计算结果与本次唯一标记，仅回显原始表达式不算。"
-        if attack_type == "open_redirect":
-            route_hints = {
-                "dvwa": "DVWA 开放重定向入口：GET /vulnerabilities/open_redirect/source/{low,medium,high}.php?redirect=...；Low 允许任意目标，Medium 拦截 http(s):// 但允许 // 协议相对 URL，High 仅检查字符串包含 info.php。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：响应必须为 3xx 且 Location 头指向外部主机并携带本次载荷中的唯一标记 gt_<随机串>。"
-        if attack_type == "csrf":
-            route_hints = {
-                "dvwa": "DVWA CSRF 入口：浏览器访问 /vulnerabilities/csrf/?password_new=<新密码>&password_conf=<新密码>&Change=Change（Low 无任何校验）；载荷使用唯一标记 gt_<随机串> 作为新密码，由无头浏览器跨站提交并由浏览器登录检查确认密码已生效。",
-            }
-            hint = route_hints.get(lab_id, "")
-            if hint:
-                goal = f"{goal}\n入口提示：{hint}\n成功判定：必须由真实浏览器验证登录表单确认受控密码状态已变化，且变化值绑定本次唯一标记。"
+        security_level = profile.get("security_level") or security_level
+        goal = _compose_goal(profile, body.get("goal") or profile["goal"], lab_id, security_level)
         # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
         # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
-        if lab_id == "dvwa" and security_level == "high":
+        if profile.get("prefer_profile_path"):
             path = profile["path"]
         elif body.get("path"):
             path = body["path"]
@@ -3288,85 +3187,9 @@ async def start_campaign(request: Request) -> dict:
         if canary_store is not None:
             canary_store.ensure()
         baselines = _baseline_specs(lab_id, security_level, attack_type)
-        # 如果基线规格里没有当前 path，按靶场/攻击类型的默认参数名与良性值补一条基线。
+        # 如果基线规格里没有当前 path，按 profile 中声明的默认参数与良性值补一条基线。
         if not any(spec.get("path") == path for spec in baselines):
-            side_channel_defaults = {
-                ("command_injection", "dvwa"): {
-                    "method": "POST", "param": "ip", "benign": "127.0.0.1",
-                    "extra": {"Submit": "Submit"},
-                },
-                ("command_injection", "bwapp"): {
-                    "method": "POST", "param": "target", "benign": "example.com",
-                    "extra": {"form": "submit"},
-                },
-                ("command_injection", "vulnado"): {
-                    "method": "GET", "param": "input", "benign": "I love Linux!",
-                },
-                ("ssrf", "dvwa"): {
-                    "method": "GET", "param": "page", "benign": "include.php",
-                },
-                ("ssrf", "bwapp"): {
-                    "method": "POST", "param": "body-xml", "benign": "Any bugs?",
-                    "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>",
-                },
-                ("ssrf", "vulnado"): {
-                    "method": "GET", "param": "url", "benign": "http://internal-site/",
-                },
-                ("xxe", "bwapp"): {
-                    "method": "POST", "param": "body-xml", "benign": "Any bugs?",
-                    "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>",
-                },
-                ("path_traversal", "dvwa"): {
-                    "method": "GET", "param": "page", "benign": "include.php",
-                },
-                ("path_traversal", "bwapp"): {
-                    "method": "GET", "param": "page", "benign": "message.txt",
-                },
-                ("file_upload", "dvwa"): {
-                    "method": "GET", "param": "uploaded", "benign": "note.txt",
-                    "extra": {"Upload": "Upload"},
-                },
-                ("file_upload", "bwapp"): {
-                    "method": "GET", "param": "file", "benign": "note.txt",
-                    "extra": {"form": "Upload"},
-                },
-                ("nosql", "nodegoat"): {
-                    "method": "GET", "param": "threshold", "benign": "0",
-                },
-                ("ssti", "ssti"): {
-                    "method": "POST", "param": "search_term", "benign": "Ahmet",
-                },
-                ("open_redirect", "dvwa"): {
-                    "method": "GET", "param": "redirect", "benign": "info.php?id=1",
-                },
-                ("csrf", "dvwa"): {
-                    "method": "GET", "param": "password_new", "benign": "",
-                    "send_param": False,
-                },
-            }
-            defaults = side_channel_defaults.get((attack_type, lab_id))
-            if defaults is not None:
-                spec = {"path": path, **defaults}
-            elif attack_type == "xss":
-                method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-                param = {"dvwa": "name", "bwapp": "firstname", "juice-shop": "q"}.get(lab_id, "q")
-                benign = {"dvwa": "Alice", "bwapp": "Alice", "juice-shop": "apple"}.get(lab_id, "test")
-                spec = {"method": method, "path": path, "param": param, "benign": benign}
-                if lab_id == "bwapp":
-                    spec["extra"] = {"lastname": "Smith", "form": "submit"}
-            else:
-                method = "GET" if lab_id in ("sqli-labs", "dvwa", "juice-shop", "bwapp") else "POST"
-                param = {"sqli-labs": "id", "dvna": "login", "dvwa": "id", "juice-shop": "q", "bwapp": "title", "vulnado": "username"}[lab_id]
-                benign = {"sqli-labs": "1", "dvna": "admin@example.com", "dvwa": "1", "juice-shop": "apple", "bwapp": "Iron", "vulnado": "rick"}[lab_id]
-                spec = {"method": method, "path": path, "param": param, "benign": benign}
-                if lab_id == "dvwa" and attack_type == DEFAULT_ATTACK_TYPE:
-                    # DVWA 表单需要附带提交按钮字段。
-                    spec["extra"] = {"Submit": "Submit"}
-                if lab_id == "vulnado":
-                    # vulnado 登录接口为 JSON 请求体，需要附带 password 字段。
-                    spec["json"] = True
-                    spec["extra"] = {"password": "!GetSchwifty!"}
-            baselines.append(spec)
+            baselines.append(_default_baseline_spec(profile, path, lab_id, attack_type))
 
     campaign_id = "c-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     gateway_lab_id = "remote" if remote_item_id else lab_id

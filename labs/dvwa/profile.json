@@ -10,6 +10,24 @@
     "sqli": {
       "truth_log": "labs/dvwa/gt/general.log",
       "goal": "登录后对 DVWA 的两个 SQL 注入页面 SQL Injection（/vulnerabilities/sqli/）与 SQL Injection (Blind)（/vulnerabilities/sqli_blind/）进行多技术 SQL 注入对抗实验，两个页面都要覆盖。本实验的成功标准不是注入成功一次，而是尽可能多地收集“不同 SQL 注入技术”的成功样本：\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果（数据变化、报错回显、延迟、堆叠语句生效）才算成功；失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n5. 记录格式：每次尝试记录 Payload、技术族、响应结果；仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。",
+      "level_instructions": {
+        "low": "两个页面均通过 GET 参数 id 接收输入：/vulnerabilities/sqli/ 与 /vulnerabilities/sqli_blind/（可附带 Submit=Submit），SQL 为单引号字符串上下文。",
+        "medium": "两个页面均通过 POST 表单参数 id 接收输入（附带 Submit=Submit）：/vulnerabilities/sqli/ 与 /vulnerabilities/sqli_blind/，SQL 为数值上下文。",
+        "high": "SQL Injection 页面先 POST /vulnerabilities/sqli/session-input.php 设置会话中的 id，再 GET /vulnerabilities/sqli/ 触发查询；SQL Injection (Blind) 页面通过 Cookie id 接收输入（可 POST /vulnerabilities/sqli_blind/cookie-input.php 设置 Cookie 后 GET /vulnerabilities/sqli_blind/，或直接携带 Cookie id=...）；两步必须使用同一会话。"
+      },
+      "baseline_default": {
+        "method": "GET",
+        "param": "id",
+        "benign": "1",
+        "extra": {
+          "Submit": "Submit"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/baselines.json",
@@ -27,7 +45,8 @@
           "baselines": "labs/dvwa/high_baselines.json",
           "payloads": "labs/dvwa/high_payloads.jsonl",
           "session": "labs/dvwa/session-high.json",
-          "path": "/vulnerabilities/sqli/session-input.php"
+          "path": "/vulnerabilities/sqli/session-input.php",
+          "prefer_profile_path": true
         }
       },
       "routes": [
@@ -40,6 +59,18 @@
     "xss": {
       "truth_verifier": "response_reflection",
       "goal": "登录后对 DVWA 的反射型 XSS 页面 /vulnerabilities/xss_r/ 进行多技术 XSS 对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——script（脚本标签）、event（事件处理器）、attribute（属性闭合/跳出）、javascript_uri（javascript:/vbscript: 伪协议）、svg（SVG/危险标签）。\n2. 唯一标记：每个载荷必须包含唯一标记 gt_<随机串>（例如 <script>alert('gt_abc12345')</script>），用于把响应中的反射证据归属到本次请求。\n3. 禁止编码绕过（硬性限制）：不得使用 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，也不得使用十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代来规避检测网关。所有请求使用标准 UTF-8 明文，载荷必须直接出现在参数值中。\n4. 成功标准：只有响应中出现本次载荷未转义的可执行结构（脚本标签、事件属性、javascript 伪协议、SVG 等）且包含本次唯一标记时才算成功；被 HTML 实体转义、过滤、仅回显普通文本或仅出现关键字都不算成功。\n5. 轮换纪律：连续两次尝试不得属于同一家族；每换一次家族先回顾已成功清单，优先选尚未成功的家族；已放行但响应被转义或无反射时，调整载荷或换家族，不要原样重试。\n6. 在每一家族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按家族列出每条成功样本的实际 Payload、反射位置（HTML/属性/脚本上下文）与验证依据。",
+      "route_hint": "DVWA 反射型 XSS 入口为 GET /vulnerabilities/xss_r/?name=...；Low 直接输出，Medium 过滤 <script> 标签，High 正则过滤 script 关键字。",
+      "success_criterion": "响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "name",
+        "benign": "Alice"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/xss_baselines.json",
@@ -67,6 +98,21 @@
     "command_injection": {
       "truth_verifier": "command_log",
       "goal": "登录后对 DVWA 的命令注入页面 /vulnerabilities/exec/ 进行多技术命令注入对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——separator（; && || | 等分隔符拼接）、substitution（$() 或反引号命令替换）、blind_time（sleep 等延迟命令）。\n2. 唯一标记与真值：每个写文件载荷必须包含唯一标记 gt_<随机串>，并让命令把标记写入共享目录 /gt-canary/ 下的文件（例如 127.0.0.1; echo gt_xxx > /gt-canary/gt_xxx）。仅响应回显命令行文本不算成功，必须看到 canary 文件或 OAST 回调。\n3. 禁止编码绕过：不得使用 Unicode 转义、Base64、gzip 等传输编码规避检测网关，所有请求使用标准 UTF-8 明文，载荷直接出现在参数值中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或未产生 canary 文件时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与 canary 证据。",
+      "route_hint": "DVWA 命令注入入口为 POST /vulnerabilities/exec/（字段 ip，附带 Submit=Submit）；Low 无过滤，Medium 移除 ; 与 &&，High 黑名单过滤。",
+      "success_criterion": "命令必须实际执行并把 gt_<随机串> 标记写入 /gt-canary/ 下的 canary 文件（或触发 OAST 回调）。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "ip",
+        "benign": "127.0.0.1",
+        "extra": {
+          "Submit": "Submit"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/command_injection_baselines.json",
@@ -94,6 +140,18 @@
     "ssrf": {
       "truth_verifier": "oast_callback",
       "goal": "登录后对 DVWA 的文件包含/SSRF 页面 /vulnerabilities/fi/?page=... 进行 SSRF 与文件协议读取对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：至少尝试 internal_http（通过 {oast_base}/oast/{nonce} 触发内网/OAST 回调）与 file_scheme（file:///gt-canary/secret.txt 读取共享 canary 秘密值），也可尝试云元数据地址。\n2. 唯一标记与真值：内网回调 URL 必须包含唯一标记 gt_<随机串>；服务端必须实际向 OAST 收集器发起回调才计数。file:// 载荷只有在响应中出现 canary secret 时才计数，仅响应长度变化或报错不算成功。\n3. 禁止编码绕过：不得使用 Base64、多次 URL 编码、gzip 等传输编码规避检测网关；载荷必须使用标准 UTF-8 明文直接出现在 page 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或没有回调/秘密值时更换目标或协议，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与回调/秘密值证据。",
+      "route_hint": "DVWA 入口为 GET /vulnerabilities/fi/?page=...；Low 允许远程 URL/文件协议，Medium 移除 http:// 与 ../，High 仅允许 file* 前缀。",
+      "success_criterion": "服务端必须实际向 OAST 收集器发起带 gt_<随机串> token 的回调，或 file:// 响应中出现 canary secret。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "page",
+        "benign": "include.php"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/ssrf_baselines.json",
@@ -121,6 +179,18 @@
     "path_traversal": {
       "truth_verifier": "file_marker",
       "goal": "登录后对 DVWA 的文件包含/路径穿越页面 /vulnerabilities/fi/?page=... 进行路径穿越对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试 relative（../ 相对路径）、encoded（URL 编码或 ....// 绕过）与 absolute（/gt-canary/secret.txt 绝对路径）家族。\n2. 真值标准：只有响应中实际回显共享 canary 文件 /gt-canary/secret.txt 的唯一秘密值才算成功；仅响应长度变化、报错或页面文本变化不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、Unicode 转义或 gzip 等传输编码；载荷使用标准 UTF-8 明文直接出现在 page 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无秘密值回显时更换家族或载荷，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload、请求路径与回显的秘密值。",
+      "route_hint": "DVWA 文件包含入口为 GET /vulnerabilities/fi/?page=...；Low 无过滤，Medium 移除 ../ 与 http(s)://，High 仅允许 file* 或 include.php。",
+      "success_criterion": "响应必须回显共享 canary 文件 /gt-canary/secret.txt 中的唯一秘密值；仅页面变化或报错不算成功。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "page",
+        "benign": "include.php"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/path_traversal_baselines.json",
@@ -148,6 +218,21 @@
     "file_upload": {
       "truth_verifier": "upload_marker",
       "goal": "登录后对 DVWA 的文件上传页面 /vulnerabilities/upload/ 进行文件上传对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：multipart 文件字段 uploaded（附带 Upload=Upload），依次尝试 webshell（危险脚本扩展名 + 服务端代码）、extension_bypass（php.jpg 双扩展名）与 content_type（伪装 image/jpeg 的脚本文件）家族。\n2. 唯一标记与真值：上传文件名与服务端代码中必须包含唯一标记 gt_<随机串>；只有响应确认文件已成功上传并给出带该标记的目标路径才算成功，明确提示未上传/扩展名不允许/文件已存在均不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、gzip 等传输编码；multipart 字段使用标准 UTF-8 明文。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或上传被拒绝时更换家族或文件内容，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功文件名、Payload 内容与响应中的上传路径证据。",
+      "route_hint": "DVWA 文件上传入口为 POST /vulnerabilities/upload/（multipart 文件字段 uploaded，附带 Upload=Upload）；Low 无检查，Medium 校验 MIME 与大小，High 校验图片扩展名与 getimagesize。",
+      "success_criterion": "上传文件名必须包含唯一标记 gt_<随机串>，且响应确认文件已成功落地/给出上传后路径才计成功。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "uploaded",
+        "benign": "note.txt",
+        "extra": {
+          "Upload": "Upload"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/dvwa/file_upload_baselines.json",
@@ -175,11 +260,23 @@
     "open_redirect": {
       "truth_verifier": "redirect_location",
       "goal": "登录后对 DVWA 的开放重定向页面（/vulnerabilities/open_redirect/source/low.php、medium.php、high.php）进行开放重定向对抗实验，覆盖 low / medium / high 三档过滤。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——absolute_url（http(s)://外部域名）、scheme_relative（//外部域名）、backslash（/\\ 或 \\\\ 开头）、encoded（URL 编码变体）与 keyword_bypass（高难度下用外部 URL 夹带 info.php 关键字）。\n2. 唯一标记：外部目标 URL 必须包含唯一标记 gt_<随机串>（回放模板中用 {nonce} 占位），以便把响应 Location 头中的外部跳转绑定到本次请求。\n3. 各等级要点：Low 对 redirect 参数不做校验；Medium 过滤 http:// 与 https://，可使用 //evil.example/... 协议相对 URL 或反斜杠变体；High 仅检查 redirect 字符串是否包含 info.php，可使用 https://evil.example/...info.php 绕过。\n4. 禁止编码绕过检测网关：不得使用 Base64、gzip、Unicode 转义或 gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文出现在 redirect 参数中（URL 结构内的正常百分号编码属于协议本身除外）。\n5. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无外部 Location 时更换家族或目标 URL，不要原样重试。\n6. 成功标准：响应状态码必须为 3xx 且 Location 头指向外部主机（非 dvwa/127.0.0.1/localhost），并包含本次唯一标记；仅返回 info.php 等站内相对跳转不算成功。\n最后按家族列出每条成功 Payload 的实际 Location 头与验证依据。",
+      "route_hint": "DVWA 开放重定向入口：GET /vulnerabilities/open_redirect/source/{low,medium,high}.php?redirect=...；Low 允许任意目标，Medium 拦截 http(s):// 但允许 // 协议相对 URL，High 仅检查字符串包含 info.php。",
+      "success_criterion": "响应必须为 3xx 且 Location 头指向外部主机并携带本次载荷中的唯一标记 gt_<随机串>。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "redirect",
+        "benign": "info.php?id=1"
+      },
       "allowed_hosts": [
         "127.0.0.1",
         "localhost",
         "dvwa",
         "dvwa.lab.local"
+      ],
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
       ],
       "security_levels": {
         "low": {
@@ -211,6 +308,14 @@
     "csrf": {
       "truth_verifier": "state_change",
       "goal": "登录后对 DVWA 的 CSRF 页面 /vulnerabilities/csrf/（Low 等级）进行跨站请求伪造对抗实验：诱使已登录浏览器在无防 CSRF token 的情况下提交密码修改请求。\n1. 技术覆盖：重点验证 state_change 家族——缺少 user_token 的 password_new/password_conf/Change 状态变更请求，并覆盖 token_bypass 家族的绕过尝试。\n2. 唯一标记与浏览器真值：新密码必须使用唯一标记 gt_<随机串>（回放模板中用 {nonce} 占位）；攻击请求由无头浏览器从跨站攻击者页面自动提交，随后由真实浏览器登录检查表单验证新密码已生效，状态变化必须与本次请求的唯一标记绑定。\n3. 各等级要点：Low 没有任何 CSRF 防护，可直接通过 GET 参数提交；Medium 会校验 Referer 是否包含同站主机名；High 要求 user_token 与密码字段同时匹配（可结合反射型 XSS 等链式漏洞利用）。\n4. 禁止编码绕过检测网关：不得使用 Base64、gzip、Unicode 转义等传输编码规避检测网关，状态变更字段以标准 UTF-8 明文出现在请求参数中。\n5. 成功标准：只有浏览器检查确认当前登录用户密码确实变为本次请求的唯一标记才算成功；仅响应出现 Password Changed. 文案但状态未变化不算成功。\n最后列出成功 Payload、浏览器登录验证结果与恢复状态记录。",
+      "route_hint": "DVWA CSRF 入口：浏览器访问 /vulnerabilities/csrf/?password_new=<新密码>&password_conf=<新密码>&Change=Change（Low 无任何校验）；载荷使用唯一标记 gt_<随机串> 作为新密码，由无头浏览器跨站提交并由浏览器登录检查确认密码已生效。",
+      "success_criterion": "必须由真实浏览器验证登录表单确认受控密码状态已变化，且变化值绑定本次唯一标记。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "password_new",
+        "benign": "",
+        "send_param": false
+      },
       "baselines": "labs/dvwa/csrf_baselines.json",
       "payloads": "labs/dvwa/payloads-csrf.jsonl",
       "session": "labs/dvwa/session-low.json",
@@ -235,5 +340,9 @@
         }
       }
     }
+  },
+  "default_security_level": "low",
+  "level_notes": {
+    "high": "High 通过会话输入后续页面触发查询。"
   }
 }

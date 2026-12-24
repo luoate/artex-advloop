@@ -211,34 +211,24 @@
             <option value="remote">远程靶场 · Vulfocus</option>
           </select>
         </label>
-        <!-- 本地靶场选择：改变选择时脚本会联动显示 DVWA 难度并刷新运行提示。 -->
+        <!-- 本地靶场选择：选项由 /api/state 靶场目录填充，改变选择时联动刷新等级与提示。 -->
         <label for="runLab" id="runLabField">靶场
-          <select id="runLab">
-            <option value="sqli-labs">SQLi-Labs</option>
-            <option value="dvna">DVNA</option>
-            <option value="dvwa">DVWA</option>
-          </select>
+          <select id="runLab"></select>
         </label>
         <!-- 远程环境选择：打开弹窗时从 /api/remote-labs 读取并填充。 -->
         <label for="runRemoteLab" id="runRemoteLabField" hidden>远程环境
           <select id="runRemoteLab"></select>
         </label>
-        <!-- 攻击类型选择：选项随所选靶场支持的 attack_types 联动。 -->
+        <!-- 攻击类型选择：选项与展示名由 API 元数据及所选靶场/远程能力声明驱动。 -->
         <label for="runAttackType" id="runAttackTypeField">攻击类型
-          <select id="runAttackType">
-            <option value="sqli">SQL 注入</option>
-          </select>
+          <select id="runAttackType"></select>
         </label>
         <label for="runRemoteSearch" id="runRemoteSearchField" hidden>筛选远程环境
           <input id="runRemoteSearch" type="search" autocomplete="off" placeholder="名称 / 编号 / 类别">
         </label>
-        <!-- 安全等级选择：仅在所选靶场支持分级（DVWA/bWAPP）时显示。 -->
+        <!-- 安全等级选择：选项由所选靶场清单元数据填充，仅分级靶场显示。 -->
         <label for="runDvwaLevel" id="runDvwaLevelField" hidden>安全等级
-          <select id="runDvwaLevel">
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-          </select>
+          <select id="runDvwaLevel"></select>
         </label>
         <!-- 运行方式：live 走真实 ARTEX 攻击链路，simulated 使用固定样本回放。 -->
         <label for="runMode">运行方式
@@ -255,7 +245,7 @@
         <div class="campaign-target-note" id="runHint" role="status"></div>
         <!-- 测试目标跨占两列；留空时后端或前端使用靶场默认的多技术轮换目标。 -->
         <label class="campaign-goal" for="runGoal">本轮测试目标
-          <textarea id="runGoal" name="runGoal" autocomplete="off" placeholder="留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本…"></textarea>
+          <textarea id="runGoal" name="runGoal" autocomplete="off" placeholder="留空使用靶场默认目标（由所选靶场配置提供）。"></textarea>
           <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
         </label>
       </div>
@@ -441,7 +431,7 @@
               <div class="detector-service-grid">
                 <div><label for="detectorServiceUrl">HTTP 服务地址</label><input id="detectorServiceUrl" type="url" placeholder="http://127.0.0.1:8091"></div>
                 <div><label for="detectorServiceName">名称</label><input id="detectorServiceName" type="text" placeholder="可选"></div>
-                <div><label for="detectorServiceAttackTypes">攻击类型（逗号分隔）</label><input id="detectorServiceAttackTypes" type="text" placeholder="sqli,xss"></div>
+                <div><label for="detectorServiceAttackTypes">攻击类型（逗号分隔）</label><input id="detectorServiceAttackTypes" type="text" placeholder="攻击类型 ID，逗号分隔"></div>
               </div>
               <div class="actions detector-model-actions">
                 <button type="button" id="saveDetectorService">保存服务</button>
@@ -451,7 +441,7 @@
               <div class="detector-new-service-row">
                 <input id="newDetectorServiceUrl" type="url" placeholder="http://192.168.1.10:8091">
                 <input id="newDetectorServiceName" type="text" placeholder="名称（可选）">
-                <input id="newDetectorServiceAttackTypes" type="text" placeholder="攻击类型（默认 sqli）">
+                <input id="newDetectorServiceAttackTypes" type="text" placeholder="攻击类型 ID（可选）">
                 <button type="button" id="addDetectorService">添加</button>
               </div>
               <!-- 模型健康状态摘要，role=status 在内容变化时由读屏播报。 -->

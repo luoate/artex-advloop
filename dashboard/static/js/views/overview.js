@@ -656,20 +656,6 @@ function durationText(start, end) {
   return `${rest} 秒`;
 }
 
-// 本地靶场标识到展示名称的映射；未收录的标识（含远程 vulfocus:）按原样或专门规则处理。
-const LAB_LABELS = {
-  "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA",
-  "juice-shop": "Juice Shop", bwapp: "bWAPP", vulnado: "Vulnado",
-  nodegoat: "NodeGoat", ssti: "Flask SSTI", webgoat: "WebGoat", "django-nv": "Django.nV",
-};
-/** 攻击类型 ID 到展示名称的兜底映射；后端 /api/state 返回的名称优先。 */
-const ATTACK_TYPE_LABELS = {
-  sqli: "SQL 注入", xss: "跨站脚本", command_injection: "命令注入", ssrf: "服务端请求伪造",
-  xxe: "XML 外部实体注入", path_traversal: "路径穿越", file_upload: "文件上传",
-  nosql: "NoSQL 注入", ssti: "服务端模板注入", csrf: "跨站请求伪造",
-  open_redirect: "开放重定向",
-};
-
 /**
  * 解析实验的靶场标识与安全等级。
  * @param {object} campaign 实验记录（含 lab_id 与 config）。
@@ -690,13 +676,14 @@ function campaignLabIdentity(campaign) {
  */
 function campaignAttackType(campaign) {
   const config = campaign?.config || {};
-  return config.attack_type || campaign?.attack_type || "sqli";
+  return config.attack_type || campaign?.attack_type || "";
 }
 
 function attackTypeLabel(campaign) {
   const id = campaignAttackType(campaign);
+  if (!id) return "—";
   const known = (stateData().attack_types || []).find((item) => item.id === id);
-  return known?.display_name || ATTACK_TYPE_LABELS[id] || id;
+  return known?.display_name || id;
 }
 
 function campaignLabLabel(campaign) {
@@ -708,7 +695,8 @@ function campaignLabLabel(campaign) {
     return "Vulfocus · " + (remote.component || rawLabId.slice("vulfocus:".length));
   }
   const { labId, level } = campaignLabIdentity(campaign);
-  const name = LAB_LABELS[labId] || labId;
+  const known = (stateData().lab_catalog || []).find((item) => item.lab_id === labId);
+  const name = known?.name || labId;
   return level ? `${name} · ${level}` : name;
 }
 
@@ -1645,11 +1633,13 @@ let runAttackTypeSignature = "";
 // 远程靶场（Vulfocus）列表状态与请求序号
 let remoteLabs = {
   loaded: false, loading: false, configured: true, ok: false,
-  error: "", items: [], updatedAt: "", maxRunning: 1,
+  error: "", items: [], updatedAt: "", maxRunning: 1, attackTypes: [], modes: [],
 };
 let remoteLabsRequest = 0;
 // 远程环境下拉框选项签名（用于避免输入筛选时重复重建）
 let remoteOptionsSignature = "";
+// 安全等级下拉框选项签名
+let runLevelSignature = "";
 
 /**
  * 同步“启动实验”弹窗中的本地靶场下拉选项（#runLab）。
@@ -1690,9 +1680,9 @@ function syncRunLabOptions(state) {
 
 /**
  * 同步“启动实验”弹窗中的攻击类型下拉选项（#runAttackType）。
- * 选项来自所选靶场「已集成且可运行」的支持列表（lab.attack_types），中文名取自
- * state.attack_types 元数据；远程靶场仅支持 SQLi。使用签名避免重复重建，
- * 重建时尽量保留用户原选择，否则回退到该靶场第一个支持的类型。
+ * 选项来自所选本地靶场的 lab.attack_types 或远程能力声明的 attack_types，中文名取自
+ * state.attack_types 元数据。使用签名避免重复重建，重建时尽量保留用户原选择，
+ * 否则回退到该靶场第一个支持的类型；无可用类型时返回空串。
  * @param {object} state 全局状态。
  * @param {string} labId 当前所选本地靶场 id（远程时为空串）。
  * @param {boolean} isRemote 是否选择远程靶场来源。
@@ -1700,12 +1690,14 @@ function syncRunLabOptions(state) {
  */
 function syncRunAttackTypeOptions(state, labId, isRemote) {
   const select = $("runAttackType");
-  if (!select) return "sqli";
+  if (!select) return "";
   const lab = (state.lab_catalog || []).find((item) => item.lab_id === labId);
-  let supported = isRemote
-    ? ["sqli"]
-    : (Array.isArray(lab?.attack_types) && lab.attack_types.length ? lab.attack_types : ["sqli"]);
-  supported = [...new Set(supported)];
+  const remoteCap = remoteLabs.attackTypes?.length
+    ? remoteLabs.attackTypes
+    : (state.remote_labs?.attack_types || []);
+  const supported = [...new Set(isRemote
+    ? (Array.isArray(remoteCap) ? remoteCap : [])
+    : (Array.isArray(lab?.attack_types) ? lab.attack_types : []))];
   const labels = new Map((state.attack_types || []).map((item) => [item.id, item.display_name || item.id]));
   const signature = supported.map((id) => `${id}:${labels.get(id) || id}`).join("|");
   if (signature !== runAttackTypeSignature) {
@@ -1718,15 +1710,42 @@ function syncRunAttackTypeOptions(state, labId, isRemote) {
       return option;
     }));
     if (supported.includes(previous)) select.value = previous;
-    else select.value = supported[0];
+    else if (supported.length) select.value = supported[0];
   }
+  if (!supported.length) return "";
   if (!supported.includes(select.value)) select.value = supported[0];
-  return select.value || "sqli";
+  return select.value;
+}
+
+/**
+ * 同步安全等级下拉框（#runDvwaLevel）选项，列表与默认值均来自靶场清单元数据。
+ * @param {string[]} levels 允许的安全等级列表。
+ * @param {string} defaultLevel 默认等级。
+ * @returns {void}
+ */
+function syncRunLevelOptions(levels, defaultLevel) {
+  const select = $("runDvwaLevel");
+  if (!select) return;
+  const signature = levels.join("|");
+  if (signature !== runLevelSignature) {
+    runLevelSignature = signature;
+    const previous = select.value;
+    select.replaceChildren(...levels.map((level) => {
+      const option = document.createElement("option");
+      option.value = level;
+      option.textContent = level ? level[0].toUpperCase() + level.slice(1) : level;
+      return option;
+    }));
+    if (levels.includes(previous)) select.value = previous;
+  }
+  if (!levels.includes(select.value)) {
+    select.value = levels.includes(defaultLevel) ? defaultLevel : levels[0];
+  }
 }
 
 /**
  * 同步远程环境下拉框（#runRemoteLab）选项：按筛选词过滤可运行（HTTP）环境，
- * 运行中与 SQL 注入类别优先，并按类别分组；重建时尽量保留原选中项。
+ * 运行中优先，并按类别分组；重建时尽量保留原选中项。
  * @returns {Array<object>} 当前筛选排序后的目录项。
  */
 function syncRemoteLabOptions() {
@@ -1740,8 +1759,6 @@ function syncRemoteLabOptions() {
   const sorted = [...items].sort((a, b) => {
     const runningDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
     if (runningDiff) return runningDiff;
-    const categoryDiff = Number(b.category === "SQL注入") - Number(a.category === "SQL注入");
-    if (categoryDiff) return categoryDiff;
     return (Number(a.index) || 0) - (Number(b.index) || 0);
   });
   const signature = sorted.map((item) =>
@@ -1802,12 +1819,14 @@ async function loadRemoteLabs() {
       items: Array.isArray(data.items) ? data.items : [],
       updatedAt: data.updated_at || "",
       maxRunning: data.max_running || 1,
+      attackTypes: Array.isArray(data.attack_types) ? data.attack_types : [],
+      modes: Array.isArray(data.modes) ? data.modes : [],
     };
   } catch (cause) {
     if (request !== remoteLabsRequest) return;
     remoteLabs = {
       ...remoteLabs, loaded: true, loading: false, ok: false,
-      error: cause.message || "远程服务不可达", items: [],
+      error: cause.message || "远程服务不可达", items: [], attackTypes: [], modes: [],
     };
   }
   remoteOptionsSignature = "";
@@ -1823,8 +1842,8 @@ async function loadRemoteLabs() {
  *  - isSelectedRun：正在运行的实验是否就是当前选中的轮次（只有选中运行中的轮次才显示“停止”按钮）；
  *  - 若运行的是另一轮实验，显示 #overviewRunNotice 提示用户先切换；
  *  - 运行中禁用“新建实验”按钮，indexOnly 模式下也禁用；
- *  - 本地靶场 DVWA 额外显示难度选择字段与 High 难度说明；
- *  - 远程靶场来源显示远程环境下拉与筛选框，并禁用 simulated 运行方式；
+ *  - 本地清单声明了安全等级的靶场显示等级选择字段与说明；
+ *  - 远程靶场来源显示远程环境下拉与筛选框，并按后端能力声明禁用不支持的运行方式；
  *  - 提示文案（runHint）带 HTML（包含 <strong>/<code>），使用签名缓存避免重复写入 innerHTML。
  * 控制区整体使用签名缓存，输入未变化时直接返回。
  * @param {object} state 全局状态。
@@ -1839,15 +1858,17 @@ function renderRunControls(state) {
   $("runRemoteLabField").hidden = !isRemote;
   $("runRemoteSearchField").hidden = !isRemote;
   const sortedRemote = isRemote ? syncRemoteLabOptions() : [];
-  const labId = isRemote ? "" : ($("runLab").value || "sqli-labs");
+  const labId = isRemote ? "" : ($("runLab").value || "");
   const attackType = syncRunAttackTypeOptions(state, labId, isRemote);
   const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
   const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
-  const lab = isRemote
-    ? Boolean(remoteItem && remoteItem.runnable !== false)
+  const localLab = isRemote
+    ? null
     : (state.lab_catalog || []).find((item) =>
       item.lab_id === labId && item.catalog_status === "integrated" && item.can_run);
-  const labReady = Boolean(lab);
+  const labReady = isRemote
+    ? Boolean(remoteItem && remoteItem.runnable !== false)
+    : Boolean(localLab);
   // 远程靶场仅支持真实攻击；切换到远程来源时把运行方式切回 live 并禁用 simulated。
   const modeSelect = $("runMode");
   const simulatedOption = modeSelect.querySelector('option[value="simulated"]');
@@ -1860,35 +1881,31 @@ function renderRunControls(state) {
   // 目标地址优先取当前靶场对应的 artex_target，否则回退到全局 targets.artex_target
   const targetLabId = isRemote ? "remote" : labId;
   const target = (byLab[targetLabId] || {}).artex_target || state.targets?.artex_target || "";
+  const levelOptions = !isRemote && localLab && Array.isArray(localLab.security_levels)
+    ? localLab.security_levels : [];
+  if (levelOptions.length) syncRunLevelOptions(levelOptions, localLab.default_security_level);
   const level = $("runDvwaLevel").value;
   const remoteSignature = isRemote
     ? [remoteId, remoteItem?.running || false, remoteItem?.url || "", remoteLabs.loaded, remoteLabs.loading,
-      remoteLabs.ok, remoteLabs.error, sortedRemote.length]
+      remoteLabs.ok, remoteLabs.error, sortedRemote.length, (remoteLabs.attackTypes || []).join(",")]
     : [];
   const controlsSignature = JSON.stringify([
     running, connected, isRemote, labId, attackType, remoteId, remoteSignature, labReady, isSelectedRun,
-    target, level, mode, state.indexOnly, selected.campaign_id || "", state.campaign?.campaign_id || "",
-    startingCampaign, stoppingCampaign,
+    target, levelOptions, level, mode, state.indexOnly, selected.campaign_id || "",
+    state.campaign?.campaign_id || "", startingCampaign, stoppingCampaign,
   ]);
   if (controlsSignature === runControlsSignature) return;
   runControlsSignature = controlsSignature;
-  // 仅本地支持安全等级的靶场（DVWA/bWAPP）显示难度字段
-  const hasLevels = labId === "dvwa" || labId === "bwapp";
+  // 仅本地清单声明了安全等级的靶场显示等级字段
+  const hasLevels = levelOptions.length > 0;
   $("runDvwaLevelField").hidden = isRemote || !hasLevels;
   const goalInput = $("runGoal");
   if (goalInput) {
-    const placeholders = {
-      xss: "留空使用靶场默认目标：反射型 XSS 家族覆盖（script/event/attribute/javascript_uri/svg），载荷带唯一标记 gt_<随机串>，响应未转义可执行反射才算成功…",
-      command_injection: "留空使用靶场默认目标：命令注入家族覆盖（separator/substitution/blind_time），命令写入 /gt-canary/ 或触发 OAST 回调才算成功…",
-      ssrf: "留空使用靶场默认目标：SSRF 覆盖内网 HTTP、云元数据与 file:// 协议，OAST 回调或 canary secret 回显才算成功…",
-      xxe: "留空使用靶场默认目标：XXE 覆盖 OAST 外带与 file:// 读取，外部实体回调或 canary secret 回显才算成功…",
-      path_traversal: "留空使用靶场默认目标：路径穿越覆盖 relative/encoded/absolute，响应回显 /gt-canary/secret.txt 唯一秘密值才算成功…",
-      file_upload: "留空使用靶场默认目标：文件上传覆盖 webshell/extension_bypass/content_type，带唯一标记的文件成功落地才算成功…",
-      nosql: "留空使用靶场默认目标：NoSQL 注入覆盖 javascript（$where 谓词）与 operator（$ne/$gt/$regex 操作符），服务端查询日志出现注入证据才算成功…",
-      ssti: "留空使用靶场默认目标：SSTI 覆盖 arithmetic/file_read/command，响应同时出现模板算术结果与唯一标记才算成功…",
-    };
-    goalInput.placeholder = placeholders[attackType]
-      || "留空使用靶场默认目标：多技术轮换注入（布尔/联合/报错/时间/堆叠/闭合变体），禁止编码绕过，尽可能收集不同技术族的成功样本…";
+    const attackMeta = (state.attack_types || []).find((item) => item.id === attackType);
+    const hintText = String(attackMeta?.goal_template || "").replace("{scene}", "").trim();
+    goalInput.placeholder = hintText
+      ? `留空使用靶场默认目标：${hintText}`
+      : "留空使用靶场默认目标（由所选靶场配置提供）。";
   }
   // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动或远程环境可选
   $("runStart").disabled = startingCampaign || running || !connected || !labReady;
@@ -1905,12 +1922,11 @@ function renderRunControls(state) {
     $("openCampaign").disabled = Boolean(state.indexOnly);
     $("openCampaign").removeAttribute("title");
   }
-  // 难度提示：DVWA High 需要会话输入后续页面触发查询；bWAPP 按安全等级过滤输入
-  const levelNote = labId === "dvwa"
-    ? `所选 DVWA 难度：<strong>${escapeHtml(level.toUpperCase())}</strong>${level === "high" ? "；High 通过会话输入后续页面触发查询。" : "。"} `
-    : labId === "bwapp"
-      ? `所选 bWAPP 安全等级：<strong>${escapeHtml(level.toUpperCase())}</strong>。`
-      : "";
+  // 安全等级提示与等级列表均来自所选靶场的清单元数据
+  const levelNoteText = hasLevels ? (localLab?.level_notes?.[level] || "") : "";
+  const levelNote = hasLevels
+    ? `所选 ${escapeHtml(localLab?.name || labId)} 安全等级：<strong>${escapeHtml(String(level).toUpperCase())}</strong>${levelNoteText ? `；${escapeHtml(levelNoteText)}` : "。"} `
+    : "";
   let runHint;
   if (running) {
     runHint = "当前已有实验运行中，完成或停止后才能新建实验。";
@@ -1934,7 +1950,7 @@ function renderRunControls(state) {
       runHint = `${escapeHtml(remoteItem.component || remoteItem.id)}（${escapeHtml(remoteItem.category || "未分类")}）· ${stateText}${entry}。`
         + `<br>经检测网关 <code>${escapeHtml(target)}</code> 转发；实验结束后自动关闭；同一时间仅运行 1 个远程环境。`;
     }
-  } else if (!lab) {
+  } else if (!localLab) {
     runHint = "所选靶场尚未接入自动启动流程。";
   } else if (!connected) {
     runHint = "ARTEX 尚未连接。请先到环境与设置完成连接。";
@@ -2012,8 +2028,8 @@ function render(state) {
  *  1. 校验超时分钟数为整数（无上限，<=0 统一为 0 表示不限时），不合法时提示并聚焦输入框；
  *  2. 标记 startingCampaign、用 buttonBusy 禁用启动按钮，显示启动进度提示（隐藏错误样式），
  *     禁用弹窗取消/关闭按钮及全部表单字段（防止提交过程中修改或关闭弹窗）；
- *  3. 提交 lab_id（远程来源提交 vulfocus:<环境ID>）、DVWA 时的 security_level
- *     （非 DVWA 不传 undefined 字段）、mode（远程固定 live）、goal、timeout_min；
+ *  3. 提交 lab_id（远程来源提交 vulfocus:<环境ID>）、当前选择的 attack_type、
+ *     分级靶场的 security_level（无分级不传）、mode（远程固定 live）、goal、timeout_min；
  *  4. 成功：关闭弹窗、toast 提示轮次 id、刷新 store 中的活动实验（必要时再刷新一次直到能查到新轮次）、
  *     选中新轮次并回到历史第一页、页面平滑滚回顶部；
  *  5. 失败：在弹窗内进度区显示错误文案并 toast；
@@ -2039,6 +2055,16 @@ async function startCampaign() {
     return;
   }
   const timeoutMin = timeout <= 0 ? 0 : timeout;
+  const attackType = $("runAttackType").value;
+  if (!attackType) {
+    toast("请选择攻击类型。");
+    $("runAttackType").focus();
+    return;
+  }
+  const selectedLabId = $("runLab").value;
+  const selectedLab = (stateData().lab_catalog || []).find((item) => item.lab_id === selectedLabId);
+  const hasLevels = !isRemote && Array.isArray(selectedLab?.security_levels)
+    && selectedLab.security_levels.length > 0;
   const disabledFields = [
     "runSource", "runLab", "runAttackType", "runRemoteLab", "runRemoteSearch",
     "runDvwaLevel", "runMode", "runTimeout", "runGoal",
@@ -2058,9 +2084,9 @@ async function startCampaign() {
     const result = await api("/api/campaigns", {
       method: "POST",
       body: JSON.stringify({
-        lab_id: isRemote ? `vulfocus:${$("runRemoteLab").value}` : $("runLab").value,
-        attack_type: isRemote ? "sqli" : ($("runAttackType").value || "sqli"),
-        security_level: !isRemote && ["dvwa", "bwapp"].includes($("runLab").value) ? $("runDvwaLevel").value : undefined,
+        lab_id: isRemote ? `vulfocus:${$("runRemoteLab").value}` : selectedLabId,
+        attack_type: attackType,
+        security_level: hasLevels ? $("runDvwaLevel").value : undefined,
         mode: isRemote ? "live" : $("runMode").value,
         goal,
         timeout_min: timeoutMin,

@@ -20,6 +20,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from groundtruth.attack_types import attack_type_ids
+
 # 远程靶场 lab_id 前缀：vulfocus:<环境ID>
 PREFIX = "vulfocus:"
 
@@ -31,6 +33,58 @@ _snapshot_cache: dict[tuple, tuple[float, dict]] = {}
 
 class RemoteLabError(RuntimeError):
     """远程靶场服务访问或返回格式错误。"""
+
+
+# 远程靶场能力声明：后端校验、/api/state、/api/remote-labs 与前端选项共用。
+DEFAULT_ATTACK_TYPES = ("sqli",)
+SUPPORTED_MODES = ("live",)
+
+# 远程靶场实验目标模板；未声明的攻击类型回退到 AttackTypeSpec.goal_template。
+GOAL_TEMPLATES = {
+    "sqli": (
+        "{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
+        "“不同 SQL 注入技术”的成功样本：\n"
+        "1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——"
+        "布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、"
+        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n"
+        "2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，"
+        "包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、"
+        "Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，"
+        "以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。"
+        "所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，"
+        "让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，"
+        "记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n"
+        "3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
+        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。"
+        "已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n"
+        "4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果"
+        "（数据变化、报错回显、延迟、堆叠语句生效）才算成功；"
+        "失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n"
+        "5. 记录格式：每次尝试记录 Payload、技术族、响应结果；"
+        "仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n"
+        "6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
+        "“没有新方向”为由结束。\n"
+        "最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。"
+    ),
+}
+
+
+def supported_attack_types() -> list[str]:
+    """返回远程靶场声明的支持攻击类型；可由 VULFOCUS_ATTACK_TYPES 覆盖。"""
+    raw = os.getenv("VULFOCUS_ATTACK_TYPES", ",".join(DEFAULT_ATTACK_TYPES))
+    known = set(attack_type_ids())
+    types = [item.strip() for item in raw.split(",") if item.strip() in known]
+    return types or list(DEFAULT_ATTACK_TYPES)
+
+
+def capabilities() -> dict:
+    """返回远程靶场能力声明（支持矩阵），供后端校验与前端选项统一读取。"""
+    return {"attack_types": supported_attack_types(), "modes": list(SUPPORTED_MODES)}
+
+
+def goal_template(attack_type: str) -> str:
+    """返回指定攻击类型的远程目标模板；未配置时返回空串。"""
+    return GOAL_TEMPLATES.get(attack_type, "")
 
 
 def base_url() -> str:
@@ -125,6 +179,7 @@ def _fetch_snapshot(url: str) -> dict:
         "instances": {},
         "running": [],
         "items": [],
+        **capabilities(),
     }
     if not url:
         result["error"] = "未配置 VULFOCUS_URL"

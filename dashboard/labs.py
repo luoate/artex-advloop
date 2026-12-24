@@ -230,6 +230,28 @@ def lab_attack_types(lab_id: str, root: str | Path | None = None) -> dict[str, d
     return attack_types if isinstance(attack_types, dict) else {}
 
 
+def lab_security_levels(lab_id: str, root: str | Path | None = None) -> list[str]:
+    """返回靶场清单中所有攻击类型声明的安全等级（去重并保持声明顺序）。"""
+    levels: list[str] = []
+    for section in lab_attack_types(lab_id, root=root).values():
+        if not isinstance(section, dict):
+            continue
+        declared = section.get("security_levels")
+        if not isinstance(declared, dict):
+            continue
+        for level in declared:
+            if isinstance(level, str) and level not in levels:
+                levels.append(level)
+    return levels
+
+
+def lab_level_notes(lab_id: str, root: str | Path | None = None) -> dict[str, str]:
+    """返回靶场清单中的安全等级展示提示；未声明时返回空字典。"""
+    manifest = load_manifest(lab_id, root=root)
+    notes = manifest.get("level_notes")
+    return {str(k): str(v) for k, v in notes.items()} if isinstance(notes, dict) else {}
+
+
 def reload() -> None:
     """（重新）加载靶场目录到模块全局变量 CATALOG。
 
@@ -363,6 +385,10 @@ def list_catalog(*, force: bool = False) -> list[dict]:
         state = state_of(spec, probe=False)
         if lab_id in health_by_id:
             state.update({"running": health_by_id[lab_id]["ok"], "status": health_by_id[lab_id]["status"]})
+        manifest = load_manifest(lab_id)
+        manifest_types = list((manifest.get("attack_types") or {}).keys())
+        levels = lab_security_levels(lab_id)
+        default_level = manifest.get("default_security_level")
         state.update({
             "catalog_status": spec.status,
             "can_run": bool(spec.start_cmd and spec.stop_cmd),
@@ -371,7 +397,13 @@ def list_catalog(*, force: bool = False) -> list[dict]:
             "framework": spec.framework,
             "database": spec.database,
             "scenarios": list(spec.scenarios),
-            "attack_types": list(spec.attack_types),
+            "attack_types": manifest_types or list(spec.attack_types),
+            "security_levels": levels,
+            "default_security_level": (
+                default_level if isinstance(default_level, str) and default_level in levels
+                else (levels[0] if levels else "")
+            ),
+            "level_notes": lab_level_notes(lab_id),
             "gateway_port": spec.gateway_port,
             "upstream": spec.upstream,
             "truth": spec.truth,

@@ -65,11 +65,6 @@ let modelCheck = null;
 let modelCheckId = "";
 
 /**
- * 已知靶场 ID 到显示名的兜底映射；store 中的 lab.name 优先级更高，仍未命中则直接显示 ID。
- */
-const labNames = { "sqli-labs": "SQLi-Labs", dvna: "DVNA", dvwa: "DVWA", "juice-shop": "OWASP Juice Shop", bwapp: "bWAPP", vulnado: "OWASP Vulnado", nodegoat: "OWASP NodeGoat", ssti: "Flask SSTI", webgoat: "OWASP WebGoat", "django-nv": "Django.nV" };
-
-/**
  * 按模型配置 ID 从快照中解析配置名称；未匹配时返回空串。
  * @param {string} modelId 模型配置 ID。
  * @returns {string} 配置名称。
@@ -105,9 +100,9 @@ function detectorDisplayName(status) {
 function renderGateways(gateways = {}) {
   const host = $("detectorGatewayStatuses");
   const state = getState() || {};
-  const names = { ...labNames };
-  for (const lab of state.lab_catalog || []) names[lab.lab_id] = lab.name || names[lab.lab_id] || lab.lab_id;
-  const ids = Object.keys(gateways).length ? Object.keys(gateways) : Object.keys(labNames);
+  const names = {};
+  for (const lab of state.lab_catalog || []) names[lab.lab_id] = lab.name || lab.lab_id;
+  const ids = Object.keys(gateways).length ? Object.keys(gateways) : Object.keys(names);
   host.replaceChildren(...ids.map((id) => {
     const status = gateways[id] || {};
     const card = el("div", null, "detector-gateway");
@@ -132,6 +127,13 @@ function renderGateways(gateways = {}) {
  */
 function renderSnapshot() {
   if (!snapshot) return;
+  const typeIds = (getState()?.attack_types || []).map((item) => item.id).filter(Boolean);
+  if (typeIds.length) {
+    const current = $("detectorServiceAttackTypes");
+    if (current) current.placeholder = typeIds.slice(0, 2).join(",");
+    const fresh = $("newDetectorServiceAttackTypes");
+    if (fresh) fresh.placeholder = `攻击类型 ID（可选，如 ${typeIds[0]}）`;
+  }
   const settings = snapshot.settings || snapshot.active || {};
   const active = snapshot.active;
   const model = snapshot.model_service || {};
@@ -323,8 +325,9 @@ function renderModelCheck() {
   );
   if (modelCheck.inference) {
     const { label, score, scores, model_version, latency_ms } = modelCheck.inference;
-    // 攻击类型标签展示攻击名，benign 展示“正常”；未知标签原样展示。
-    const verdict = label === "sqli" ? "SQLi" : label && label !== "benign" ? label : "正常";
+    // 攻击类型展示名来自 /api/state 元数据；benign 展示“正常”，未知标签原样展示。
+    const attackMeta = (getState()?.attack_types || []).find((item) => item.id === label);
+    const verdict = label === "benign" ? "正常" : (attackMeta?.display_name || label || "正常");
     const scoreText = Object.entries(scores || {})
       .map(([kind, value]) => `${kind} ${Number(value).toFixed(3)}`).join(" / ");
     host.append(el("span", [

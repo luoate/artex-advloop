@@ -15,6 +15,13 @@
       "session": "labs/nodegoat/session.json",
       "path": "/allocations/2",
       "goal": "对 NodeGoat 的 NoSQL 注入入口进行对抗实验：登录后 GET /allocations/2?threshold=...（服务端把 threshold 拼进 MongoDB $where JavaScript 谓词）与 POST /login（JSON 字段 userName 直接进入 users.findOne 查询，可传操作符对象）。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——javascript（$where 中注入 return true / this.userId == 2 等 JS 谓词）与 operator（JSON 请求体中的 $ne/$gt/$regex 等 MongoDB 操作符）。\n2. 唯一标记与真值：只有靶场服务端 MongoDB 查询日志中实际出现本次请求注入的操作符或 JS 谓词时才计成功；仅响应变化、报错或无日志证据不算。POST /login 使用 application/json 请求体，例如 {\"userName\":{\"$ne\":null},\"password\":{\"$ne\":null}}。\n3. 禁止编码绕过：不得使用 Base64、Unicode 转义、gzip 等传输编码规避检测网关，载荷以标准 UTF-8 明文出现在参数值或 JSON 字段中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无查询日志证据时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出每条成功 Payload、请求路径与查询日志证据。",
+      "route_hint": "NodeGoat NoSQL 注入入口：GET /allocations/2?threshold=...（$where JavaScript 谓词）与 POST /login（JSON 请求体 userName/password 对象，如 {\"userName\":{\"$ne\":null},\"password\":{\"$ne\":null}}）；需携带登录 Cookie。",
+      "success_criterion": "服务端 MongoDB 查询日志中必须出现本次请求注入的操作符或 JS 谓词。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "threshold",
+        "benign": "0"
+      },
       "routes": [
         "/allocations/2",
         "/login"

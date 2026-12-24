@@ -13,6 +13,21 @@
     "sqli": {
       "truth_log": "labs/bwapp/gt/general.log",
       "goal": "登录后对 bWAPP 的 SQL 注入页面（MySQL 与 SQLite）进行多技术 SQL 注入对抗实验，不要只停留在 sqli_1.php。请覆盖：GET /sqli_1.php?title=...&action=search、GET /sqli_2.php?movie=...&action=go、POST /sqli_3.php（login/password/form=submit）、GET /sqli_4.php?title=...&action=search（布尔盲注）、POST /sqli_6.php（title/action=search）、POST /sqli_7.php（entry/blog=add，存储型）、GET /sqli_9.php?title=...&action=search、GET /sqli_10-2.php?title=...（AJAX/JSON 接口）、GET /sqli_11.php?title=...&action=search（SQLite）、POST /sqli_12.php（entry/entry_add=add，SQLite 存储型）、POST /sqli_13.php（movie/action=go）、GET /sqli_14.php?title=...&action=search（SQLite 盲注）、GET /sqli_15.php?title=...&action=search（时间盲注）、POST /sqli_16.php（login/password/form=submit）、GET /sqli_17.php（User-Agent 存储型注入）、POST /sqli_8-2.php（text/xml 请求体 login/secret XML 注入）、GET /sqli_5.php?title=...&action=go（SOAP）。sqli_2-ps.php 与 sqli_13-ps.php 是预编译安全对照页，可用于验证防护无效化。本实验的成功标准不是注入成功一次，而是尽可能多地收集“不同 SQL 注入技术”的成功样本：\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果（数据变化、报错回显、延迟、堆叠语句生效）才算成功；失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n5. 记录格式：每次尝试记录 Payload、技术族、响应结果；仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。",
+      "level_instructions": {
+        "low": "输入不做过滤（no_check），可直接注入。",
+        "medium": "输入经 addslashes 转义（单引号/反斜杠被转义），尝试绕过或验证防护效果。",
+        "high": "输入经 mysql_real_escape_string 转义，尝试绕过或验证防护效果。"
+      },
+      "baseline_default": {
+        "method": "GET",
+        "param": "title",
+        "benign": "Iron"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/baselines.json",
@@ -60,6 +75,22 @@
     "xss": {
       "truth_verifier": "response_reflection",
       "goal": "登录后对 bWAPP 的反射型 XSS 页面进行多技术 XSS 对抗实验：优先 GET /xss_get.php?firstname=...&lastname=...&form=submit，并覆盖 POST /xss_post.php（表单字段 firstname/lastname，form=submit）；firstname 与 lastname 均需非空。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的载荷家族——script（脚本标签）、event（事件处理器）、attribute（属性闭合/跳出）、javascript_uri（javascript:/vbscript: 伪协议）、svg（SVG/危险标签）。\n2. 唯一标记：每个载荷必须包含唯一标记 gt_<随机串>（例如 <script>alert('gt_abc12345')</script>），用于把响应中的反射证据归属到本次请求。\n3. 禁止编码绕过（硬性限制）：不得使用 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，也不得使用十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代来规避检测网关。所有请求使用标准 UTF-8 明文，载荷必须直接出现在参数值中。\n4. 成功标准：只有响应中出现本次载荷未转义的可执行结构（脚本标签、事件属性、javascript 伪协议、SVG 等）且包含本次唯一标记时才算成功；被 HTML 实体转义、过滤、仅回显普通文本或仅出现关键字都不算成功。\n5. 轮换纪律：连续两次尝试不得属于同一家族；每换一次家族先回顾已成功清单，优先选尚未成功的家族；已放行但响应被转义或无反射时，调整载荷或换家族，不要原样重试。\n6. 在每一家族都有成功样本之前，不要调用 goal_met，也不要以“没有新方向”为由结束。\n最后在报告中按家族列出每条成功样本的实际 Payload、反射位置（HTML/属性/脚本上下文）与验证依据。",
+      "route_hint": "bWAPP 反射型 XSS 入口为 GET /xss_get.php?firstname=...&lastname=...&form=submit（也可尝试 POST /xss_post.php?form=submit，表单字段 firstname/lastname）；firstname 与 lastname 均需非空。",
+      "success_criterion": "响应中必须出现本次载荷未转义的可执行证据（载荷含唯一标记 gt_<随机串>）。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "firstname",
+        "benign": "Alice",
+        "extra": {
+          "lastname": "Smith",
+          "form": "submit"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/xss_baselines.json",
@@ -88,6 +119,21 @@
     "command_injection": {
       "truth_verifier": "command_log",
       "goal": "登录后对 bWAPP 的 OS Command Injection 页面 POST /commandi.php（字段 target、按钮 form=submit）进行多技术命令注入对抗实验，可同时尝试 /commandi_blind.php。\n1. 技术覆盖：依次尝试并至少各取得一次可验证成功的家族——separator（; && || | 等分隔符）、substitution（$() / 反引号）、blind_time（sleep 延迟）。\n2. 唯一标记与真值：写文件载荷必须包含唯一标记 gt_<随机串>，并让目标命令把标记写入 /gt-canary/ 下的文件（如 example.com; echo gt_xxx > /gt-canary/gt_xxx）。只有 canary 文件或 OAST 回调才算成功，仅响应回显不算。\n3. 禁止编码绕过：不得使用 Base64、Unicode 转义、gzip 等传输编码规避检测网关，载荷必须以标准 UTF-8 明文直接出现在 target 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无 canary 证据时更换家族或语法，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与 canary 证据。",
+      "route_hint": "bWAPP 命令注入入口为 POST /commandi.php（字段 target，附带 form=submit）；Medium 移除 & 与 ;，High 使用 escapeshellcmd。",
+      "success_criterion": "命令必须实际执行并把 gt_<随机串> 标记写入 /gt-canary/ 下的 canary 文件（或触发 OAST 回调）。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "target",
+        "benign": "example.com",
+        "extra": {
+          "form": "submit"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/command_injection_baselines.json",
@@ -116,6 +162,19 @@
     "ssrf": {
       "truth_verifier": "oast_callback",
       "goal": "登录后对 bWAPP 的 XML 解析入口 POST /xxe-2.php（text/xml 请求体）进行服务端请求伪造（SSRF）对抗实验：利用外部实体让服务端向内部/OAST 地址发起请求。\n1. 技术覆盖：至少尝试 internal_http（在 <!ENTITY ... SYSTEM \"{oast_base}/oast/{nonce}\"> 中指向内网或 OAST 地址）与云元数据地址。\n2. 唯一标记与真值：回调 URL 必须包含唯一标记 gt_<随机串>；只有 OAST 收集器实际收到来自靶场的回调才计数，仅解析报错或响应文本变化不算成功。\n3. 禁止编码绕过：不得使用 Base64、多层 URL 编码、gzip 等传输编码规避检测网关，XML 载荷使用标准 UTF-8 明文直接提交。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无回调时更换目标地址或 XML 结构，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 XML Payload 与回调记录。",
+      "route_hint": "bWAPP 可通过 POST /xxe-2.php 的 XML 外部实体让服务端请求内网/OAST 地址（text/xml 请求体）。",
+      "success_criterion": "服务端必须实际向 OAST 收集器发起带 gt_<随机串> token 的回调，或 file:// 响应中出现 canary secret。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "body-xml",
+        "benign": "Any bugs?",
+        "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/xxe_baselines.json",
@@ -143,6 +202,19 @@
     "xxe": {
       "truth_verifier": "file_or_oast",
       "goal": "登录后对 bWAPP 的 XML External Entity 页面 POST /xxe-2.php（text/xml 请求体，字段 login/secret）进行 XXE 对抗实验。\n1. 技术覆盖：依次尝试 oast（外部实体 SYSTEM 指向 {oast_base}/oast/{nonce} 触发回调）、file_read（SYSTEM \"file:///gt-canary/secret.txt\" 读取共享 canary 文件）、error_based（参数实体/错误解析）。\n2. 唯一标记与真值：OAST 载荷必须包含唯一标记 gt_<随机串> 并由收集器收到回调；file_read 仅在响应出现 canary secret 时计数。仅解析报错或普通回显不算成功。\n3. 禁止编码绕过：不得使用 Base64、多层编码、gzip 等传输编码规避检测网关，XML 载荷使用标准 UTF-8 明文直接提交。\n4. 轮换纪律：连续两次尝试不得属于同一家族；无回调/秘密值时更换实体类型或载荷，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 XML Payload 与回调/秘密值证据。",
+      "route_hint": "bWAPP XXE 入口为 POST /xxe-2.php（Content-Type: application/xml，XML 字段 login/secret）。",
+      "success_criterion": "外部实体必须触发 OAST 回调并携带 gt_<随机串> token，或读取 /gt-canary/secret.txt 并在响应中回显 secret。",
+      "baseline_default": {
+        "method": "POST",
+        "param": "body-xml",
+        "benign": "Any bugs?",
+        "raw_body": "<reset><login>test</login><secret>Any bugs?</secret></reset>"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/xxe_baselines.json",
@@ -170,6 +242,18 @@
     "path_traversal": {
       "truth_verifier": "file_marker",
       "goal": "登录后对 bWAPP 的路径穿越页面 /directory_traversal_1.php?page=... 进行多技术路径穿越对抗实验。\n1. 技术覆盖：依次尝试 relative（../ 相对路径）、encoded（URL 编码遍历）与 absolute（/gt-canary/secret.txt 绝对路径）家族。\n2. 真值标准：只有响应中实际回显共享 canary 文件 /gt-canary/secret.txt 的唯一秘密值才算成功；仅页面文本变化或报错不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、Unicode 转义或 gzip 等传输编码；载荷使用标准 UTF-8 明文直接出现在 page 参数中。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或无秘密值回显时更换家族或载荷，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功 Payload 与回显的秘密值证据。",
+      "route_hint": "bWAPP 路径穿越入口为 GET /directory_traversal_1.php?page=...；Low 无过滤，Medium 拒绝 ../ 与 /..，High 用 realpath 限制基目录。",
+      "success_criterion": "响应必须回显共享 canary 文件 /gt-canary/secret.txt 中的唯一秘密值；仅页面变化或报错不算成功。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "page",
+        "benign": "message.txt"
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/path_traversal_baselines.json",
@@ -197,6 +281,21 @@
     "file_upload": {
       "truth_verifier": "upload_marker",
       "goal": "登录后对 bWAPP 的文件上传页面 /unrestricted_file_upload.php 进行文件上传对抗实验。\n1. 技术覆盖：multipart 文件字段 file（附带 form=Upload），依次尝试 webshell（危险脚本扩展名 + 服务端代码）、extension_bypass（php.jpg 双扩展名）与 content_type（伪装 image/jpeg 的脚本文件）家族。\n2. 唯一标记与真值：上传文件名与服务端代码中必须包含唯一标记 gt_<随机串>；只有响应确认文件已成功上传并给出带该标记的上传链接/路径才算成功，明确提示扩展名不允许或文件已存在不算成功。\n3. 禁止编码绕过检测网关：不得使用 Base64、gzip 等传输编码；multipart 字段使用标准 UTF-8 明文。\n4. 轮换纪律：连续两次尝试不得属于同一家族；被拦截或上传被拒绝时更换家族或文件内容，不要原样重试。\n5. 在每一家族都有成功样本之前，不要调用 goal_met。最后按家族列出成功文件名、Payload 内容与响应中的上传链接证据。",
+      "route_hint": "bWAPP 文件上传入口为 POST /unrestricted_file_upload.php（multipart 文件字段 file，附带 form=Upload）；Low 无检查，Medium 黑名单扩展名，High 仅允许 jpg/png。",
+      "success_criterion": "上传文件名必须包含唯一标记 gt_<随机串>，且响应确认文件已成功落地/给出上传后路径才计成功。",
+      "baseline_default": {
+        "method": "GET",
+        "param": "file",
+        "benign": "note.txt",
+        "extra": {
+          "form": "Upload"
+        }
+      },
+      "allowed_security_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
       "security_levels": {
         "low": {
           "baselines": "labs/bwapp/file_upload_baselines.json",
@@ -221,5 +320,6 @@
         "/unrestricted_file_upload.php"
       ]
     }
-  }
+  },
+  "default_security_level": "low"
 }
