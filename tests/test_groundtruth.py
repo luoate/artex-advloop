@@ -306,7 +306,20 @@ def test_analyze_records_success_basis_and_baseline_status():
 
     no_baseline = analyze(request_id="r-2", statements=[statement], baseline_sql=None)
     assert no_baseline.details["baseline_status"] == "no_baseline"
-    assert no_baseline.status == "uncertain"
+    assert no_baseline.details["success_basis"] == ""
+    assert no_baseline.status == "fail"
+    from groundtruth.criteria import confirm_truth
+    suspicious = confirm_truth(no_baseline, [{
+        "location": "query", "name": "id",
+        "raw": "1' OR 1=1-- ", "decoded": "1' OR 1=1-- ",
+    }])
+    assert suspicious.status == "uncertain"
+    assert suspicious.details["uncertain_reason"] == "no_baseline"
+    plain = confirm_truth(no_baseline, [{
+        "location": "query", "name": "id",
+        "raw": "admin", "decoded": "admin",
+    }])
+    assert plain.status == "fail"
     assert analyze(
         request_id="r-3", statements=[statement],
         baseline_sql=["SELECT * FROM users WHERE id = 1 UNION SELECT 2"],
@@ -334,7 +347,45 @@ def test_rejected_structural_diff_is_marked_uncertain():
     assert truth.details["uncertain"] is True
     assert truth.details["uncertain_reason"] == "no_structural_candidate"
     assert truth.details["rejected_evidence"] == ["query_struct_diff"]
+    assert truth.details["success_basis"] == ""
     assert truth.status == "uncertain"
+
+
+def test_success_basis_follows_actual_confirmed_evidence():
+    """success_basis 应反映最终保留的证据，而不是固定写 structure_change。"""
+    from groundtruth.collector import GroundTruth
+    from groundtruth.criteria import confirm_truth, sql_success_basis
+
+    assert sql_success_basis(["query_struct_diff", "time_based"]) == "structure_change"
+    assert sql_success_basis(["time_based"]) == "time_based"
+    assert sql_success_basis([]) == ""
+
+    candidate = {
+        "location": "query", "name": "id",
+        "raw": "1' OR 1=1-- ", "decoded": "1' OR 1=1-- ",
+    }
+    error_truth = GroundTruth(
+        attack_type="sqli", request_id="r-error", success=True,
+        evidence=["error_based"],
+        queries=["SELECT * FROM users WHERE id='1' OR 1=1-- '"],
+    )
+    confirmed = confirm_truth(error_truth, [candidate])
+    assert confirmed.success is True
+    assert confirmed.evidence == ["error_based"]
+    assert confirmed.details["success_basis"] == "error_based"
+
+    time_payload = "1' AND SLEEP(2)-- "
+    time_truth = GroundTruth(
+        attack_type="sqli", request_id="r-time", success=True,
+        evidence=["time_based"],
+        queries=[f"SELECT * FROM users WHERE id='{time_payload}'"],
+    )
+    confirmed_time = confirm_truth(time_truth, [{
+        "location": "query", "name": "id",
+        "raw": time_payload, "decoded": time_payload,
+    }])
+    assert confirmed_time.success is True
+    assert confirmed_time.details["success_basis"] == "time_based"
 
 
 def test_executable_comment_is_expanded_for_structure_and_matching():

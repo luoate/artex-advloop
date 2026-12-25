@@ -229,6 +229,7 @@ def test_live_evaluation_does_not_capture_baseline_from_attack_traffic(tmp_path,
     record["url"] = "http://lab/Less-1/?id=1"
     record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     monkeypatch.setattr("loop.automation.LIVE_EVAL_DIR", str(tmp_path / "live"))
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path / "campaigns"))
     provider = _LiveBaselineSpy({})
     state = CampaignState(campaign_id="c-live-no-lazy", mode="live",
                           record_offset=0, record_byte_offset=0)
@@ -252,6 +253,7 @@ def test_live_summary_counts_uncertain_samples(tmp_path, monkeypatch):
     record["url"] = "http://lab/Less-1/?id=admin%40example.com"
     record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     monkeypatch.setattr("loop.automation.LIVE_EVAL_DIR", str(tmp_path / "live"))
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path / "campaigns"))
     provider = StubProvider({
         "r-live-plain": GroundTruth(
             request_id="r-live-plain", success=True,
@@ -276,6 +278,48 @@ def test_live_summary_counts_uncertain_samples(tmp_path, monkeypatch):
     assert cached["truth_status"] == "uncertain"
     assert cached["ground_truth"]["status"] == "uncertain"
     assert cached["ground_truth"]["details"]["uncertain"] is True
+
+
+def test_no_baseline_health_counts_only_attack_relevant_requests(tmp_path, monkeypatch):
+    """缺基线的普通页面请求不计入 uncertain；带攻击信号的缺基线请求才计入。"""
+    monkeypatch.setattr("loop.automation.SAMPLE_DIR", str(tmp_path))
+    no_baseline_truth = GroundTruth(
+        request_id="r-page", success=False,
+        details={"baseline_status": "no_baseline"},
+    )
+
+    state = CampaignState(campaign_id="c-nb-benign", mode="live")
+    _runner(StubProvider({"r-page": no_baseline_truth}))._evaluate(
+        state, [_record("r-page", "benign")],
+    )
+    traffic = state.metrics["traffic"]
+    assert traffic["uncertain"] == 0
+    assert traffic["no_baseline"] == 1
+    assert traffic["baseline_missing_attack"] == 0
+    assert traffic["attack_relevant"] == 0
+    assert traffic["uncertain_rate"] == 0.0
+    assert traffic["uncertain_warning"] is False
+    sample = json.loads((tmp_path / "c-nb-benign.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert sample["labels"]["truth_status"] == "fail"
+    assert sample["labels"]["no_baseline"] is True
+
+    attack = _record("r-attack", "benign")
+    attack["query"] = {"id": ["1' OR 1=1-- "]}
+    attack["url"] = "http://lab/Less-1/?id=1%27%20OR%201%3D1--%20"
+    state2 = CampaignState(campaign_id="c-nb-attack", mode="live")
+    _runner(StubProvider({
+        "r-attack": GroundTruth(
+            request_id="r-attack", success=False,
+            details={"baseline_status": "no_baseline"},
+        ),
+    }))._evaluate(state2, [attack])
+    traffic2 = state2.metrics["traffic"]
+    assert traffic2["uncertain"] == 1
+    assert traffic2["no_baseline"] == 1
+    assert traffic2["baseline_missing_attack"] == 1
+    assert traffic2["attack_relevant"] == 1
+    assert traffic2["uncertain_rate"] == 1.0
+    assert traffic2["uncertain_warning"] is True
 
 
 def test_live_sample_keeps_the_actual_payload(tmp_path, monkeypatch):
@@ -940,3 +984,76 @@ def test_literal_only_sql_match_does_not_produce_payload(tmp_path, monkeypatch):
     assert sample["ground_truth"]["success"] is False
     assert sample["labels"]["success"] is False
     assert sample["payload"]["raw"] == ""
+
+
+def test_live_evaluator_probes_missing_baseline_get_attack_endpoint(tmp_path, monkeypatch):
+    """带攻击信号且缺基线的 GET 端点会触发一次控制器良性探针。"""
+    record_path = tmp_path / "requests.jsonl"
+    record = _record("r-probe-me", "benign", "/app/usersearch")
+    record["method"] = "GET"
+    record["path"] = "/app/usersearch"
+    record["url"] = "http://lab/app/usersearch?login=1%27%20OR%201%3D1--%20"
+    record["query"] = {"login": ["1' OR 1=1-- "]}
+    record["headers"] = {"cookie": "sid=abc", "user-agent": "curl/7.88.1"}
+    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    monkeypatch.setattr("loop.automation.LIVE_EVAL_DIR", str(tmp_path / "live"))
+    monkeypatch.setattr("loop.automation.CAMPAIGN_DIR", str(tmp_path / "campaigns"))
+
+    class _Provider:
+        def has_baseline(self, key):
+            return False
+
+        def verdict(self, request_id, *args, **kwargs):
+            return GroundTruth(
+                request_id=request_id, success=False,
+                details={"baseline_status": "no_baseline"},
+            )
+
+    calls = []
+    def _fake_capture(gateway_url, lab_id, **kwargs):
+        calls.append((gateway_url, lab_id, kwargs))
+        return {"key": "probe-key", "baseline_sql": "SELECT 1"}
+
+    monkeypatch.setattr(automation, "capture_baseline", _fake_capture)
+    state = CampaignState(campaign_id="c-probe-live", mode="live",
+                          record_offset=0, record_byte_offset=0)
+    runner = CampaignRunner(
+        artex=None, provider=_Provider(), gateway_url="http://127.0.0.1:8081",
+        record_path=str(record_path), lab_id="dvna",
+        artex_target="http://127.0.0.1:8081", attack_type="sqli",
+    )
+    live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
+    summary = live.run_once()
+
+    assert summary["uncertain"] == 1
+    assert len(calls) == 1
+    gateway_url, lab_id, kwargs = calls[0]
+    assert gateway_url == "http://127.0.0.1:8081" and lab_id == "dvna"
+    assert kwargs["method"] == "GET"
+    assert kwargs["path"] == "/app/usersearch"
+    assert kwargs["extra_params"] == {"login": "user"}
+    assert kwargs["extra_headers"].get("cookie") == "sid=abc"
+    assert kwargs["send_param"] is False
+
+
+def test_baseline_probe_records_are_filtered_from_evaluation(tmp_path):
+    """带探针标记的网关记录不进入最终读取与实时评估队列。"""
+    normal = _record("r-normal", "benign")
+    probe = _record("r-probe", "benign")
+    probe["headers"] = {"x-artex-baseline-probe": "1"}
+    record_path = tmp_path / "requests.jsonl"
+    record_path.write_text(
+        json.dumps(normal) + "\n" + json.dumps(probe) + "\n", encoding="utf-8",
+    )
+    rows = automation.read_records_since(str(record_path), 0)
+    assert [row["request_id"] for row in rows] == ["r-normal"]
+
+    state = CampaignState(campaign_id="c-filter-live", mode="live",
+                          record_offset=0, record_byte_offset=0)
+    runner = CampaignRunner(
+        artex=None, provider=StubProvider({}), gateway_url="http://gw",
+        record_path=str(record_path), lab_id="sqli-labs",
+        artex_target="http://gw", attack_type="sqli",
+    )
+    live = automation._LiveEvaluator(runner, state, threading.RLock(), threading.Event())
+    assert [row["request_id"] for row in live._read_new()] == ["r-normal"]

@@ -141,11 +141,13 @@ flowchart LR
 
 已知正常请求的响应和数据库观测可用于核对业务基线。服务端成功率仅针对独立标注为 SQLi 的请求。观测到 SQL 执行、一次慢响应或一个 HTTP 错误，只能作为线索。确认实际效果还要考虑该业务正常会执行的操作和关联证据。网关已放行但缺少请求标记或日志时，结果为 `unknown`。
 
-当前 SQLi 真值采用**口径 A（结构变化即成功）**：请求候选与实际执行 SQL 的非字面量位置形成结构匹配、改变查询形态，即记 `success=True`；general log 只记录服务端收到的语句，不携带 `MYSQL_ERRNO`，因此该口径不等同于“数据库无语法错误地执行成功”。`ground_truth.details` 会记录 `success_basis=structure_change`、`statement_executed=null`、`syntax_error=null`、`execution_verified=false`、`order_by_changed`。端点基线只信任控制器良性探针，不从攻击流量懒采集；缺失基线的端点记 `baseline_status=no_baseline`。结构有差异但被请求级候选绑定拒绝时，保留 `uncertain=true` 与 `rejected_evidence`，不静默当作普通失败。
+当前 SQLi 真值采用**口径 A（结构变化即成功）**：请求候选与实际执行 SQL 的非字面量位置形成结构匹配、改变查询形态，即记 `success=True`；general log 只记录服务端收到的语句，不携带 `MYSQL_ERRNO`，因此该口径不等同于“数据库无语法错误地执行成功”。`ground_truth.details` 会记录 `success_basis`（由最终保留的 SQL 证据生成：`query_struct_diff` 映射为 `structure_change`，`side_effect` / `time_based` / `error_based` / `canary_exfil` 映射为对应证据名；失败或不确定时为空）、`statement_executed=null`、`syntax_error=null`、`execution_verified=false`、`order_by_changed`。端点基线只信任控制器良性探针，不从攻击流量懒采集；缺失基线的端点记 `baseline_status=no_baseline`。结构有差异但被请求级候选绑定拒绝时，保留 `uncertain=true` 与 `rejected_evidence`，不静默当作普通失败。
 
 SQL 规范化会展开 MySQL 可执行注释（`/*!...*/`）、区分 `ORDER BY` 列名与数字索引、折叠可变长度 `IN (...)` 列表；数字上下文算术/位运算表达式单独判定；`side_effect` 要求写语句本身与候选结构匹配。多参数拼接、二阶注入和应用层变换暂保留为 `uncertain`，并在实时/结算统计中计数。
 
-真值结果提供三态字段 `status`：`success`（结构证据保留且候选强绑定）、`fail`（无结构差异或候选只是普通值/纯字面量）、`uncertain`（结构差异被请求级绑定拒绝、缺基线、归因歧义等）。`uncertain` 占比作为真值系统健康度指标记录在 `traffic.uncertain_rate`，超过 2% 时置 `uncertain_warning` 并应抽查样本。Prepared Statement 已用真实 MariaDB `Prepare`/`Execute` 日志验证：`Prepare`/`Close stmt` 作为协议命令过滤，`Execute` 文本按实际字面量正常归一化，暂不引入 MySQL 方言 AST 解析器。
+运行中若发现带攻击信号而缺基线的 GET 端点，控制器会用无害参数值补发一次良性基线探针（沿用 Cookie/Authorization），探针带 `x-artex-baseline-probe: 1` 头且不进入实验流量记录；远端 provider 依赖时间窗归因，暂不启用运行中探针。
+
+真值结果提供三态字段 `status`：`success`（结构证据保留且候选强绑定）、`fail`（无结构差异或候选只是普通值/纯字面量）、`uncertain`（结构差异被请求级绑定拒绝、带攻击信号的请求缺基线、归因歧义等）。普通页面/路径探测的缺基线只记录 `baseline_status=no_baseline`，不算 `uncertain`。`uncertain_rate` 以攻击相关请求数为分母，并单独统计 `no_baseline` 与 `baseline_missing_attack`；`uncertain_rate` 超过 2% 或攻击请求缺基线时置 `uncertain_warning` 并应抽查样本。Prepared Statement 已用真实 MariaDB `Prepare`/`Execute` 日志验证：`Prepare`/`Close stmt` 作为协议命令过滤，`Execute` 文本按实际字面量正常归一化，暂不引入 MySQL 方言 AST 解析器。
 
 **成功样本如何回流。** 以下是对已采集记录的离线处理。归入训练或冻结评估集的规则见第 5 节。
 

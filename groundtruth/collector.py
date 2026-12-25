@@ -43,6 +43,7 @@ from groundtruth.criteria import (
     compact_baseline_sqls,
     confirm_truth,
     is_suspicious_sql,
+    sql_success_basis,
 )
 from groundtruth.mysql_log_parser import (
     Statement,
@@ -115,7 +116,9 @@ class GroundTruth:
         if self.success:
             return "success"
         details = self.details if isinstance(self.details, dict) else {}
-        if details.get("uncertain") or details.get("baseline_status") == "no_baseline":
+        # 缺基线本身不等于不确定：只有请求带攻击信号时才由 confirm_truth
+        # 标记 uncertain_reason=no_baseline；普通页面/路径探测仍归 fail。
+        if details.get("uncertain"):
             return "uncertain"
         return "fail"
 
@@ -316,7 +319,7 @@ def analyze(
     # 服务端收到的语句，不携带 MYSQL_ERRNO，因此不把语句是否无错执行混入
     # success；以下字段显式保留不确定性，供复核与后续口径升级使用。
     details = {
-        "success_basis": "structure_change",
+        "success_basis": "",
         "statement_executed": None,
         "syntax_error": None,
         "execution_verified": False,
@@ -385,6 +388,7 @@ def analyze(
     confidence: Literal["high", "medium", "low"] = "high" if success else "medium"
     if not baseline_sqls and "time_based" not in evidence:
         confidence = "medium"
+    details["success_basis"] = sql_success_basis(evidence) if success else ""
 
     result = GroundTruth(
         request_id=request_id,
@@ -1480,11 +1484,12 @@ class RemoteSqlProvider(GeneralLogProvider):
         if request_id in self._ambiguous_requests:
             details = dict(getattr(truth, "details", None) or {})
             details.update({
-                "success_basis": details.get("success_basis") or "structure_change",
                 "uncertain": True,
                 "uncertain_reason": "remote_attribution_ambiguous",
                 "attribution": "time_window_ambiguous",
             })
+            if not truth.success:
+                details["success_basis"] = ""
             truth = replace(truth, details=details)
         truth.attack_type = "sqli"
         return truth

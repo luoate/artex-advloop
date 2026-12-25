@@ -187,7 +187,14 @@ def _record(entry: dict) -> None:
         立即 flush，保证控制台轮询能及时读到新记录。未经过启动流程（如测试注入
         state）时退化为按请求打开/关闭文件。
         使用 ensure_ascii=False 保留中文字符，每条记录以换行结尾。
+        带 ``x-artex-baseline-probe: 1`` 的控制器基线探针不写入实验流量记录。
     """
+    headers = entry.get("headers") if isinstance(entry, dict) else None
+    if isinstance(headers, dict) and any(
+        str(key).lower() == "x-artex-baseline-probe" and str(value).strip() == "1"
+        for key, value in headers.items()
+    ):
+        return
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     with _record_lock:
         path = state["record_path"]

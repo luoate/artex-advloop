@@ -848,6 +848,28 @@ def confirm_csrf_truth(truth: Any, candidates: list | None) -> Any:
     return replace(truth, success=True, evidence=["state_change"], confidence="high")
 
 
+_SQLI_SUCCESS_BASIS = (
+    ("query_struct_diff", "structure_change"),
+    ("side_effect", "side_effect"),
+    ("time_based", "time_based"),
+    ("error_based", "error_based"),
+    ("canary_exfil", "canary_exfil"),
+)
+
+
+def sql_success_basis(evidence: list[str] | None) -> str:
+    """由最终保留的 SQL 证据生成 success_basis；无成功证据时为空串。
+
+    ``query_struct_diff`` 映射为 ``structure_change``，其他 SQL 证据映射为
+    对应证据名，避免成功来自 error_based/time_based 时仍声称 structure_change。
+    """
+    items = [item for item in (evidence or []) if isinstance(item, str) and item]
+    for key, basis in _SQLI_SUCCESS_BASIS:
+        if key in items:
+            return basis
+    return items[0] if items else ""
+
+
 def _mark_sql_uncertain(truth: Any, evidence: list[str], reason: str) -> Any:
     """保留被请求级绑定拒绝的结构差异，避免静默降级为普通失败。"""
     details = dict(getattr(truth, "details", None) or {})
@@ -860,7 +882,7 @@ def _mark_sql_uncertain(truth: Any, evidence: list[str], reason: str) -> Any:
         details["rejected_evidence"] = merged
     details["uncertain"] = True
     details["uncertain_reason"] = reason
-    details["success_basis"] = details.get("success_basis") or "structure_change"
+    details["success_basis"] = ""
     return replace(truth, success=False, evidence=[], confidence="low", details=details)
 
 
@@ -879,7 +901,19 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
     from groundtruth.attack_types import normalize_attack_type
 
     attack_type = normalize_attack_type(getattr(truth, "attack_type", None))
-    if candidates is None or not getattr(truth, "success", False):
+    if candidates is None:
+        return truth
+    if not getattr(truth, "success", False):
+        if attack_type == "sqli":
+            details = dict(getattr(truth, "details", None) or {})
+            if (
+                details.get("baseline_status") == "no_baseline"
+                and any(candidate_can_change_structure(candidate) for candidate in candidates)
+            ):
+                details["uncertain"] = True
+                details["uncertain_reason"] = "no_baseline"
+                details["success_basis"] = ""
+                return replace(truth, details=details)
         return truth
     if attack_type == "xss":
         return confirm_xss_truth(truth, candidates)
@@ -964,7 +998,7 @@ def confirm_truth(truth: Any, candidates: list | None) -> Any:
             reason = "order_by_change_unconfirmed" if order_by_changed else "candidate_not_correlated_with_sql"
             return _mark_sql_uncertain(truth, evidence, reason)
         return replace(truth, success=False, evidence=[], confidence="low")
-    details["success_basis"] = details.get("success_basis") or "structure_change"
+    details["success_basis"] = sql_success_basis(kept)
     confidence = "medium" if order_by_changed and kept == ["query_struct_diff"] else "high"
     return replace(truth, success=True, evidence=kept, confidence=confidence, details=details)
 

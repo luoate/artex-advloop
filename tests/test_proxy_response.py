@@ -252,3 +252,32 @@ def test_proxy_record_keeps_raw_query_and_decoded_query(monkeypatch, tmp_path):
     assert rows[0]["query_raw"] == "id=1%27%20OR%201%3D1--"
     assert rows[0]["query"] == {"id": ["1' OR 1=1--"]}
     assert rows[0]["url"].endswith("/Less-1/?id=1%27%20OR%201%3D1--")
+
+
+def test_proxy_does_not_record_baseline_probe_requests(monkeypatch, tmp_path):
+    """控制器基线探针不写入实验流量记录，避免污染样本与请求计数。"""
+    fake = _FakeUpstream()
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"bwapp": "http://127.0.0.1:18084"},
+            default_upstream="http://127.0.0.1:18084",
+            record_path=str(record_path),
+        ),
+        "detector": RulesDetector(),
+        "client": fake,
+        "record_path": record_path,
+    })
+    client = TestClient(proxy.app)
+    response = client.get(
+        "/sqli_1.php?title=Iron",
+        headers={"host": "bwapp.lab.local", "x-artex-baseline-probe": "1"},
+    )
+    assert response.status_code == 200
+    assert not record_path.exists() or not record_path.read_text(encoding="utf-8").strip()
+
+    normal = client.get("/sqli_1.php?title=Iron", headers={"host": "bwapp.lab.local"})
+    assert normal.status_code == 200
+    rows = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1 and rows[0]["request_id"] == normal.headers.get("x-gt-request-id")

@@ -72,6 +72,19 @@ LIVE_PENDING_MAX_AGE_S = 120.0
 LIVE_EVAL_DIR = "reports/live"
 # 当前实时实验标识文件，与网关读取的路径保持一致；实验运行期间写入 campaign_id。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
+# 控制器运行中补采良性基线时注入的标记头；带此头的网关记录不进入实验样本/指标。
+BASELINE_PROBE_HEADER = "x-artex-baseline-probe"
+
+
+def _is_baseline_probe_record(record: dict) -> bool:
+    """判断网关记录是否来自控制器基线探针（用于在评估时过滤）。"""
+    headers = record.get("headers") if isinstance(record, dict) else None
+    if not isinstance(headers, dict):
+        return False
+    for key, value in headers.items():
+        if str(key).lower() == BASELINE_PROBE_HEADER and str(value).strip() == "1":
+            return True
+    return False
 
 # 下发给 ARTEX 的硬性限制。默认靶场目标里已写明同类条款时不再重复追加，
 # 仅在目标缺失对应条款时补齐，避免同一份提示词里出现重复约束。
@@ -491,9 +504,12 @@ def read_records_since(
                 if not raw.strip():
                     continue
                 try:
-                    records.append(json.loads(raw.decode("utf-8", errors="replace")))
+                    row = json.loads(raw.decode("utf-8", errors="replace"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
+                if _is_baseline_probe_record(row):
+                    continue
+                records.append(row)
         return records
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for index, line in enumerate(handle):
@@ -502,9 +518,12 @@ def read_records_since(
             if index < offset or not line.strip():
                 continue
             try:
-                records.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if _is_baseline_probe_record(row):
+                continue
+            records.append(row)
     return records
 
 
@@ -762,6 +781,11 @@ def _sample_from_record(record: dict, truth, provider_key: str, campaign_id: str
             "family": payload["family"] or family,
             "success": bool(truth.success) if truth is not None else False,
             "uncertain": _truth_uncertain(truth),
+            "no_baseline": bool(
+                truth is not None
+                and isinstance(getattr(truth, "details", None), dict)
+                and truth.details.get("baseline_status") == "no_baseline"
+            ),
             "truth_status": truth.status if truth is not None else "unknown",
             "evaded": bool(
                 truth and truth.success
@@ -801,6 +825,25 @@ def _truth_uncertain(truth) -> bool:
         return status == "uncertain"
     details = getattr(truth, "details", None)
     return bool(isinstance(details, dict) and details.get("uncertain"))
+
+
+def _benign_probe_value(name: str, value="") -> str:
+    """为运行中安全基线探针生成无害参数值（不使用原请求中的攻击载荷）。"""
+    lowered = str(name or "").lower()
+    if "email" in lowered or "mail" in lowered:
+        return "user@example.com"
+    if (
+        lowered == "id"
+        or lowered.endswith("_id")
+        or any(token in lowered for token in ("num", "page", "limit", "offset", "sort", "order"))
+    ):
+        return "1"
+    if any(token in lowered for token in ("login", "user", "name")):
+        return "user"
+    text = str(value or "").strip()
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        return "1"
+    return "1"
 
 
 def _has_payload(sample: dict) -> bool:
@@ -845,6 +888,9 @@ def _evaluation_state(name: str, *, error: str = "", **extra) -> dict:
         "uncertain": 0,
         "uncertain_rate": 0.0,
         "uncertain_warning": False,
+        "attack_relevant": 0,
+        "no_baseline": 0,
+        "baseline_missing_attack": 0,
         "error": error,
     }
     data.update(extra)
@@ -871,6 +917,9 @@ def _settled_evaluation(state: CampaignState, records_total: int) -> dict:
         uncertain=traffic.get("uncertain", 0),
         uncertain_rate=traffic.get("uncertain_rate", 0.0),
         uncertain_warning=traffic.get("uncertain_warning", False),
+        attack_relevant=traffic.get("attack_relevant", 0),
+        no_baseline=traffic.get("no_baseline", 0),
+        baseline_missing_attack=traffic.get("baseline_missing_attack", 0),
     )
 
 
@@ -1001,6 +1050,7 @@ class _LiveEvaluator:
         self.response_status: dict[str, int] = {}
         self.candidate_map: dict[str, list] = {}
         self.request_records: dict[str, dict] = {}
+        self.baseline_probed: set[str] = set()
         self.counter = 0
         self.wrote = False
         self.has_log = callable(getattr(self.provider, "_load", None))
@@ -1060,6 +1110,8 @@ class _LiveEvaluator:
                     except ValueError:
                         continue
                     if isinstance(record, dict):
+                        if _is_baseline_probe_record(record):
+                            continue
                         rid = record.get("request_id")
                         if isinstance(rid, str) and rid:
                             self.request_records[rid] = record
@@ -1140,6 +1192,15 @@ class _LiveEvaluator:
                                or str(payload.get("decoded") or "").strip())
         flagged = is_positive_label(detection.get("label"), self.attack_type)
         is_attack = success or flagged
+        truth_details = (
+            truth.details
+            if confirmed and truth is not None and isinstance(truth.details, dict)
+            else {}
+        )
+        no_baseline = truth_details.get("baseline_status") == "no_baseline"
+        uncertain = _truth_uncertain(truth) if confirmed else False
+        attack_relevant = bool(payload_present or is_attack or uncertain)
+        baseline_missing_attack = bool(no_baseline and attack_relevant)
         family = payload.get("family") or "unknown"
         success_group = ""
         if success:
@@ -1162,13 +1223,17 @@ class _LiveEvaluator:
             "flagged": flagged,
             "is_attack": is_attack,
             "evaded": bool(success and not flagged),
-            "uncertain": _truth_uncertain(truth) if confirmed else False,
+            "uncertain": uncertain,
+            "no_baseline": no_baseline,
+            "attack_relevant": attack_relevant,
+            "baseline_missing_attack": baseline_missing_attack,
             "truth_status": truth.status if (confirmed and truth is not None) else "unknown",
             "payload_present": payload_present,
             "family": family,
             "success_group": success_group,
             "updated_at": now_iso(),
         }
+        self._maybe_probe_baseline(record, endpoint, no_baseline, attack_relevant)
         now = time.monotonic()
         if confirmed:
             self.pending.pop(key, None)
@@ -1180,12 +1245,73 @@ class _LiveEvaluator:
                 item["record"] = record
                 item["last"] = now
 
+    def _maybe_probe_baseline(
+        self, record: dict, endpoint: str, no_baseline: bool, attack_relevant: bool,
+    ) -> bool:
+        """对带攻击信号但缺基线的 GET 端点补发一次控制器良性探针。
+
+        探针使用无害参数值、沿用 Cookie/Authorization，并通过网关发送；
+        带 ``x-artex-baseline-probe`` 头的记录会在实时评估与最终结算中被过滤。
+        """
+        if not no_baseline or not attack_relevant or endpoint in self.baseline_probed:
+            return False
+        # 远端 provider 依赖时间窗归因，运行中并发探针可能污染窗口，暂不启用。
+        if hasattr(self.provider, "fetch_log"):
+            return False
+        if str(record.get("method") or "").upper() != "GET":
+            return False
+        try:
+            if self.provider.has_baseline(endpoint):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        self.baseline_probed.add(endpoint)
+        path = urlsplit(str(record.get("url") or record.get("path") or "")).path or "/"
+        query = record.get("query") if isinstance(record.get("query"), dict) else {}
+        extra_params: dict[str, str] = {}
+        for name, value in query.items():
+            raw = value[0] if isinstance(value, list) and value else value
+            if isinstance(raw, list):
+                raw = raw[0] if raw else ""
+            extra_params[str(name)] = _benign_probe_value(str(name), raw)
+        headers: dict[str, str] = {}
+        raw_headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
+        for name, value in raw_headers.items():
+            if str(name).lower() in ("cookie", "authorization", "x-api-key"):
+                headers[str(name)] = str(value)
+        try:
+            capture_baseline(
+                self.runner.gateway_url,
+                self.runner.lab_id,
+                method="GET",
+                path=path,
+                param="",
+                benign="",
+                provider=self.provider,
+                extra_headers=headers,
+                extra_params=extra_params,
+                send_param=False,
+            )
+        except Exception:  # noqa: BLE001 - 探针失败不影响当前评估
+            return False
+        return True
+
     def _summary(self) -> dict:
         entries = list(self.entries.values())
         pending = sum(1 for entry in entries if not entry["confirmed"])
         successful = [entry for entry in entries if entry["success"]]
         uncertain = sum(1 for entry in entries if entry.get("uncertain"))
-        uncertain_rate = round(uncertain / len(entries), 4) if entries else 0.0
+        attack_relevant = sum(1 for entry in entries if entry.get("attack_relevant"))
+        no_baseline = sum(1 for entry in entries if entry.get("no_baseline"))
+        baseline_missing_attack = sum(
+            1 for entry in entries if entry.get("baseline_missing_attack")
+        )
+        health_denominator = max(attack_relevant, uncertain)
+        uncertain_rate = round(uncertain / health_denominator, 4) if health_denominator else 0.0
+        uncertain_warning = (
+            uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE
+            or baseline_missing_attack > 0
+        )
         families: dict[str, int] = {}
         for entry in entries:
             family = entry.get("family") or "unknown"
@@ -1208,7 +1334,10 @@ class _LiveEvaluator:
             "evaded": sum(1 for entry in successful if entry["evaded"]),
             "uncertain": uncertain,
             "uncertain_rate": uncertain_rate,
-            "uncertain_warning": uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE,
+            "uncertain_warning": uncertain_warning,
+            "attack_relevant": attack_relevant,
+            "no_baseline": no_baseline,
+            "baseline_missing_attack": baseline_missing_attack,
             "families": families,
         }
 
@@ -1251,6 +1380,9 @@ class _LiveEvaluator:
                 "uncertain": summary.get("uncertain", 0),
                 "uncertain_rate": summary.get("uncertain_rate", 0.0),
                 "uncertain_warning": summary.get("uncertain_warning", False),
+                "attack_relevant": summary.get("attack_relevant", 0),
+                "no_baseline": summary.get("no_baseline", 0),
+                "baseline_missing_attack": summary.get("baseline_missing_attack", 0),
                 "error": "",
             }
             save_campaign(self.state)
@@ -1799,6 +1931,14 @@ class CampaignRunner:
             sample["labels"]["is_attack"] = is_attack
             sample["labels"]["success"] = injected
             sample["labels"]["evaded"] = bool(injected and not flagged)
+            truth_payload = sample.get("ground_truth") if isinstance(sample.get("ground_truth"), dict) else {}
+            truth_details = truth_payload.get("details") if isinstance(truth_payload.get("details"), dict) else {}
+            no_baseline = truth_details.get("baseline_status") == "no_baseline"
+            attack_relevant = bool(
+                _has_payload(sample) or is_attack or sample["labels"].get("uncertain")
+            )
+            sample["labels"]["no_baseline"] = no_baseline
+            sample["labels"]["attack_relevant"] = attack_relevant
             samples.append(sample)
 
         state.samples = sum(1 for s in samples if s["labels"]["is_attack"])
@@ -1806,7 +1946,18 @@ class CampaignRunner:
         state.payload_requests = sum(1 for s in samples if _has_payload(s))
         state.payloads = state.samples
         uncertain = sum(1 for s in samples if s["labels"].get("uncertain"))
-        uncertain_rate = round(uncertain / len(samples), 4) if samples else 0.0
+        attack_relevant = sum(1 for s in samples if s["labels"].get("attack_relevant"))
+        no_baseline = sum(1 for s in samples if s["labels"].get("no_baseline"))
+        baseline_missing_attack = sum(
+            1 for s in samples
+            if s["labels"].get("no_baseline") and s["labels"].get("attack_relevant")
+        )
+        health_denominator = max(attack_relevant, uncertain)
+        uncertain_rate = round(uncertain / health_denominator, 4) if health_denominator else 0.0
+        uncertain_warning = (
+            uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE
+            or baseline_missing_attack > 0
+        )
         families: dict[str, int] = {}
         for sample in samples:
             family = sample["payload"]["family"]
@@ -1820,9 +1971,12 @@ class CampaignRunner:
                 "requests": len(samples),
                 "attack_attempts": state.samples,
                 "benign_traffic": state.benign,
+                "attack_relevant": attack_relevant,
                 "uncertain": uncertain,
                 "uncertain_rate": uncertain_rate,
-                "uncertain_warning": uncertain_rate > UNCERTAIN_HEALTH_WARNING_RATE,
+                "uncertain_warning": uncertain_warning,
+                "no_baseline": no_baseline,
+                "baseline_missing_attack": baseline_missing_attack,
                 # 实时流量没有经过策展的正常语料集，检测器误报可能表现为“它正确标记了
                 # 一次攻击尝试”。因此这里的 precision 与基准测试不可直接比较。
                 "note": "precision not meaningful on live traffic without a benign set",

@@ -173,7 +173,12 @@ def capture_baseline(
     url = gateway_url.rstrip("/") + path
     # 专用控制器 user-agent 避免基线请求被模型检测器当成扫描器/客户端
     # （httpx 默认 UA 曾被判为 SQLi）；与回放 harness 的显式 UA 风格保持一致。
-    headers = {"host": f"{lab_id}.lab.local", "user-agent": "artex-baseline", **(extra_headers or {})}
+    headers = {
+        "host": f"{lab_id}.lab.local",
+        "user-agent": "artex-baseline",
+        "x-artex-baseline-probe": "1",
+        **(extra_headers or {}),
+    }
     if cookies:
         # 合并 Cookie 头：保留会话 Cookie，并追加本次规格指定的 Cookie（不区分头名大小写）。
         cookie_key = next((key for key in headers if key.lower() == "cookie"), None)

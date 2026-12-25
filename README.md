@@ -32,7 +32,7 @@ ARTEX 在受控靶场上自主发起 SQL 注入尝试，检测网关实时检测
 | 实时对抗实验 | 控制台在 ARTEX 中创建任务；ARTEX 使用 LLM 自主规划并发送 SQL 注入请求，网关录制流量，结束后自动回填真值并计算指标。 |
 | 模拟回放实验 | 直接回放各靶场预置的 `payloads.jsonl`，不依赖 LLM，用于快速验证闭环、基线和评估流程。 |
 | 检测网关 | 8080–8089、8091 十个独立网关，按靶场隔离上游（8086 为远程动态上游）；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
-| 请求级真值 | 网关以 `X-GT-Request-ID` 标记请求。真值模块结合靶场观测和控制器采集的基线给出自动判定（端点基线只来自控制器良性探针，不从攻击流量懒采集）。SQLi 当前采用口径 A：请求输入进入并改变实际执行 SQL 的结构即成功，general log 不校验语句是否报错执行；`ground_truth` 提供 `success` / `fail` / `uncertain` 三态 `status`，`details` 记录 `success_basis`、`baseline_status`、`uncertain` 等字段；`uncertain` 占比作为真值健康度指标，超过 2% 时给出告警。检测器评估使用独立请求标签。 |
+| 请求级真值 | 网关以 `X-GT-Request-ID` 标记请求。真值模块结合靶场观测和控制器采集的基线给出自动判定（端点基线只来自控制器良性探针，不从攻击流量懒采集）。SQLi 当前采用口径 A：请求输入进入并改变实际执行 SQL 的结构即成功，general log 不校验语句是否报错执行；`ground_truth` 提供 `success` / `fail` / `uncertain` 三态 `status`，`details` 记录按实际成功证据生成的 `success_basis`、`baseline_status`、`uncertain` 等字段；`uncertain` 占比按攻击相关请求统计，缺基线请求单独计数，`uncertain_rate` 超过 2% 或攻击请求缺基线时给出告警。检测器评估使用独立请求标签。 |
 | 十个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
 | 远程靶场 | 接入 Vulfocus 管理服务，按需启停远程环境，经 8086 网关动态转发；暂无数据库日志时使用响应报错和耗时特征判定。 |
 | 可视化控制台 | 实验总览、实时请求复核、请求/响应报文、真值证据、攻击链路图、历史实验、Token 用量、检测器配置、靶场启停与重置。 |

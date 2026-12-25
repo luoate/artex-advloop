@@ -465,9 +465,17 @@ function renderTruth(detail) {
   text("traceTruthNote", detail.attack_success
     ? prefix + notes.join(" ") + caveatText
     : (notes.join(" ") || "未记录可核验的服务端证据。") + caveatText);
+  const basisLabels = {
+    structure_change: "结构变化（口径 A）",
+    side_effect: "写操作副作用",
+    time_based: "时间盲注特征",
+    error_based: "数据库报错特征",
+    canary_exfil: "金丝雀标记外带",
+  };
+  const basisLabel = basisLabels[truthDetails.success_basis];
   text("traceTruthBasis", truthDetails.success_basis === "structure_change"
     ? "SQLi 成功口径（口径 A）：请求输入进入并改变了实际执行 SQL 的结构；general log 不校验语句是否报错执行成功。"
-    : "");
+    : basisLabel ? "SQLi 成功依据：" + basisLabel + "。" : "");
   $("traceSqlCompare").hidden = !hasSql;
   if (hasSql) {
     appendSql($("traceSqlBefore"), before || "（未记录基线）");

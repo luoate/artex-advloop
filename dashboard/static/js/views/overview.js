@@ -740,6 +740,51 @@ function detectorLabel(gateway) {
 }
 
 /**
+ * 读取实验的真值健康度统计：uncertain 数量、占比与是否超过 2% 告警阈值。
+ * 优先使用实时/结算 evaluation 字段，缺失时回退 metrics.traffic。
+ * @param {object} campaign 实验记录。
+ * @returns {{count: number|null, rate: number|null, warning: boolean}}
+ */
+function truthHealthInfo(campaign) {
+  const evaluation = campaign?.evaluation || {};
+  const traffic = (campaign?.metrics || {}).traffic || {};
+  const pick = key => Number.isFinite(evaluation[key]) ? evaluation[key] : traffic[key];
+  const countValue = pick("uncertain");
+  const rateValue = pick("uncertain_rate");
+  const noBaselineValue = pick("no_baseline");
+  const missingAttackValue = pick("baseline_missing_attack");
+  const warning = Boolean(evaluation.uncertain_warning || traffic.uncertain_warning);
+  return {
+    count: Number.isFinite(countValue) ? countValue : null,
+    rate: Number.isFinite(rateValue) ? rateValue : null,
+    warning,
+    noBaseline: Number.isFinite(noBaselineValue) ? noBaselineValue : null,
+    baselineMissingAttack: Number.isFinite(missingAttackValue) ? missingAttackValue : null,
+  };
+}
+
+/**
+ * 生成真值健康度的可见文案，用于所选实验 KV 行与历史表格状态标签。
+ * @param {{count: number|null, rate: number|null, warning: boolean, noBaseline: number|null, baselineMissingAttack: number|null}} health 健康度统计。
+ * @returns {string} 面向操作者的中文说明。
+ */
+function truthHealthText(health) {
+  if (health.count === null) return "暂无统计";
+  const baselineSuffix = health.noBaseline !== null && health.noBaseline > 0
+    ? `；缺基线 ${count(health.noBaseline)} 条` : "";
+  if (health.count === 0 && !(health.baselineMissingAttack > 0)) {
+    return `正常（不确定 0 条${baselineSuffix}）`;
+  }
+  const rate = health.rate === null ? "" : `（${(health.rate * 100).toFixed(1)}%）`;
+  const parts = [`待确认 ${count(health.count)} 条${rate}`];
+  if (health.baselineMissingAttack > 0) {
+    parts.push(`攻击请求缺基线 ${count(health.baselineMissingAttack)} 条`);
+  }
+  if (health.rate !== null && health.rate > 0.02) parts.push("超过 2% 告警阈值");
+  return parts.join(" · ");
+}
+
+/**
  * 渲染当前实验的基础信息区：阶段标签（#stageTag）、配置 KV 列表（#campaignKv）、运行日志（#campaignLog）。
  *
  * 缓存与交互细节：
@@ -770,6 +815,16 @@ function renderCampaign(campaign) {
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
     campaignAttackType(campaign),
+    (campaign.evaluation || {}).uncertain,
+    (campaign.evaluation || {}).uncertain_rate,
+    (campaign.evaluation || {}).uncertain_warning,
+    ((campaign.metrics || {}).traffic || {}).uncertain,
+    ((campaign.metrics || {}).traffic || {}).uncertain_rate,
+    ((campaign.metrics || {}).traffic || {}).uncertain_warning,
+    ((campaign.metrics || {}).traffic || {}).no_baseline,
+    ((campaign.metrics || {}).traffic || {}).baseline_missing_attack,
+    (campaign.evaluation || {}).no_baseline,
+    (campaign.evaluation || {}).baseline_missing_attack,
   ]);
   if (kvSignature !== campaignKvSignature) {
     campaignKvSignature = kvSignature;
@@ -804,6 +859,8 @@ function renderCampaign(campaign) {
       if (campaign.task_id) {
         rows.push(["ARTEX 任务", campaign.task_id + (campaign.task_status ? " · " + campaign.task_status : "")]);
       }
+      // 真值健康度直接显示在所选实验面板中，不再只依赖历史表格悬浮提示。
+      rows.push(["真值健康度", truthHealthText(truthHealthInfo(campaign))]);
       if (campaign.error) rows.push(["错误", campaign.error]);
     }
     // 所有文本均经 escapeHtml 转义后拼入 innerHTML，防止配置/错误内容注入 HTML
@@ -1342,6 +1399,10 @@ function historyRowKey(c) {
     ((c.config || {}).gateway || {}).url || "",
     c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
     c.evaluation?.state, c.evaluation?.successful_attempts, c.evaluation?.records_pending,
+    c.evaluation?.uncertain, c.evaluation?.uncertain_rate, c.evaluation?.uncertain_warning,
+    c.evaluation?.no_baseline, c.evaluation?.baseline_missing_attack,
+    c.metrics?.traffic?.uncertain, c.metrics?.traffic?.uncertain_rate, c.metrics?.traffic?.uncertain_warning,
+    c.metrics?.traffic?.no_baseline, c.metrics?.traffic?.baseline_missing_attack,
     c.evaluation?.updated_at, c.evaluation?.settled_at, c.evaluation?.error,
     deletingCampaigns.has(c.campaign_id)]);
 }
@@ -1435,18 +1496,18 @@ function historyRowElement(c, now) {
   if (liveEval) successCell.append(el("span", "实时", "eval-tag live"));
   else if (busyEval) successCell.append(el("span", "评估中", "eval-tag"));
   else if (failedEval) successCell.append(el("span", "评估失败", "eval-tag bad"));
+  const health = truthHealthInfo(c);
+  if (health.count !== null && health.count > 0) {
+    successCell.append(el("span", `待确认 ${count(health.count)}`,
+      "eval-tag " + (health.warning ? "bad" : "warn")));
+  } else if (health.baselineMissingAttack !== null && health.baselineMissingAttack > 0) {
+    successCell.append(el("span", `攻击缺基线 ${count(health.baselineMissingAttack)}`, "eval-tag bad"));
+  }
   const evalTitle = [];
   if (Number.isFinite(successAttempts)) evalTitle.push(`成功请求 ${count(successAttempts)} 条`);
   if (Number.isFinite(successTechniques)) evalTitle.push(`去重后 ${count(successTechniques)} 组（入口 × 技术族）`);
-  const trafficMetrics = metrics.traffic || {};
-  const uncertainCount = Number.isFinite(evaluation.uncertain)
-    ? evaluation.uncertain : trafficMetrics.uncertain;
-  const uncertainRate = Number.isFinite(evaluation.uncertain_rate)
-    ? evaluation.uncertain_rate : trafficMetrics.uncertain_rate;
-  if (Number.isFinite(uncertainCount) && uncertainCount > 0) {
-    const rateText = Number.isFinite(uncertainRate) ? `（${(uncertainRate * 100).toFixed(1)}%）` : "";
-    const warnText = evaluation.uncertain_warning || trafficMetrics.uncertain_warning ? "，超过健康阈值" : "";
-    evalTitle.push(`判定不确定 ${count(uncertainCount)} 条${rateText}${warnText}`);
+  if (health.count !== null) {
+    evalTitle.push(`真值健康度：${truthHealthText(health)}`);
   }
   if (liveEval) {
     evalTitle.push(`实时评估更新于 ${beijingTime(evaluation.updated_at) || "—"}`);

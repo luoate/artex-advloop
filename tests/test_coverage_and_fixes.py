@@ -211,6 +211,12 @@ def test_capture_baseline_cookie_send_param_prime_and_raw_body(monkeypatch):
     cookie_header = next(value for key, value in created[-1].init_headers.items() if key.lower() == "cookie")
     assert "PHPSESSID=abc" in cookie_header
     assert "uname=admin" in cookie_header
+    probe_header = next(
+        (value for key, value in created[-1].init_headers.items()
+         if key.lower() == "x-artex-baseline-probe"),
+        "",
+    )
+    assert probe_header == "1"
 
     provider = Provider()
     orchestrator.capture_baseline(
