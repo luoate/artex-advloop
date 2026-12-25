@@ -58,6 +58,8 @@
 .record-route { display: block; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 /* 参数值摘要徽标：信号色（橙棕）浅底，单行省略；与检测结果颜色区分，避免把 Payload 误认为错误。 */
 .record-flag { margin-top: 4px; margin-left: 4px; }
+/* 无 Payload 的已存储内容回显：使用中性色，避免与本请求 Payload 带出的 Flag 混淆。 */
+.record-flag-stored { border-color: var(--line); background: var(--panel-2); color: var(--muted); }
 .record-payload {
   display: inline-block; max-width: 100%; margin-top: 4px; padding: 2px 6px;
   vertical-align: middle; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

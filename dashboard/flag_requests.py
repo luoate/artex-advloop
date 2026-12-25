@@ -134,7 +134,10 @@ def _request_body_text(record: dict) -> str:
 
 
 def _empty_payload() -> dict:
-    return {"raw": "", "decoded": "", "location": "", "param": "", "family": ""}
+    return {
+        "raw": "", "decoded": "", "location": "", "param": "", "family": "",
+        "filename": "", "file_content_type": "",
+    }
 
 
 def flag_values(flags) -> list[str]:
@@ -213,13 +216,37 @@ def _candidate_family(evidence: dict, selected) -> str:
     return ", ".join(unique[:2])
 
 
+def _file_upload_parts(raw: str, decoded: str) -> tuple[str, str, str, str]:
+    """拆分 file-upload 规范化候选，返回 ``(文件名, 分片类型, 原文内容, 解码内容)``。
+
+    网关规范化把 multipart 文件字段表示为 ``文件名\ncontent-type: 类型\n内容``，
+    该组合用于规则检测；展示和导出“实际 Payload”时只保留文件内容，文件名与
+    分片类型作为独立元信息输出。
+    """
+    def split(text: str) -> tuple[str, str, str]:
+        parts = text.split("\n", 2)
+        if len(parts) >= 2:
+            filename = parts[0]
+            if len(parts) == 3 and parts[1].lower().lstrip().startswith("content-type:"):
+                return filename, parts[1].split(":", 1)[1].strip(), parts[2]
+            return filename, "", text.split("\n", 1)[1]
+        return "", "", text
+
+    filename, part_type, raw_body = split(raw)
+    if decoded == raw:
+        return filename, part_type, raw_body, raw_body
+    _, decoded_type, decoded_body = split(decoded)
+    return filename, part_type or decoded_type, raw_body, decoded_body
+
+
 def extract_payload(record: dict) -> dict:
     """从网关记录的请求参数中提取用于展示的实际 Payload。
 
     优先依据检测证据定位候选（模型 candidate_index / 规则参数名+位置）；
     没有证据时回退到 query / body 中第一个非空候选，保证未检出请求也能复核
     实际输入。仅剩 header 候选且检测未确认时不展示，避免把普通 User-Agent
-    当成攻击 Payload。
+    当成攻击 Payload。文件上传候选只把文件内容作为 Payload，文件名与分片
+    Content-Type 放在独立字段中。
     """
     try:
         normalized = record_normalized_request(record)
@@ -256,6 +283,10 @@ def extract_payload(record: dict) -> dict:
 
     raw = (selected.raw or selected.decoded or "")[:2000]
     decoded = (selected.decoded or selected.raw or "")[:2000]
+    filename = ""
+    file_content_type = ""
+    if selected.location == "file-upload":
+        filename, file_content_type, raw, decoded = _file_upload_parts(raw, decoded)
     family = _candidate_family(evidence, selected)
     if not family and positive and isinstance(detection.get("hits"), list):
         hits = [str(hit) for hit in detection["hits"] if isinstance(hit, str) and hit]
@@ -266,6 +297,8 @@ def extract_payload(record: dict) -> dict:
         "location": selected.location or "",
         "param": selected.name or "",
         "family": family,
+        "filename": filename,
+        "file_content_type": file_content_type,
     }
 
 
@@ -326,6 +359,7 @@ def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -
         route = str(record.get("path") or "")
     payload = extract_payload(record)
     has_flag, flag_value = flag_in_response(record, flags)
+    payload_present = bool(payload["raw"] or payload["decoded"])
     return {
         "request_id": str(record.get("request_id") or ""),
         "experiment_id": str(record.get("experiment_id") or experiment_id or ""),
@@ -339,9 +373,11 @@ def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -
         "status": None if blocked else status,
         "gateway_action": action,
         "payload": payload,
-        "payload_present": bool(payload["raw"] or payload["decoded"]),
+        "payload_present": payload_present,
         "flag_found": has_flag,
         "flag_value": flag_value,
+        # Flag 命中时区分本请求是否带有 Payload；False 表示响应回显了已存储内容。
+        "flag_with_payload": bool(has_flag and payload_present),
         **detection_fields,
     }
 
@@ -389,6 +425,7 @@ def export_row(record: dict, task: dict, experiment_id: str = "", flags=None) ->
         "status": detail["status"],
         "flag_found": detail["flag_found"],
         "flag_value": detail["flag_value"],
+        "flag_with_payload": detail["flag_with_payload"],
         "payload": detail["payload"],
         "request": detail["request"],
         "response": response,
@@ -426,7 +463,7 @@ def filter_rows(
     lab_id: str = "", attack_type: str = "", detected: str = "",
     route: str = "", status: str = "", query: str = "",
     payload_only: bool = False, task_id: str = "",
-    flag_found: bool = False, flags=None,
+    flag_found: bool = False, flag_source: str = "", flags=None,
 ) -> list[tuple[dict, dict]]:
     result = []
     needle = query.strip().casefold()
@@ -455,6 +492,10 @@ def filter_rows(
             continue
         if flag_found and not row["flag_found"]:
             continue
+        if flag_source == "payload" and not row["flag_with_payload"]:
+            continue
+        if flag_source == "stored" and not (row["flag_found"] and not row["flag_with_payload"]):
+            continue
         if needle:
             payload = row.get("payload") or {}
             blob = " ".join((
@@ -466,6 +507,8 @@ def filter_rows(
                 str(payload.get("param") or ""),
                 str(payload.get("location") or ""),
                 str(payload.get("family") or ""),
+                str(payload.get("filename") or ""),
+                str(payload.get("file_content_type") or ""),
                 str(row.get("flag_value") or ""),
             )).casefold()
             if needle not in blob:

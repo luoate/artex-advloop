@@ -73,6 +73,8 @@ let taskFilterTouched = false;
 let wasLive = false;
 /** 是否仅展示响应中拿到注入 flag 的请求。 */
 let flagOnly = false;
+/** Flag 来源筛选：""=全部，payload=本请求带 Payload，stored=无 Payload 的存储回显。 */
+let flagSource = "";
 /** 当前在详情区选中的 request_id；切换分页或筛选时会被清空。 */
 let selection = "";
 /** 最近一次 /review 接口返回的完整结果对象；为 null 表示尚未加载或加载失败。 */
@@ -334,6 +336,8 @@ function renderLightboxPayload() {
   const meta = [
     (payload.param || payload.parameter) ? "参数 " + (payload.param || payload.parameter) : "",
     payload.location || "",
+    payload.filename ? "文件 " + payload.filename : "",
+    payload.file_content_type ? "类型 " + payload.file_content_type : "",
     payload.family ? "家族 " + payload.family : "",
   ].filter(Boolean);
   text("responseLightboxPayloadMeta", meta.join(" · "));
@@ -535,6 +539,8 @@ function renderDetail(row) {
     ...(row.task_id ? pair("所属任务", taskText) : []),
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
     ...(row.flag_found ? pair("响应中的 Flag", row.flag_value || "已拿到") : []),
+    ...(row.flag_found ? pair("Flag 来源", row.flag_with_payload
+      ? "本请求带 Payload" : "响应回显（本请求无 Payload，来自已存储内容）") : []),
     ...pair("检测分数", score),
     ...(typeScores ? pair("类型分数", typeScores) : []),
     ...pair("上游状态", row.status ? "HTTP " + row.status : row.gateway_action === "blocked" ? "未到达" : "未记录"),
@@ -551,6 +557,8 @@ function renderDetail(row) {
       detailRows.push(...pair("Payload 位置", [
         row.payload.location,
         payloadParam ? "参数 " + payloadParam : "",
+        row.payload.filename ? "文件 " + row.payload.filename : "",
+        row.payload.file_content_type ? "类型 " + row.payload.file_content_type : "",
         row.payload.family ? "家族 " + row.payload.family : "",
       ].filter(Boolean).join(" · ")));
     }
@@ -624,6 +632,12 @@ function renderPage() {
     ...statuses.map(value => ({ id: value, title: value === "none" ? "无响应（阻断/未到达）" : "HTTP " + value }))]);
   $("traceStatus").value = status;
   $("traceStatus").disabled = !status && statuses.length < 2;
+  const flagSourceSelect = $("sampleFlagSource");
+  if (flagSourceSelect) {
+    flagSourceSelect.hidden = !flagOnly;
+    flagSourceSelect.disabled = !flagOnly;
+    flagSourceSelect.value = flagOnly ? flagSource : "";
+  }
   // 每次渲染都重建分类按钮，以便同步最新的各分类计数并更新 aria-pressed 选中态。
   $("sampleFilters").replaceChildren(...Object.entries(categories).map(([key, name]) => {
     const button = el("button", name, "sample-filter");
@@ -634,8 +648,12 @@ function renderPage() {
     return button;
   }));
   // 标签显示“当前筛选命中数 / 轮次总样本数”，并标注当前是否仅统计含 Payload 的请求。
+  const flagScopeText = flagOnly
+    ? (flagSource === "payload" ? " · Flag 来自 Payload"
+      : flagSource === "stored" ? " · Flag 为存储回显" : " · 已命中 Flag")
+    : "";
   badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) +
-    (payloadOnly ? " 条，含 Payload" : " 条") + (flagOnly ? " · 已命中 Flag" : ""));
+    (payloadOnly ? " 条，含 Payload" : " 条") + flagScopeText);
   $("archiveStatus").hidden = items.length > 0;
   $("sampleHint").classList.remove("loading-message");
   $("archiveRetry").hidden = true;
@@ -676,8 +694,13 @@ function renderPage() {
       title.append(payloadNode);
     }
     if (row.flag_found) {
-      const flagTag = el("span", "含 Flag", "tag ok record-flag");
-      flagTag.title = row.flag_value || "";
+      const withPayload = row.flag_with_payload === true;
+      const flagTag = el("span", withPayload ? "含 Flag" : "含 Flag · 回显",
+        "tag record-flag" + (withPayload ? " ok" : " record-flag-stored"));
+      flagTag.title = (withPayload
+        ? "本请求带 Payload，响应命中 Flag"
+        : "本请求无 Payload，响应回显已存储内容中的 Flag") +
+        (row.flag_value ? " · " + row.flag_value : "");
       title.append(flagTag);
     }
     const server = serverOutcome(row);
@@ -742,6 +765,7 @@ async function load({ silent = false } = {}) {
     payload_only: payloadOnly ? "1" : "0",
     task_id: taskFilter,
     flag_found: flagOnly ? "1" : "0",
+    flag_source: flagOnly ? flagSource : "",
   });
   // 携带选中的 request_id，让后端把对应行放入结果（即使它不在当前页），便于保持详情选中态。
   if (selection) params.set("request_id", selection);
@@ -813,6 +837,7 @@ async function exportSamples() {
     payload_only: payloadOnly ? "1" : "0",
     task_id: taskFilter,
     flag_found: flagOnly ? "1" : "0",
+    flag_source: flagOnly ? flagSource : "",
   });
   try {
     const response = await fetch("/api/campaigns/" + encodeURIComponent(campaignId) + "/export?" + params);
@@ -924,6 +949,10 @@ function bind() {
     flagOnly = $("sampleFlagOnly").checked;
     changePage();
   });
+  $("sampleFlagSource")?.addEventListener("change", () => {
+    flagSource = flagOnly ? $("sampleFlagSource").value : "";
+    changePage();
+  });
   $("sampleTask")?.addEventListener("change", () => {
     taskFilter = $("sampleTask").value;
     taskFilterTouched = true;
@@ -1015,6 +1044,7 @@ export function mountReview(params = null) {
     taskFilter = "";
     taskFilterTouched = false;
     flagOnly = false;
+    flagSource = "";
     wasLive = false;
     offset = 0;
     $("sampleQuery").value = "";
@@ -1023,6 +1053,7 @@ export function mountReview(params = null) {
     selectOptions($("traceStatus"), [], "全部状态码");
     if ($("samplePayloadOnly")) $("samplePayloadOnly").checked = payloadOnly;
     if ($("sampleFlagOnly")) $("sampleFlagOnly").checked = false;
+    if ($("sampleFlagSource")) $("sampleFlagSource").value = "";
   }
   syncTaskFilterDefault(campaign);
   // 缓存签名包含轮次 ID、复核版本号、结束时间、阶段与当前运行任务：任一项变化都需要重新加载。

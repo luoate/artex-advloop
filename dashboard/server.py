@@ -966,7 +966,8 @@ def _archived_campaign(campaign_id: str) -> dict:
 def campaign_export(campaign_id: str, route: str = "", q: str = "",
                     category: Literal["all", "undetected", "success", "detected"] = "all",
                     payload_only: bool = False, status: str = "",
-                    task_id: str = "", flag_found: bool = False) -> Response:
+                    task_id: str = "", flag_found: bool = False,
+                    flag_source: str = "") -> Response:
     """导出当前筛选出的请求（完整请求/响应 JSONL），供平台外检索 flag。"""
     experiment = load_flag_experiment(campaign_id)
     if not experiment or experiment.get("experiment_id") != campaign_id:
@@ -979,7 +980,7 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
     filtered = filter_flag_rows(
         pairs, experiment_id=campaign_id, detected=mapped,
         route=route, status=status, query=q, payload_only=payload_only,
-        task_id=task_id, flag_found=flag_found, flags=flags,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
     )
     lines = [json.dumps(flag_export_row(record, task, campaign_id, flags=flags), ensure_ascii=False)
              for record, task in filtered]
@@ -1034,7 +1035,8 @@ def campaign_history(offset: int = 0, limit: int = 10) -> dict:
 def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
                      category: str = "all", q: str = "", route: str = "", status: str = "",
                      request_id: str = "", payload_only: bool = False,
-                     task_id: str = "", flag_found: bool = False) -> dict:
+                     task_id: str = "", flag_found: bool = False,
+                     flag_source: str = "") -> dict:
     """请求记录分页接口（总览页的内嵌请求记录面板使用）。"""
     experiment = load_flag_experiment(campaign_id)
     if not experiment:
@@ -1042,7 +1044,7 @@ def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
     return _flag_live_review_data(
         experiment, offset=offset, limit=limit, route=route, q=q,
         category=category, request_id=request_id, payload_only=payload_only,
-        status=status, task_id=task_id, flag_found=flag_found,
+        status=status, task_id=task_id, flag_found=flag_found, flag_source=flag_source,
     )
 
 
@@ -2238,6 +2240,7 @@ def _flag_experiment_view(experiment: dict) -> dict:
 def _flag_live_review_data(
     experiment: dict, *, offset=0, limit=10, route="", q="", category="all",
     request_id="", payload_only=False, status="", task_id="", flag_found=False,
+    flag_source="",
 ) -> dict:
     experiment_id = str(experiment.get("experiment_id") or "")
     pairs = _flag_pairs(experiment)
@@ -2250,7 +2253,7 @@ def _flag_live_review_data(
     # 先按任务与 Flag 筛选出统计口径，再应用分类/路由/状态/关键词筛选。
     scoped_pairs = filter_flag_rows(
         pairs, experiment_id=experiment_id, task_id=task_id,
-        flag_found=flag_found, flags=flags,
+        flag_found=flag_found, flag_source=flag_source, flags=flags,
     )
     filtered = filter_flag_rows(
         scoped_pairs, experiment_id=experiment_id, detected=detected_filter,
@@ -2278,6 +2281,7 @@ def _flag_live_review_data(
             "payload_present": bool(row.get("payload_present")),
             "flag_found": bool(row.get("flag_found")),
             "flag_value": row.get("flag_value") or "",
+            "flag_with_payload": bool(row.get("flag_with_payload")),
             "undetected": bool(row.get("undetected")),
             "detected": bool(row.get("detected")),
             "detection_error": bool(row.get("detection_error")),
@@ -2581,6 +2585,7 @@ def flag_experiment_requests(
     q: str = "",
     task_id: str = "",
     flag_found: bool = False,
+    flag_source: str = "",
     offset: int = 0,
     limit: int = 50,
 ) -> dict:
@@ -2590,7 +2595,7 @@ def flag_experiment_requests(
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
-        task_id=task_id, flag_found=flag_found, flags=flags,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
     )
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 50)))
@@ -2628,6 +2633,7 @@ def flag_export_experiment(
     q: str = "",
     task_id: str = "",
     flag_found: bool = False,
+    flag_source: str = "",
 ) -> Response:
     experiment = _flag_experiment_or_404(experiment_id)
     pairs = _flag_pairs(experiment)
@@ -2635,7 +2641,7 @@ def flag_export_experiment(
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
-        task_id=task_id, flag_found=flag_found, flags=flags,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
     )
     lines = [
         json.dumps(flag_export_row(record, task, experiment_id, flags=flags), ensure_ascii=False)

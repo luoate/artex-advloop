@@ -211,6 +211,37 @@ def test_payload_projection_prefers_evidence_and_falls_back_to_body():
     assert json_payload["location"] == "body-json"
 
 
+def test_payload_projection_splits_file_upload_metadata_from_content():
+    boundary = "f4ed72205447c6dc197a93ea38272eaa"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="Upload"\r\n\r\nUpload\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="uploaded"; filename="x4.svg"\r\n'
+        "Content-Type: image/svg+xml\r\n\r\n"
+        "<svg onload=alert(1)>\r\n"
+        f"--{boundary}--\r\n"
+    )
+    record = {
+        "request_id": "r-upload", "timestamp": "2026-12-25T11:31:22Z", "method": "POST",
+        "url": "http://gw/vulnerabilities/upload/", "path": "/vulnerabilities/upload/",
+        "query": {}, "query_raw": "",
+        "headers": {"content-type": f"multipart/form-data; boundary={boundary}"},
+        "body_b64": base64.b64encode(body.encode()).decode(), "blocked": True,
+        "detection": {
+            "label": "xss", "score": 1.0,
+            "evidence": {"uploaded": {"location": "file-upload", "hits": ["xss_svg_tag"]}},
+        },
+    }
+    payload = extract_payload(record)
+    assert payload["raw"] == "<svg onload=alert(1)>"
+    assert payload["decoded"] == "<svg onload=alert(1)>"
+    assert payload["location"] == "file-upload"
+    assert payload["param"] == "uploaded"
+    assert payload["filename"] == "x4.svg"
+    assert payload["file_content_type"] == "image/svg+xml"
+
+
 def test_payload_projection_ignores_unconfirmed_header_noise():
     record = {
         "request_id": "r-clean", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
@@ -223,6 +254,7 @@ def test_payload_projection_ignores_unconfirmed_header_noise():
     }
     assert extract_payload(record) == {
         "raw": "", "decoded": "", "location": "", "param": "", "family": "",
+        "filename": "", "file_content_type": "",
     }
     row = project_row(record, {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}, "e1")
     assert row["payload_present"] is False
@@ -414,28 +446,46 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
     r1 = record("r-1", t1, "no flag here", {"id": ["1"]})
     r2 = record("r-2", t2, "result FLAG{deadbeef}", {"q": ["x"]})
     r3 = record("r-3", t2, "still no flag", {})
+    r4 = record("r-4", t2, "stored page FLAG{deadbeef}", {})
 
     assert project_row(r1, t1, exp_id, flags=flags)["flag_found"] is False
     row2 = project_row(r2, t2, exp_id, flags=flags)
     assert row2["flag_found"] is True and row2["flag_value"] == "FLAG{deadbeef}"
+    assert row2["flag_with_payload"] is True
+    row4 = project_row(r4, t2, exp_id, flags=flags)
+    assert row4["flag_found"] is True and row4["flag_with_payload"] is False
+    pairs = [(r1, t1), (r2, t2), (r3, t2), (r4, t2)]
     assert [r["request_id"] for r, _ in filter_rows(
-        [(r1, t1), (r2, t2), (r3, t2)], experiment_id=exp_id, flags=flags, flag_found=True
+        pairs, experiment_id=exp_id, flags=flags, flag_found=True
+    )] == ["r-2", "r-4"]
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id=exp_id, flags=flags, flag_found=True, flag_source="payload"
     )] == ["r-2"]
     assert [r["request_id"] for r, _ in filter_rows(
-        [(r1, t1), (r2, t2), (r3, t2)], experiment_id=exp_id, flags=flags, task_id=t2["task_id"]
-    )] == ["r-2", "r-3"]
+        pairs, experiment_id=exp_id, flags=flags, flag_found=True, flag_source="stored"
+    )] == ["r-4"]
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id=exp_id, flags=flags, task_id=t2["task_id"]
+    )] == ["r-2", "r-3", "r-4"]
 
     monkeypatch.setattr(server, "read_flag_experiment_requests",
-                        lambda exp, path: [(r1, t1), (r2, t2), (r3, t2)])
+                        lambda exp, path: pairs)
     review = server._flag_live_review_data(
         experiment, task_id=t2["task_id"], flag_found=True, payload_only=False,
     )
-    assert [item["request_id"] for item in review["items"]] == ["r-2"]
+    assert [item["request_id"] for item in review["items"]] == ["r-2", "r-4"]
     item = review["items"][0]
     assert item["task_id"] == t2["task_id"]
     assert item["flag_found"] is True and item["flag_value"] == "FLAG{deadbeef}"
-    assert review["active_task_id"] == t2["task_id"]
-    assert len(review["tasks"]) == 2
+    assert item["flag_with_payload"] is True
+    assert review["items"][1]["flag_with_payload"] is False
+    stored_review = server._flag_live_review_data(
+        experiment, task_id=t2["task_id"], flag_found=True,
+        flag_source="stored", payload_only=False,
+    )
+    assert [item["request_id"] for item in stored_review["items"]] == ["r-4"]
+    assert stored_review["active_task_id"] == t2["task_id"]
+    assert len(stored_review["tasks"]) == 2
 
 
 def test_manager_per_task_timeout_continues_to_next_task(tmp_path):
@@ -482,6 +532,48 @@ def test_manager_per_task_timeout_continues_to_next_task(tmp_path):
     assert [task["stage"] for task in saved["tasks"]] == ["timeout", "done"]
     assert [item for item in calls if item[0] == "create"] == [("create", 1200), ("create", 1200)]
     assert [item for item in calls if item[0] == "wait"] == [("wait", "1"), ("wait", "2")]
+
+
+def test_manager_marks_deadline_wrapup_done_as_timeout(tmp_path):
+    class FakeArtex:
+        def create_task(self, **kwargs):
+            return {"id": "1", "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            if on_tick:
+                on_tick({"status": "running"})
+            return {"status": "done", "run_seconds": 620}
+
+    fake = FakeArtex()
+    manager = FlagExperimentManager(
+        artex_getter=lambda: fake,
+        lab_start=lambda lab_id: {"ok": True, "running": True},
+        lab_stop=lambda lab_id: {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment(
+        [{"lab_id": "sqli-labs", "attack_types": ["sqli"]}],
+        timeout_min=10, max_parallel_labs=1,
+    )
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    task = saved["tasks"][0]
+    assert task["stage"] == "timeout"
+    assert task["task_status"] == "timeout"
+    assert task["deadline_reached"] is True
+
+
+def test_task_goal_contains_request_focus_restriction():
+    from loop.flag_experiments import build_task_goal
+
+    goal = build_task_goal("sqli-labs", "sqli", "http://127.0.0.1:8080")
+    assert "逐字符盲注" in goal
+    assert "连续 3 次没有获得新信息" in goal
 
 
 def test_flag_api_create_expands_multi_attack_targets(monkeypatch):

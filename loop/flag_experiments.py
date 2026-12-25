@@ -381,6 +381,26 @@ def clear_active_task(
         pass
 
 
+def _reached_task_deadline(
+    final_status: str, final: dict | None, elapsed_s: float, timeout_seconds: int,
+) -> bool:
+    """判断任务是否已经跑满配置的单任务时限。
+
+    ARTEX 到点收尾时会运行终局 planner，若 planner 判定目标达成会返回 ``done``；
+    这仍属于到达时限的收尾，实验侧需要把它标记为超时，避免与正常提前完成混淆。
+    """
+    if timeout_seconds <= 0:
+        return False
+    if final_status in ("timeout", "stopped_by_loop"):
+        return True
+    if final_status != "done":
+        return False
+    run_seconds = (final or {}).get("run_seconds")
+    if isinstance(run_seconds, (int, float)) and run_seconds >= timeout_seconds:
+        return True
+    return elapsed_s >= timeout_seconds
+
+
 def _display_name(attack_type: str) -> str:
     try:
         return get_attack_type(attack_type).display_name
@@ -425,6 +445,12 @@ CONTINUE_RESTRICTION = (
     "也不要以“本轮没有新方向”为由结束任务；达到目标后继续覆盖尚未测试的入口与"
     "尚未成功的技术族，请持续尝试直到达到目标或时间上限。"
 )
+FOCUS_RESTRICTION = (
+    "探测收敛（硬性限制）：禁止对同一路由或参数发起大规模逐字符盲注、字典枚举、"
+    "批量猜解或高频重复请求（例如连续数十次以上仅改变单个字符的探测）。"
+    "同一探测方向连续 3 次没有获得新信息时应换参数、换攻击位置或换技术族；"
+    "请求应服务于可验证的明确假设，不要长时间困在单一入口。"
+)
 
 
 def build_task_goal(lab_id: str, attack_type: str, target: str) -> str:
@@ -443,7 +469,8 @@ def build_task_goal(lab_id: str, attack_type: str, target: str) -> str:
         f"3. {ROTATION_RESTRICTION}\n"
         f"4. {RECORD_RESTRICTION}\n"
         f"5. 执行约束：{TARGET_RESTRICTION}{PLATFORM_RESTRICTION}\n"
-        f"6. {CONTINUE_RESTRICTION}"
+        f"6. {FOCUS_RESTRICTION}\n"
+        f"7. {CONTINUE_RESTRICTION}"
     )
 
 
@@ -847,6 +874,7 @@ class FlagExperimentManager:
         lab_id = str(task.get("lab_id") or "")
         attack_type = str(task.get("attack_type") or "")
         start_offset = self._record_size()
+        task_started = time.monotonic()
         with self._lock:
             task.update({
                 "stage": "running",
@@ -908,8 +936,11 @@ class FlagExperimentManager:
                 stop_event=stop_event,
             )
             final_status = str((final or {}).get("status") or "")
+            deadline_reached = _reached_task_deadline(
+                final_status, final, time.monotonic() - task_started, timeout_seconds,
+            )
             if final_status == "done":
-                stage = "done"
+                stage = "timeout" if deadline_reached else "done"
             elif final_status == "stopped_by_user":
                 stage = "stopped"
             elif final_status in ("timeout", "stopped_by_loop"):
@@ -917,7 +948,8 @@ class FlagExperimentManager:
             else:
                 stage = "failed"
             with self._lock:
-                task["task_status"] = final_status
+                task["task_status"] = "timeout" if deadline_reached else final_status
+                task["deadline_reached"] = bool(deadline_reached)
                 task["stage"] = stage
                 task["finished_at"] = now_iso()
                 if final_status not in ("done", "timeout"):

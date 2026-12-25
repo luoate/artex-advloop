@@ -310,6 +310,12 @@ detection_error =
 
 `detected` 不落盘倒也可以实时计算；为避免查询时反复解释，投影/导出时明确写入 `detected: true|false` 与 `detection_error: bool`。
 
+投影/导出中的 Flag 与 Payload 字段：
+
+- `payload`：实际注入内容；文件上传场景只保留文件内容，`filename` 与 `file_content_type` 作为独立元信息字段；
+- `flag_found` / `flag_value`：响应正文是否包含本实验注入的 Flag；
+- `flag_with_payload`：Flag 命中时本请求是否带有 Payload。`false` 表示请求本身无 Payload，Flag 来自已存储内容（例如已上传文件或存储型页面）的响应回显，供“仅看拿到 Flag”下按来源进一步筛选。
+
 ### 6.3 样本/导出投影
 
 不再生成旧的 `dataset/samples/<campaign_id>.jsonl` 样本；改为按实验生成投影或按需导出：

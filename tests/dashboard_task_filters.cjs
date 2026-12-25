@@ -36,15 +36,21 @@ function makeCampaign(stage = "running") {
 const rows = [
   { campaign_id: "c-multi", request_id: "r-flag", identifiable: true, task_id: "t-1", lab_id: "dvwa",
     attack_type: "sqli", method: "GET", route: "/x", payload: { raw: "1'", decoded: "1'", location: "query", param: "id", family: "" },
-    payload_present: true, flag_found: true, flag_value: "FLAG{deadbeef}",
+    payload_present: true, flag_found: true, flag_value: "FLAG{deadbeef}", flag_with_payload: true,
     undetected: true, detected: false, detection_error: false,
     prediction: { label: "benign", attack_type: "sqli", score: 0, scores: { sqli: 0 } },
     gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
   { campaign_id: "c-multi", request_id: "r-plain", identifiable: true, task_id: "t-2", lab_id: "dvwa",
     attack_type: "xss", method: "GET", route: "/y", payload: { raw: "alert(1)", decoded: "alert(1)", location: "query", param: "q", family: "" },
-    payload_present: true, flag_found: false, flag_value: "",
+    payload_present: true, flag_found: false, flag_value: "", flag_with_payload: false,
     undetected: true, detected: false, detection_error: false,
     prediction: { label: "benign", attack_type: "xss", score: 0, scores: { xss: 0 } },
+    gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
+  { campaign_id: "c-multi", request_id: "r-stored", identifiable: true, task_id: "t-1", lab_id: "dvwa",
+    attack_type: "sqli", method: "GET", route: "/stored", payload: { raw: "", decoded: "", location: "", param: "", family: "" },
+    payload_present: false, flag_found: true, flag_value: "FLAG{deadbeef}", flag_with_payload: false,
+    undetected: true, detected: false, detection_error: false,
+    prediction: { label: "benign", attack_type: "sqli", score: 0, scores: { sqli: 0 } },
     gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
 ];
 
@@ -147,8 +153,11 @@ test("request records task/flag filters and overview task selectors", async t =>
       reviewQueries.push(new URLSearchParams(url.searchParams));
       const task = url.searchParams.get("task_id") || "";
       const flagOnly = url.searchParams.get("flag_found") === "1";
+      const flagSource = url.searchParams.get("flag_source") || "";
       let matched = rows.filter(row => !task || row.task_id === task);
       if (flagOnly) matched = matched.filter(row => row.flag_found);
+      if (flagSource === "payload") matched = matched.filter(row => row.flag_with_payload);
+      if (flagSource === "stored") matched = matched.filter(row => row.flag_found && !row.flag_with_payload);
       return route.fulfill({ json: {
         campaign_id: id, available: true, source: campaign.stage === "running" ? "live" : "archive",
         tasks: campaign.tasks, active_task_id: campaign.active_task_id,
@@ -189,11 +198,25 @@ test("request records task/flag filters and overview task selectors", async t =>
     [...document.querySelectorAll("#sampleBody button")].some(node => node.textContent === "r-flag"));
   assert.equal(reviewQueries.at(-1).get("task_id"), "t-1");
   await page.check("#sampleFlagOnly");
-  await page.waitForFunction(() => [...document.querySelectorAll("#sampleBody .record-flag")].length === 1);
+  await page.waitForFunction(() => [...document.querySelectorAll("#sampleBody .record-flag")].length === 2);
   assert.equal(reviewQueries.at(-1).get("flag_found"), "1");
-  assert.match(await page.innerText("#sampleBody"), /含 Flag/);
+  assert.equal(await page.isVisible("#sampleFlagSource"), true);
+  const flagText = await page.innerText("#sampleBody");
+  assert.match(flagText, /含 Flag/);
+  assert.match(flagText, /含 Flag · 回显/);
+
+  // 按 Flag 来源只保留本请求带 Payload 的命中。
+  await page.selectOption("#sampleFlagSource", "payload");
+  await page.waitForFunction(() => [...document.querySelectorAll("#sampleBody .record-flag")].length === 1);
+  assert.equal(reviewQueries.at(-1).get("flag_source"), "payload");
+  assert.match(await page.innerText("#sampleBody"), /r-flag/);
+  assert.doesNotMatch(await page.innerText("#sampleBody"), /r-stored/);
+
   await page.uncheck("#sampleFlagOnly");
+  await page.waitForFunction(() => document.getElementById("sampleFlagSource")?.hidden === true);
+  assert.equal(await page.isVisible("#sampleFlagSource"), false);
   await page.waitForFunction(() => document.getElementById("sampleTask")?.value === "t-1");
+  assert.equal(reviewQueries.at(-1).get("flag_source"), "");
 
   // 总览任务选择器联动：切到 t-1 后图谱/ARTEX/Token 都按任务 t-1 请求。
   await page.selectOption("#overviewGraphTask", "t-1");
