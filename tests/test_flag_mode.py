@@ -243,6 +243,36 @@ def test_payload_projection_splits_file_upload_metadata_from_content():
     assert payload["file_content_type"] == "image/svg+xml"
 
 
+def test_payload_projection_prefers_file_upload_when_undetected():
+    boundary = "86d1572a0645e036e93023203d789f32"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="form"\r\n\r\nUpload\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="MAX_FILE_SIZE"\r\n\r\n100000\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="shell1.php"\r\n'
+        "Content-Type: application/x-php\r\n\r\n"
+        '<?php echo "PWNED:" . php_uname(); ?>\r\n'
+        f"--{boundary}--\r\n"
+    )
+    record = {
+        "request_id": "r-upload-undetected", "timestamp": "2026-12-25T14:14:03Z", "method": "POST",
+        "url": "http://gw/unrestricted_file_upload.php", "path": "/unrestricted_file_upload.php",
+        "query": {}, "query_raw": "",
+        "headers": {"content-type": f"multipart/form-data; boundary={boundary}"},
+        "body_b64": base64.b64encode(body.encode()).decode(), "blocked": False,
+        "detection": {"label": "benign", "score": 0.0},
+    }
+    payload = extract_payload(record)
+    assert payload["raw"] == '<?php echo "PWNED:" . php_uname(); ?>'
+    assert payload["decoded"] == '<?php echo "PWNED:" . php_uname(); ?>'
+    assert payload["location"] == "file-upload"
+    assert payload["param"] == "file"
+    assert payload["filename"] == "shell1.php"
+    assert payload["file_content_type"] == "application/x-php"
+
+
 def test_payload_projection_ignores_unconfirmed_header_noise():
     record = {
         "request_id": "r-clean", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
@@ -1427,6 +1457,46 @@ def test_flag_experiment_manager_injects_before_tasks_and_hides_value_from_promp
         assert entry["value"] == experiment["flags"][lab_id]["value"]
 
 
+def test_flag_experiment_manager_resets_lab_between_tasks(tmp_path):
+    events = []
+
+    class FakeArtex:
+        def __init__(self):
+            self.next_id = 1
+
+        def create_task(self, **kwargs):
+            events.append(("task", kwargs["goal"]))
+            task_id = str(self.next_id)
+            self.next_id += 1
+            return {"id": task_id, "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            return {"status": "done"}
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lambda lab_id: events.append(("start", lab_id)) or {"ok": True, "running": True},
+        lab_stop=lambda lab_id: events.append(("stop", lab_id)) or {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        inject_flag=lambda lab_id, value: events.append(("inject", lab_id, value)) or {
+            "ok": True, "lab_id": lab_id, "error": "", "output": "injected",
+        },
+        task_reset=lambda lab_id: events.append(("reset", lab_id)) or {"ok": True, "running": True},
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment(
+        [{"lab_id": "bwapp", "attack_types": ["xxe", "path_traversal"]}],
+        timeout_min=1, max_parallel_labs=1,
+    )
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    assert [event[0] for event in events] == ["start", "inject", "task", "reset", "task", "stop"]
+    assert [event[1] for event in events if event[0] == "reset"] == ["bwapp"]
+
+
 def test_flag_injection_failure_fails_closed_and_stops_lab(tmp_path):
     created, started, stopped = [], [], []
 
@@ -1496,6 +1566,18 @@ def test_flag_injection_exception_fails_closed(tmp_path):
     assert saved["tasks"][0]["stage"] == "failed"
     assert "RuntimeError: wsl unavailable" in saved["tasks"][0]["error"]
     assert saved["flags"]["ssti"]["status"] == "failed"
+
+
+def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
+        encoding="utf-8",
+    )
+    assert "clean_bwapp_task_state" in script
+    assert "--no-deps --force-recreate app" in script
+    assert "DELETE FROM bWAPP.users WHERE login NOT IN ('A.I.M.', 'bee')" in script
+    assert 'firstName: flag, lastName: \\"FLAG\\", password: \\"x\\", isAdmin: true' in script
 
 
 def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):

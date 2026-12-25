@@ -463,6 +463,18 @@ def _flag_lab_stop(lab_id: str) -> dict:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _flag_lab_prepare_task(lab_id: str) -> dict:
+    """同一实验切换到下一个任务前清理可跨任务复用的本地靶场状态。
+
+    bWAPP 的 app 容器与数据库会保留上一任务写入的 webshell、软链接、flag 文件
+    和用户 secret；重新执行启动脚本会强制重建 app 容器并恢复数据库中的默认
+    用户/secret，同时保留本轮 flag 所在的 gt_flag 与 canary。
+    """
+    if lab_id == "bwapp":
+        return lab_registry.start_for_experiment(lab_id)
+    return {"ok": True, "running": True, "lab_id": lab_id}
+
+
 def _gateway_url_for_lab(lab_id: str) -> str:
     key = "remote" if remote_labs.is_remote_lab(lab_id) else lab_id
     return GATEWAY_URLS.get(key, GATEWAY_URL)
@@ -476,6 +488,7 @@ flag_manager = FlagExperimentManager(
     target_for_lab=lambda lab_id: _artex_target(lab_id),
     record_path=ROOT / GATEWAY_RECORD,
     inject_flag=lab_registry.inject_flag,
+    task_reset=_flag_lab_prepare_task,
 )
 # 私有凭据文件（ARTEX 密码）和 LLM 配置缓存文件路径，可用环境变量覆盖。
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(

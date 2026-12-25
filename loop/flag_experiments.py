@@ -563,6 +563,7 @@ class FlagExperimentManager:
         target_for_lab,
         record_path: str | Path,
         inject_flag=None,
+        task_reset=None,
         experiment_dir: str | Path | None = None,
         active_tasks_dir: str | Path | None = None,
         poll_interval_s: float = 2.0,
@@ -572,6 +573,7 @@ class FlagExperimentManager:
         self.lab_stop = lab_stop
         self.target_for_lab = target_for_lab
         self.inject_flag = inject_flag
+        self.task_reset = task_reset
         self.record_path = Path(record_path)
         self.experiment_dir = experiment_dir
         self.active_tasks_dir = active_tasks_dir
@@ -852,11 +854,27 @@ class FlagExperimentManager:
                     flag_entry["error"] = ""
                 self._note(experiment, f"靶场 {lab_id} flag 已注入")
                 self._save(experiment)
-            for task in tasks:
+            for index, task in enumerate(tasks):
                 if stop_event.is_set():
                     break
                 if task.get("stage") != "pending":
                     continue
+                if index > 0 and self.task_reset is not None:
+                    try:
+                        reset = self.task_reset(lab_id)
+                    except Exception as exc:  # noqa: BLE001
+                        reset = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    if (not isinstance(reset, dict) or not reset.get("ok")
+                            or not reset.get("running", True)):
+                        detail = (reset or {}).get("error") if isinstance(reset, dict) else "状态重置失败"
+                        detail = str(detail or "状态重置失败")
+                        with self._lock:
+                            task["stage"] = "failed"
+                            task["error"] = f"任务前靶场状态重置失败: {detail}"
+                            task["finished_at"] = now_iso()
+                        self._note(experiment, f"靶场 {lab_id} 任务前状态重置失败: {detail}")
+                        self._save(experiment)
+                        continue
                 self._run_task(experiment, task, stop_event)
         finally:
             try:

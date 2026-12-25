@@ -274,6 +274,13 @@ def extract_payload(record: dict) -> dict:
                 or (selected.location == "header" and not positive)):
             selected = None
     if selected is None:
+        # 文件上传优先展示上传文件本身，避免没有检出证据时回退到表单里的
+        # 占位字段（例如 bWAPP 的 form=Upload）。
+        selected = next(
+            (candidate for candidate in selectable if candidate.location == "file-upload"),
+            None,
+        )
+    if selected is None:
         # 普通 query/form/JSON/上传字段：按规范化顺序取第一个非空候选。
         selected = next(
             (candidate for candidate in selectable if candidate.location != "header"),
