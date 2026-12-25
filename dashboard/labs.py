@@ -89,7 +89,6 @@ class LabSpec:
     scenarios: tuple[str, ...] = ()
     gateway_port: int | None = None
     upstream: str = ""
-    truth: str = ""
     setup: str = ""
     docs: str = ""
     priority: int | None = None
@@ -174,7 +173,6 @@ def _spec_from_entry(lab_id: str, raw: dict) -> LabSpec:
         scenarios=tuple(str(item) for item in scenarios if isinstance(item, str)),
         gateway_port=port if type(port) is int else None,
         upstream=str(raw.get("upstream") or ""),
-        truth=str(raw.get("truth") or ""),
         setup=str(raw.get("setup") or ""),
         docs=str(raw.get("docs") or ""),
         priority=raw.get("priority") if type(raw.get("priority")) is int else None,
@@ -406,7 +404,6 @@ def list_catalog(*, force: bool = False) -> list[dict]:
             "level_notes": lab_level_notes(lab_id),
             "gateway_port": spec.gateway_port,
             "upstream": spec.upstream,
-            "truth": spec.truth,
             "setup": spec.setup,
             "docs": spec.docs,
             "priority": spec.priority,

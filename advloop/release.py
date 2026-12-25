@@ -1,7 +1,6 @@
 """发布准备与 Docker 冒烟测试。
 
 - ``smoke``：启动 SQLi-Labs 靶场与统一 Compose 的 gateway/dashboard，先发一次正常请求
-  采集数据库基线，再发一次注入请求并用 ``groundtruth`` 读取数据库真值日志确认注入成功；
   同时校验网关录制文件与控制台健康接口。运行期间临时启用 ``rules/observe`` 检测器设置，
   结束后恢复原有 ``.local/detector.json``。
 - ``release``：生成 ``.env``/``artex/.env``、构建核心镜像（可选模型镜像），再执行冒烟测试。
@@ -37,7 +36,7 @@ SMOKE_PATH = "/Less-1/"
 SMOKE_PARAM = "id"
 SMOKE_BENIGN = "1"
 SMOKE_PAYLOAD = "1' OR 1=1-- "
-# 冒烟期间始终使用规则检测器 + 观察模式，保证请求到达数据库并产生真值。
+# 冒烟期间始终使用规则检测器 + 观察模式，保证请求到达上游并完成录制。
 SMOKE_DETECTOR = {
     "detector": "rules",
     "mode": "observe",
@@ -145,18 +144,9 @@ def _recorded_request_ids(record_path: Path) -> set[str]:
 
 def verify_smoke_request(root: Path, gateway_url: str = "http://127.0.0.1:8080",
                          *, log=print, timeout_s: float = 10.0) -> dict:
-    """经网关发送基线与注入请求，并用数据库真值日志校验注入成功。
-
-    返回包含 request_id、基线 SQL 与真值判定结果的字典；任何一步不符合预期时抛出
-    ``RuntimeError``。
-    """
-    from groundtruth.collector import GeneralLogProvider, endpoint_key
-
+    """经网关发送良性/攻击请求，并确认请求被录制。"""
     root = Path(root).resolve()
-    log_path = root / "labs" / SMOKE_LAB / "gt" / "general.log"
     record_path = root / "dataset" / "raw" / "requests.jsonl"
-    provider = GeneralLogProvider(str(log_path))
-    key = endpoint_key(SMOKE_LAB, "GET", SMOKE_PATH, [SMOKE_PARAM])
     base_url = gateway_url.rstrip("/") + SMOKE_PATH
     headers = {"Host": f"{SMOKE_LAB}.lab.local"}
 
@@ -164,44 +154,31 @@ def verify_smoke_request(root: Path, gateway_url: str = "http://127.0.0.1:8080",
         url = f"{base_url}?{urllib.parse.urlencode({SMOKE_PARAM: value})}"
         return http_get(url, headers=headers, timeout=max(timeout_s, 5.0))
 
-    status, response_headers, _body, elapsed = _request(SMOKE_BENIGN)
-    base_id = response_headers.get("x-gt-request-id", "")
-    if status != 200 or not base_id:
-        raise RuntimeError(f"基线请求失败：HTTP {status}，request_id={base_id!r}")
-    baseline_sql = provider.capture_baseline(
-        key, base_id, timeout_s=timeout_s, observed_duration_ms=elapsed,
-    )
-    if not baseline_sql:
-        raise RuntimeError("未能从数据库真值日志读取基线 SQL")
+    status, response_headers, _body, _elapsed = _request(SMOKE_BENIGN)
+    benign_id = response_headers.get("x-gt-request-id", "")
+    if status != 200 or not benign_id:
+        raise RuntimeError(f"正常请求失败：HTTP {status}，request_id={benign_id!r}")
 
-    status, response_headers, body, elapsed = _request(SMOKE_PAYLOAD)
+    status, response_headers, _body, _elapsed = _request(SMOKE_PAYLOAD)
     attack_id = response_headers.get("x-gt-request-id", "")
-    if status != 200 or not attack_id:
-        raise RuntimeError(f"注入请求失败：HTTP {status}，request_id={attack_id!r}")
-    provider.response_lookup = {attack_id: body}.get
-    truth = provider.verdict(
-        attack_id, timeout_s=timeout_s, key=key, observed_duration_ms=elapsed,
-    )
-    if not truth.success:
-        raise RuntimeError(f"真值未判定注入成功：{asdict(truth)}")
+    if status not in (200, 403) or not attack_id:
+        raise RuntimeError(f"攻击请求失败：HTTP {status}，request_id={attack_id!r}")
 
-    missing = [rid for rid in (base_id, attack_id) if rid not in _recorded_request_ids(record_path)]
+    missing = [rid for rid in (benign_id, attack_id) if rid not in _recorded_request_ids(record_path)]
     if missing:
         deadline = time.monotonic() + 3.0
         while missing and time.monotonic() < deadline:
             time.sleep(0.2)
             recorded = _recorded_request_ids(record_path)
-            missing = [rid for rid in (base_id, attack_id) if rid not in recorded]
+            missing = [rid for rid in (benign_id, attack_id) if rid not in recorded]
         if missing:
             raise RuntimeError(f"网关录制文件缺少请求：{', '.join(missing)}")
 
-    log(f"真值判定通过：{attack_id} evidence={truth.evidence}")
+    log(f"冒烟请求已录制：{benign_id}, {attack_id}")
     return {
-        "baseline_request": base_id,
-        "baseline_sql": baseline_sql,
+        "benign_request": benign_id,
         "attack_request": attack_id,
         "attack_status": status,
-        "ground_truth": asdict(truth),
     }
 
 
@@ -210,7 +187,7 @@ def smoke(root: Path = ROOT, *, keep: bool = False, skip_build: bool = False,
     """运行 Docker 冒烟测试，返回进程退出码（0 成功，1 失败）。
 
     流程：生成 .env → 确保共享网络 → 临时设置 rules/observe → 启动 SQLi-Labs →
-    启动统一 Compose 的 gateway/dashboard → 校验健康与真值 → 清理容器并恢复设置。
+    启动统一 Compose 的 gateway/dashboard → 校验健康与请求录制 → 清理容器并恢复设置。
     ``keep=True`` 时失败或成功后保留容器（便于人工排查）；检测器设置始终恢复。
     """
     root = Path(root).resolve()
@@ -247,13 +224,7 @@ def smoke(root: Path = ROOT, *, keep: bool = False, skip_build: bool = False,
                 if not wait_until(lambda: http_ok(console_health, timeout=2.0), 60.0):
                     raise RuntimeError("控制台健康检查未通过")
                 result = verify_smoke_request(root, log=log, timeout_s=15.0)
-                log("冒烟测试通过：" + json.dumps({
-                    "baseline_request": result["baseline_request"],
-                    "baseline_sql": result["baseline_sql"],
-                    "attack_request": result["attack_request"],
-                    "attack_status": result["attack_status"],
-                    "evidence": result["ground_truth"].get("evidence"),
-                }, ensure_ascii=False))
+                log("冒烟测试通过：" + json.dumps(result, ensure_ascii=False))
                 return 0
             except Exception as exc:  # noqa: BLE001
                 log(f"冒烟测试失败：{exc}")

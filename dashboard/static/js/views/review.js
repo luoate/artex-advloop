@@ -6,10 +6,10 @@
  *  1. 按轮次（campaign）读取请求列表（运行中读取网关实时记录，结束后读取归档投影），
  *     支持分类筛选、关键字搜索、路由/状态码过滤、仅看含 Payload 的请求、分页，
  *     以及归档生成后按当前筛选条件导出 JSONL 样本；
- *  2. 展示单条请求的检测链路（检测判定 → 网关动作 → 服务端结果）、请求元信息、
- *     Payload 原文与解码后内容、历史证据与服务端真值 SQL；
+ *  2. 展示单条请求的检测链路（检测判定 → 网关动作 → 检出结果）、请求元信息与
+ *     Payload 信息；
  *  3. 通过 /api/campaigns/{id}/samples/{request_id} 异步加载并展示请求/响应报文、
- *     响应耗时与长度、数据库实际执行前后的 SQL 对比（实时阶段回退到网关原始录制）；
+ *     响应耗时与长度；
  *  4. 实验运行中每约 2 秒静默轮询 /live-review，仅在有变化时重绘列表。
  *
  * DOM 约定：面板骨架来自 index.html 中的 #traceArchive 容器，首次挂载时克隆
@@ -28,7 +28,6 @@ import { toast } from "../core/toast.js";
 const categories = {
   all: "全部",
   undetected: "未检出",
-  success: "成功注入",
   detected: "已检出",
 };
 /**
@@ -37,41 +36,13 @@ const categories = {
  */
 const actions = { blocked: "已阻断", forwarded: "已放行", forward_error: "转发失败", unknown: "待核验" };
 /**
- * 服务端成功证据键（success_evidence / evidence 数组元素）到中文名称的映射。
- * 遇到未知证据键时显示原始键名。
- */
-const evidenceNames = {
-  query_struct_diff: "结构变化", time_based: "耗时异常", error_based: "错误信号",
-  canary_exfil: "测试标记", side_effect: "写入迹象",
-  xss_reflected: "未转义反射", oast_callback: "OAST 回调", canary_file: "Canary 文件",
-  file_marker: "文件秘密值", upload_marker: "上传落地标记",
-  template_marker: "模板求值结果", nosql_log: "NoSQL 日志",
-};
-/**
- * 各类服务端证据键对应的详细说明文案，用于真值说明区域拼接待解释的判定依据。
- */
-const evidenceNotes = {
-  query_struct_diff: "数据库日志中实际执行的 SQL 与正常基线请求不同，攻击者输入进入了 SQL 结构。",
-  time_based: "响应耗时明显高于基线，时间盲注生效。",
-  error_based: "响应包含数据库错误特征（MySQL/MariaDB、PostgreSQL、SQLite 等）。",
-  canary_exfil: "响应或数据库日志中出现了预设的测试标记（可选功能，当前实验未启用）。",
-  side_effect: "数据库执行了基线之外的写操作。",
-  xss_reflected: "响应中出现本次载荷未转义的可执行反射，并与唯一标记绑定。",
-  oast_callback: "靶场向本地 OAST 收集器发起了携带本次唯一 token 的回调。",
-  canary_file: "共享 canary 目录中出现本次命令写入的标记，或响应回显了 canary 秘密值。",
-  file_marker: "响应回显了共享 canary 文件中的唯一秘密值，确认越权文件读取生效。",
-  upload_marker: "上传响应确认带本次唯一标记的文件已成功落地并返回目标路径。",
-  template_marker: "响应同时出现本次唯一标记与模板表达式预期计算结果，确认服务端完成求值。",
-  nosql_log: "NoSQL 服务端日志中出现了本次请求注入的操作符或 JS 谓词。",
-};
-/**
  * 服务端结果（server_outcome）到中文说明的映射，用于详情链路“服务端”一栏。
  */
-const outcomes = { success: "有证据确认成功", failure: "有证据确认未成功", unknown: "待核验", not_observed: "未观测" };
+const outcomes = { detected: "已检出", undetected: "未检出", detection_error: "检测异常", unknown: "待核验" };
 /**
  * 服务端结果在列表表格单元中使用的短标签映射；未命中时回退为“待核验”。
  */
-const resultLabels = { success: "成功", failure: "未成功", unknown: "待核验", not_observed: "未观测" };
+const resultLabels = { detected: "已检出", undetected: "未检出", detection_error: "检测异常", unknown: "待核验" };
 
 /** 当前选中的实验轮次 ID（campaign_id）；为空表示尚无归档可读。 */
 let campaignId = "";
@@ -131,9 +102,7 @@ let detailSignature = "";
 let pollTimer = null;
 let pollCampaign = "";
 /** 实验处于这些阶段时每 2 秒静默轮询一次接口；进入结束/失败阶段后停止轮询。 */
-const LIVE_STAGES = new Set(["created", "baseline", "running", "collecting", "evaluating"]);
-/** 评估尚未结算（实时/结算/补评估）时同样需要轮询，直到状态变为 settled/failed。 */
-const ACTIVE_EVAL_STATES = new Set(["live", "settling", "backfill_pending", "backfill_running"]);
+const LIVE_STAGES = new Set(["created", "running"]);
 /** 实时轮询间隔（毫秒）。 */
 const LIVE_POLL_MS = 2000;
 
@@ -149,6 +118,10 @@ function verdict(row) {
 }
 
 function serverOutcome(row) {
+  if (typeof row.detected === "boolean") {
+    if (row.detection_error) return "detection_error";
+    return row.detected ? "detected" : "undetected";
+  }
   return row.server_outcome;
 }
 
@@ -397,119 +370,21 @@ function resetResponseView() {
   $("traceResponseFrame").removeAttribute("srcdoc");
 }
 
-/**
- * 在目标容器中展示 SQL 文本，并把高亮片段（通常是攻击者注入的原始 Payload）包进 <mark>。
- * @param {HTMLElement} target 目标容器，例如 #traceSqlBefore 或 #traceSqlAfter。
- * @param {string} sql 要展示的完整 SQL 文本。
- * @param {string} [highlight] 需要高亮的子串；未提供或未命中时整段作为纯文本展示。
- * @returns {void}
- * 使用纯文本节点 + slice 拼接而非 innerHTML，避免 SQL 内容触发 XSS。
- */
-function appendSql(target, sql, highlight) {
-  target.replaceChildren();
-  const needle = highlight || "";
-  const index = needle && sql ? sql.indexOf(needle) : -1;
-  if (index < 0) {
-    target.textContent = sql || "";
-    return;
-  }
-  const mark = el("mark", needle);
-  target.append(sql.slice(0, index), mark, sql.slice(index + needle.length));
-}
-
-/**
- * 渲染“服务端真值 / SQL 对比”区域（#traceTruth）。
- * @param {object} detail 样本明细对象（来自 GET /api/campaigns/{id}/samples/{request_id}），
- *   关注字段：ground_truth{query_before, query_after, queries}、success_evidence、
- *   attack_success、payload.raw。
- * @returns {void}
- * 边界条件：无 ground_truth 对象或其中没有可展示 SQL 时隐藏整个区域；queries 只有 0/1 条时
- * 隐藏多语句列表；若查不到对应证据键的说明文案则只展示已命中的 notes。
- * 副作用：通过 appendSql 将攻击者 payload 在 query_after 中高亮标出。
- */
-function renderTruth(detail) {
-  const truth = detail.ground_truth && typeof detail.ground_truth === "object" ? detail.ground_truth : null;
-  const truthDetails = truth?.details && typeof truth.details === "object" ? truth.details : {};
-  const before = truth?.query_before || "";
-  const after = truth?.query_after || "";
-  const queries = Array.isArray(truth?.queries) ? truth.queries : [];
-  const evidenceKeys = Array.isArray(detail.success_evidence) ? detail.success_evidence : [];
-  const hasSql = Boolean(before || after || queries.length);
-  // 没有 SQL 明细但存在服务端证据键时（如 XSS/SSTI/NoSQL），仍展示真值判定与证据说明。
-  if (!truth || (!hasSql && !evidenceKeys.length)) {
-    $("traceTruth").hidden = true;
-    return;
-  }
-  $("traceTruth").hidden = false;
-  // 将服务端证据键转换为解释文案；未知键在 notes 中被过滤掉，但 evidence 仍保留原键名供展示。
-  const notes = evidenceKeys.map(key => evidenceNotes[key]).filter(Boolean);
-  const caveats = [];
-  if (truthDetails.baseline_status === "no_baseline") {
-    caveats.push("该端点没有控制器基线，未做 SQL 结构差异比较。");
-  }
-  if (truthDetails.uncertain) {
-    const uncertainReasons = {
-      remote_attribution_ambiguous: "远端 SQL 时间窗归因存在冲突",
-      order_by_change_unconfirmed: "ORDER BY 排序变化未通过请求级候选确认",
-      no_structural_candidate: "结构差异未匹配到请求候选",
-      candidate_not_correlated_with_sql: "请求候选与实际 SQL 不匹配",
-    };
-    const reason = uncertainReasons[truthDetails.uncertain_reason] || "结构差异未通过请求级候选绑定";
-    caveats.push("判定不确定：" + reason + "。");
-  }
-  text("traceTruthTitle", hasSql ? "真值证据（数据库日志）" : "真值证据（服务端判定）");
-  const prefix = hasSql
-    ? "服务端真值确认：数据库实际执行了被攻击者改写后的 SQL。"
-    : "服务端真值确认注入生效。";
-  const caveatText = caveats.length ? " " + caveats.join(" ") : "";
-  text("traceTruthNote", detail.attack_success
-    ? prefix + notes.join(" ") + caveatText
-    : (notes.join(" ") || "未记录可核验的服务端证据。") + caveatText);
-  const basisLabels = {
-    structure_change: "结构变化（口径 A）",
-    side_effect: "写操作副作用",
-    time_based: "时间盲注特征",
-    error_based: "数据库报错特征",
-    canary_exfil: "金丝雀标记外带",
-  };
-  const basisLabel = basisLabels[truthDetails.success_basis];
-  text("traceTruthBasis", truthDetails.success_basis === "structure_change"
-    ? "SQLi 成功口径（口径 A）：请求输入进入并改变了实际执行 SQL 的结构；general log 不校验语句是否报错执行成功。"
-    : basisLabel ? "SQLi 成功依据：" + basisLabel + "。" : "");
-  $("traceSqlCompare").hidden = !hasSql;
-  if (hasSql) {
-    appendSql($("traceSqlBefore"), before || "（未记录基线）");
-    appendSql($("traceSqlAfter"), after || "（未记录执行语句）", detail.payload?.raw || "");
-  }
-  $("traceQueriesBlock").hidden = queries.length <= 1;
-  text("traceQueriesText", queries.join("\n"));
-}
-
-/**
- * 渲染单个样本的“流量详情”区域（#traceTraffic）：成功标志、证据、置信度、请求/响应元信息、
- * 完整请求/响应报文，并调用 renderTruth 渲染数据库真值对比。
- * @param {object} detail GET /api/campaigns/{id}/samples/{request_id} 的返回对象。
- * @returns {void}
- * 副作用：取消 #traceTrafficStatus 的加载状态（隐藏并清空文本），重建 #traceTrafficMeta 的
- * <dt>/<dd> 列表，以及填充 #traceRequestText / #traceResponseText。
- */
 function renderTraffic(detail) {
   $("traceTraffic").hidden = false;
-  const success = detail.attack_success === true;
-  badge("traceSuccessTag", success ? "攻击成功" : "未确认成功", success ? "ok" : "");
+  const detected = detail.detected === true;
+  const detectionError = detail.detection_error === true;
+  badge("traceSuccessTag", detected ? "已检出" : detectionError ? "检测异常" : "未检出",
+    detected ? "ok" : detectionError ? "warn" : "bad");
   $("traceTrafficStatus").hidden = true;
   text("traceTrafficStatus", "");
-  const evidence = (detail.success_evidence || []).map(key => evidenceNames[key] || key);
+  const prediction = detail.prediction || {};
   const response = detail.response;
-  // 三态真值状态：success / fail / uncertain；旧归档没有 status 时不显示。
-  const truthStatusLabels = { success: "成功", fail: "失败", uncertain: "不确定" };
-  const truthStatus = detail.ground_truth?.status;
-  // 基础元信息始终展示；耗时与响应体长度只有响应存在且为有限数字时才追加。
+  const score = Number.isFinite(prediction.score) ? prediction.score.toFixed(2) : "—";
   const meta = [
-    ...pair("成功标志", success ? "攻击成功（服务端真值确认）" : "未确认成功"),
-    ...pair("成功依据", evidence.length ? evidence.join("、") : "—"),
-    ...pair("置信度", detail.success_confidence || "—"),
-    ...(truthStatusLabels[truthStatus] ? pair("真值状态", truthStatusLabels[truthStatus]) : []),
+    ...pair("检出结果", detected ? "已检出" : detectionError ? "检测异常" : "未检出"),
+    ...pair("检测标签", prediction.label || "—"),
+    ...pair("检测分数", score),
     ...pair("请求", [detail.request?.method, detail.request?.url || detail.request?.path].filter(Boolean).join(" ") || "—"),
     ...pair("响应状态", response ? "HTTP " + response.status : "无响应"),
   ];
@@ -518,7 +393,6 @@ function renderTraffic(detail) {
     if (Number.isFinite(response.body_len)) meta.push(...pair("响应体长度", response.body_len + " 字节"));
   }
   $("traceTrafficMeta").replaceChildren(...meta);
-  renderTruth(detail);
   text("traceRequestText", requestMessageText(detail.request));
   // 每次加载新样本都回到 Raw 视图；仅当响应为 HTML 时才显示 Raw/渲染页面切换条。
   currentResponse = response;
@@ -544,15 +418,12 @@ async function loadTraffic(row) {
   detailController = active;
   const key = campaignId + "/" + row.request_id;
   detailKey = key;
-  // 先切换到“读取中”状态并清空上一次的元信息、真值 SQL、请求/响应文本，避免短暂显示旧数据。
+  // 先切换到“读取中”状态并清空上一次的元信息与请求/响应文本，避免短暂显示旧数据。
   $("traceTraffic").hidden = false;
   badge("traceSuccessTag", "读取中", "");
   $("traceTrafficStatus").hidden = false;
   text("traceTrafficStatus", "正在读取请求/响应报文…");
   $("traceTrafficMeta").replaceChildren();
-  $("traceTruth").hidden = true;
-  $("traceSqlBefore").textContent = "";
-  $("traceSqlAfter").textContent = "";
   text("traceRequestText", "");
   text("traceResponseText", "");
   resetResponseView();
@@ -592,11 +463,11 @@ function renderDetail(row) {
       .map(([kind, value]) => `${kind} ${Number(value).toFixed(2)}`)
       .join(" / ")
     : "";
-  // 检测链路三步：模型判定 → 网关动作 → 服务端结果；服务端结果通过 serverOutcome 合并真值。
+  // 检测链路三步：模型判定 → 网关动作 → 检出结果。
   const stages = [
     ["检测判定", verdict(row)],
     ["网关动作", actions[row.gateway_action]],
-    ["服务端", outcomes[serverOutcome(row)]],
+    ["检出结果", outcomes[serverOutcome(row)]],
   ];
   $("reviewFlow").replaceChildren(...stages.map(([name, value]) => {
     const step = el("li");
@@ -635,12 +506,11 @@ function renderDetail(row) {
     detailRows.push(...pair("实际 Payload", "归档未记录"));
   }
   $("traceDetails").replaceChildren(...detailRows);
-  // 证据说明带优先级：网关阻断 > 真值成功 > 历史证据列表 > 仅证据引用 > 无证据。
-  const evidence = row.evidence.map(key => evidenceNames[key]).filter(Boolean);
+  // 证据说明：网关阻断优先，其次按检测结果给出说明。
   text("traceEvidence", row.gateway_action === "blocked" ? "网关已阻断，服务端未观测。"
-    : row.server_outcome === "success" ? "真值确认注入生效" + (evidence.length ? " · " + evidence.join("、") : "") + "。"
-    : evidence.length ? "历史证据 · " + evidence.join("、") + "。线索仅供参考。"
-    : row.has_evidence ? "归档附有证据引用。" : "未记录可核验的服务端证据。");
+    : serverOutcome(row) === "detected" ? "检测器已检出该攻击类型请求。"
+    : serverOutcome(row) === "detection_error" ? "检测器结果缺失或异常。"
+    : "检测器未检出该请求。");
   // 详情渲染完毕后再异步加载报文明细，避免阻塞列表与详情的基础信息显示。
   loadTraffic(row);
 }
@@ -664,33 +534,21 @@ function renderPage() {
     showMessage("本轮尚无归档文件。", false, true);
     return;
   }
-  // 运行中/补评估中展示评估状态并禁用导出；仅评估结算完成后的归档允许导出。
+  // 运行中的实验禁用导出；实验结束后可导出当前筛选结果。
   const liveSource = result.source === "live" && result.available !== false;
-  const evaluation = result.evaluation || {};
-  const evalState = evaluation.state || "";
-  const unsettled = result.source === "live" || (Boolean(evalState) && evalState !== "settled");
   const exportButton = $("exportSamples");
-  exportButton.disabled = unsettled;
-  exportButton.title = unsettled
-    ? "评估结算完成后才能导出当前筛选样本"
-    : "导出当前筛选结果的样本（JSONL：请求报文、响应报文、攻击成功标志等）";
+  exportButton.disabled = liveSource;
+  exportButton.title = liveSource
+    ? "实验结束后才能导出当前筛选样本"
+    : "导出当前筛选结果（JSONL：请求报文、响应报文与检测结果）";
   let liveStatusText = "等待网关记录…";
-  if (evalState === "live") {
-    liveStatusText = "实时评估中 · 约 2 秒刷新" +
-      (Number.isFinite(evaluation.records_pending) && evaluation.records_pending > 0
-        ? " · 待确认 " + count(evaluation.records_pending) + " 条" : "");
-  } else if (evalState === "backfill_pending" || evalState === "backfill_running" || evalState === "settling") {
-    liveStatusText = "评估结算中 · 约 2 秒刷新";
-  } else if (evalState === "failed") {
-    liveStatusText = "评估失败 · 结果可能不完整";
-  } else if (liveSource) {
+  if (liveSource) {
     liveStatusText = "实时更新中 · 约 2 秒刷新";
   } else if (result.source === "archive") {
-    liveStatusText = evalState === "settled" ? "已读取本轮归档 · 已结算" : "已读取本轮归档";
+    liveStatusText = "已读取本轮归档";
   }
   text("sampleLiveStatus", liveStatusText);
-  $("sampleLiveStatus").classList.toggle(
-    "is-live", liveSource || ["live", "settling", "backfill_pending", "backfill_running"].includes(evalState));
+  $("sampleLiveStatus").classList.toggle("is-live", liveSource);
   selectOptions($("traceRoute"), [{ id: "", title: "全部路由" },
     ...routes.map(id => ({ id, title: id === "unavailable" ? "路由未记录" : id }))]);
   $("traceRoute").value = route;
@@ -751,11 +609,9 @@ function renderPage() {
       title.append(payloadNode);
     }
     const server = serverOutcome(row);
-    // 实时行尚未拿到确认真值时显示“待确认”，已确认后才展示成功/未成功。
-    const serverLabel = row.verdict_confirmed === false && server === "unknown"
-      ? "待确认" : (resultLabels[server] || "待核验");
-    // 服务端结果为 success 时给单元格附加 result-success 类做高亮。
-    const serverCell = el("td", serverLabel, server === "success" ? "result-success" : "");
+    const serverLabel = resultLabels[server] || "待核验";
+    // 已检出的请求在单元格附加 result-success 类做高亮。
+    const serverCell = el("td", serverLabel, server === "detected" ? "result-success" : "");
     tr.append(title);
     // 网关动作后若有上游状态码，则拼接 “· HTTP xxx” 一并显示。
     const actionText = actions[row.gateway_action] + (row.status ? " · HTTP " + row.status : "");
@@ -869,9 +725,9 @@ async function exportSamples() {
     toast("请先选择一轮实验。");
     return;
   }
-  // 实时/补评估阶段结果仍可能变化，只有评估结算完成后才能导出带真值与标签的样本。
-  if (result?.source === "live" || (result?.evaluation?.state && result.evaluation.state !== "settled")) {
-    toast("评估结算完成后才能导出样本。");
+  // 实验运行中请求仍在变化，结束后才允许导出当前筛选结果。
+  if (result?.source === "live") {
+    toast("实验结束后才能导出样本。");
     return;
   }
   const button = $("exportSamples");
@@ -1012,8 +868,7 @@ function clearReviewPolling() {
  */
 function scheduleReviewPolling(campaign) {
   const campaignIdNow = campaign?.campaign_id || "";
-  const evalState = campaign?.evaluation?.state || "";
-  if (!campaignIdNow || (!LIVE_STAGES.has(campaign.stage) && !ACTIVE_EVAL_STATES.has(evalState))) {
+  if (!campaignIdNow || !LIVE_STAGES.has(campaign.stage)) {
     clearReviewPolling();
     return;
   }
@@ -1060,9 +915,8 @@ export function mountReview(params = null) {
   const state = getState();
   const next = archiveChoice(state);
   const campaign = findCampaign(state, next);
-  // 缓存签名包含轮次 ID、复核版本号、结束时间、阶段与评估状态：任一项变化都需要重新加载。
-  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage,
-    campaign?.evaluation?.state, campaign?.evaluation?.settled_at]);
+  // 缓存签名包含轮次 ID、复核版本号、结束时间与阶段：任一项变化都需要重新加载。
+  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage]);
   const changedId = next !== campaignId;
   if (changedId) {
     // 切换轮次后所有筛选条件、搜索词、翻页偏移、选中行与下拉框选项都必须复位。

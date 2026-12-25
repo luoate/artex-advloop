@@ -49,19 +49,8 @@ def test_runtime_defers_old_detector_close_until_inflight_borrow_returns(tmp_pat
         runtime.close()
 
 
-def test_bwapp_profile_selects_level_session_and_defaults_to_low():
-    profile = server._profile("bwapp", "medium")
-    assert profile["security_level"] == "medium"
-    assert profile["session"] == "labs/bwapp/session-medium.json"
-    assert profile["path"] == "/sqli_1.php"
-    assert profile["truth_log"] == "labs/bwapp/gt/general.log"
-    assert server._profile("bwapp")["security_level"] == "low"
 
 
-def test_bwapp_rejects_unknown_level():
-    with pytest.raises(HTTPException) as exc:
-        server._profile("bwapp", "impossible")
-    assert exc.value.status_code == 400
 
 
 def test_lab_asset_serves_whitelisted_static_and_blocks_source(monkeypatch, tmp_path):

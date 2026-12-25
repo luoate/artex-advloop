@@ -57,10 +57,8 @@ def test_dashboard_port_binding_respects_console_host():
     dashboard = data["services"]["dashboard"]
     assert dashboard["ports"] == [
         "${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090",
-        "${ARTEX_OAST_PORT:-8099}:8099",
     ]
     assert dashboard["environment"]["CONSOLE_HOST"] == "0.0.0.0"
-    assert dashboard["environment"]["ARTEX_OAST_PORT"] == "8099"
 
 
 def test_all_labs_join_advloop_network_with_alias():

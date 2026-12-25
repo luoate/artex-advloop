@@ -144,7 +144,7 @@ def test_apply_detector_config_persists_and_restarts(monkeypatch, tmp_path):
     restarted = []
     monkeypatch.setattr(server, "profiles_path", lambda: models)
     monkeypatch.setattr(server, "DETECTOR_CONFIG_PATH", tmp_path / "detector.json")
-    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: False)
     monkeypatch.setattr(server, "_all_gateway_states", lambda: {})
     # 假探测：模型接口已就绪
     monkeypatch.setattr(server, "probe_profile", lambda profile, **kw: {"ready": True, "stage": "ready", "message": "ok", "health": {}})
@@ -169,7 +169,7 @@ def test_apply_detector_config_allowed_while_campaign_running(monkeypatch, tmp_p
     models = _write_models(tmp_path)
     monkeypatch.setattr(server, "profiles_path", lambda: models)
     monkeypatch.setattr(server, "DETECTOR_CONFIG_PATH", tmp_path / "detector.json")
-    monkeypatch.setattr(server.manager, "running", lambda: True)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: True)
     monkeypatch.setattr(server, "_all_gateway_states", lambda: {})
     monkeypatch.setattr(server, "probe_profile", lambda profile, **kw: {"ready": True, "stage": "ready", "message": "ok", "health": {}})
     monkeypatch.setattr(server, "_wait_gateways_applied", lambda settings: {})
@@ -189,7 +189,7 @@ def test_apply_detector_config_rejects_unready_model(monkeypatch, tmp_path):
     models = _write_models(tmp_path)
     monkeypatch.setattr(server, "profiles_path", lambda: models)
     monkeypatch.setattr(server, "DETECTOR_CONFIG_PATH", tmp_path / "detector.json")
-    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: False)
     monkeypatch.setattr(server, "probe_profile", lambda profile, **kw: {"ready": False, "message": "未就绪"})
 
     with pytest.raises(Exception) as excinfo:
@@ -207,7 +207,7 @@ def test_apply_detector_config_rejects_unknown_profile(monkeypatch, tmp_path):
     """
     models = _write_models(tmp_path)
     monkeypatch.setattr(server, "profiles_path", lambda: models)
-    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: False)
     with pytest.raises(Exception) as excinfo:
         server.detector_config_apply(server.DetectorConfigInput(
             detector="model", mode="observe", threshold=0.6, model_id="missing",
@@ -268,7 +268,7 @@ def _client_setup(tmp_path, monkeypatch, profiles=None):
     models = _write_models(tmp_path, profiles)
     monkeypatch.setattr(server, "profiles_path", lambda: models)
     monkeypatch.setattr(server, "DETECTOR_CONFIG_PATH", tmp_path / "detector.json")
-    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: False)
     return TestClient(server.app)
 
 

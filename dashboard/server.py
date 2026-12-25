@@ -2,16 +2,14 @@
 
 本模块是整个控制台的后端聚合层，职责包括：
 1. 托管前端静态资源（dashboard/static，``/dashboard-assets``）与首页；
-2. 提供实验（campaign）的启动/停止/查询、实时录制轮询、轨迹与请求列表、
-   评审分页、人工标注、样本导出等 REST 接口；
+2. 提供 Flag 实验的启动/停止/查询、历史列表、请求复核分页与导出接口；
 3. 聚合 ARTEX 适配器（LLM 配置/测试/统计/任务探索图）、检测网关（规则或
-   模型推理、热点重启与健康等待）、本地靶场注册表（dashboard/labs.py）以及
-   离线数据集/模型训练管理（loop/registry.py）的状态与操作；
+   模型推理、热点重启与健康等待）以及本地靶场注册表（dashboard/labs.py）；
 4. 管理本地私有配置：ARTEX 密码（~/.artex-advloop/credentials.json）、
    LLM 元数据缓存（~/.artex-advloop/llm.json）与检测器配置（.local/detector.json）。
 
-模块内大量使用线程锁/异步锁（``_campaign_start_lock``、``_review_lock``、
-``_token_usage_lock``、``_detector_apply_lock``、``_detector_runtime_lock``）
+模块内使用线程锁/异步锁（``_token_usage_lock``、``_detector_apply_lock``、
+``_detector_runtime_lock``）
 保护文件写入与网关重启等临界操作；检测网关重启委托给跨平台启动器
 ``advloop.services.restart_gateways``，ARTEX 目标地址探测在 Windows 上通过
 WSL 子进程获取宿主机 IP（Linux 下直接使用 ``ARTEX_TARGET`` 或回退本机地址）。
@@ -24,17 +22,13 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
-import math
 import os
 import re
 import subprocess
-import sys
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -49,25 +43,11 @@ from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
 from dashboard import remote_labs
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
-from dashboard.annotations import Conflict as AnnotationConflict, append_decision, journal
-from dashboard.review import reviewed_rows, reviewed_selection, review_page, review_summary, revision
-from dashboard.export import export_jsonl, export_samples, live_sample_detail, sample_detail
-from dashboard.read_views import (
-    evaluation_reports, normalize_scores, recent_samples, sample_summary,
-)
-from gateway.detector.rules_v0 import RulesDetector
-from gateway.normalize import record_normalized_request
-from groundtruth.attack_types import (
-    get_attack_type,
+from attack_types import (
     is_known_attack_type,
-    is_positive_label,
-    labels_for,
     list_attack_types,
     normalize_attack_type,
 )
-from groundtruth.collector import ResponseOnlyProvider
-from groundtruth.oast import get_oast_collector
-from groundtruth.truth_verifiers import create_truth_provider
 from gateway.detector.adapters import probe_profile, shared_probe_client
 from gateway.detector.profiles import (
     PROFILE_ID_RE,
@@ -80,30 +60,16 @@ from gateway.detector.profiles import (
 from gateway.detector import settings as detector_settings
 from project_config import load_dotenv, wsl_distro
 from advloop.services import gateway_health_matches
-from loop.automation import (
-    LIVE_EVAL_DIR,
-    CampaignManager,
-    CampaignRunner,
-    CampaignState,
-    active_campaign,
-    campaign_file_count,
-    campaign_path,
-    delete_campaign_files,
-    list_campaigns,
-    load_campaign,
-    run_simulated_campaign,
-    save_campaign,
-    settle_campaign_record,
-    write_campaign_record,
-)
-from loop import registry as detector_registry
-from loop.archive import detection_report
 from loop.flag_experiments import (
     FlagExperimentManager,
+    REMOTE_PROMPT_LAB,
+    build_remote_prompt_template,
     delete_experiment as delete_flag_experiment,
+    experiment_prompts,
     list_experiments as list_flag_experiments,
     load_experiment as load_flag_experiment,
     make_experiment as make_flag_experiment,
+    make_remote_prompt_experiment,
     now_iso as flag_now_iso,
 )
 from dashboard.flag_requests import (
@@ -136,23 +102,15 @@ class FlagExperimentInput(BaseModel):
         extra = "forbid"
 
 
-class AnnotationInput(BaseModel):
-    """提交单条人工复核标注的请求体模型。
-
-    所有字段通过 Pydantic 校验：revision 为页面读取时的归档版本号（用于乐观
-    并发控制），request_id 为要标注的请求，label 只允许 benign/sqli，
-    reviewer/reference 为复核人与依据编号。``extra="forbid"`` 拒绝未知字段，
-    避免前端误传字段被静默忽略。
-    """
-    revision: str = Field(..., min_length=1, max_length=180)
-    request_id: str = Field(..., min_length=1, max_length=100)
-    label: str = Field(..., min_length=1, max_length=100)
-    reviewer: str = Field(..., min_length=1, max_length=100)
-    reference: str = Field(..., min_length=1, max_length=160)
+class RemotePromptInput(BaseModel):
+    """远程临时测试：提交给 ARTEX 的提示词与运行配置（不选靶场与攻击类型）。"""
+    name: str = Field("", max_length=200)
+    prompt: str = Field("", max_length=20000)
+    timeout_min: int = 30
 
     class Config:
-        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
         extra = "forbid"
+
 
 
 class DetectorConfigInput(BaseModel):
@@ -200,33 +158,6 @@ class HttpServiceInput(BaseModel):
         extra = "forbid"
 
 
-class FreezePart(BaseModel):
-    """数据集冻结时的单个分区（一轮已标注实验如何分配到某个集合）。
-
-    campaign_id 轮次 ID；revision 页面持有的归档版本号；
-    split 划分到 train/validation/evaluation；group 为分组标识（防止同一组
-    样本跨集合导致数据泄漏）；extra="forbid" 拒绝未知字段。
-    """
-    campaign_id: str = Field(..., min_length=3, max_length=98)
-    revision: str = Field(..., min_length=1, max_length=180)
-    split: Literal["train", "validation", "evaluation"]
-    group: str = Field(..., min_length=1, max_length=100)
-
-    class Config:
-        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
-        extra = "forbid"
-
-
-class FreezeInput(BaseModel):
-    """冻结离线数据集版本的请求体：版本元信息与各轮实验分区列表。"""
-    dataset_version: str = Field(..., min_length=1, max_length=100)
-    feature_version: str = Field(..., min_length=1, max_length=100)
-    environment: str = Field(..., min_length=1, max_length=100)
-    partitions: list[FreezePart]
-
-    class Config:
-        """Pydantic 配置：禁止请求体中出现模型未声明的多余字段。"""
-        extra = "forbid"
 
 # 项目仓库根目录（dashboard/ 的上一级）与静态资源目录。
 ROOT = Path(__file__).resolve().parent.parent
@@ -259,12 +190,10 @@ GATEWAY_URLS = {
     "remote": os.getenv("GATEWAY_URL_REMOTE", "http://127.0.0.1:8086"),
 }
 # 远程靶场动态上游文件；8086 网关按 mtime 读取该文件并转发请求。
-REMOTE_UPSTREAM_RELATIVE = ".local/remote-upstream.json"
-# 网关原始录制文件与真值日志路径（相对于 ROOT 或直接由环境变量给出）。
+# 网关原始录制文件路径（相对于 ROOT 或直接由环境变量给出）。
 GATEWAY_RECORD = os.getenv("GATEWAY_RECORD", "dataset/raw/requests.jsonl")
-GT_LOG = os.getenv("GT_LOG_PATH", "labs/sqli-labs/gt/general.log")
-# 未指定 lab_id 时使用的默认靶场。
-DEFAULT_LAB_ID = "sqli-labs"
+# 远程靶场专用 8086 网关的动态上游文件（控制台写入，网关按 mtime 读取）。
+REMOTE_UPSTREAM_RELATIVE = ".local/remote-upstream.json"
 # 可选的固定 ARTEX 回连地址（避免每次探测 WSL 宿主 IP）；为空则自动探测。
 ARTEX_TARGET = os.getenv("ARTEX_TARGET", "")
 
@@ -275,21 +204,13 @@ LAB_MANIFESTS: dict[str, dict] = lab_registry.load_manifests(ROOT)
 
 
 def _profile_from_manifest(manifest: dict, attack_type: str) -> dict | None:
-    """从靶场清单中提取指定攻击类型的配置，并补充真值/网关元数据。"""
+    """从靶场清单中提取指定攻击类型的配置（flag 模式只保留攻击接线字段）。"""
     sections = manifest.get("attack_types") if isinstance(manifest.get("attack_types"), dict) else {}
     section = sections.get(attack_type)
     if not isinstance(section, dict):
         return None
     profile = dict(section)
-    truth = manifest.get("truth") if isinstance(manifest.get("truth"), dict) else {}
-    if not profile.get("truth_log") and truth.get("path"):
-        profile["truth_log"] = truth.get("path")
-    profile["truth"] = truth
     profile["attack_type"] = attack_type
-    try:
-        profile.setdefault("truth_verifier", get_attack_type(attack_type).truth_verifier)
-    except ValueError:
-        profile.setdefault("truth_verifier", "")
     profile["gateway_port"] = manifest.get("gateway_port")
     for key in ("default_security_level", "level_notes"):
         if key in manifest:
@@ -306,191 +227,13 @@ for _lab_id, _manifest in LAB_MANIFESTS.items():
     if _first_profile is not None:
         LAB_PROFILES[_lab_id] = _first_profile
 
-# 已知靶场路由集合：用于校验/展示样本中的路由（见 read_views._route）。
-LESSON_ROUTES = tuple(
-    f"/Less-{suffix}/"
-    for suffix in [*map(str, range(1, 66)), "25a", "26a", "27a", "28a"]
-)
-KNOWN_ROUTES = {profile["path"] for profile in LAB_PROFILES.values() if profile.get("path")}
-KNOWN_ROUTES.update(
-    level_profile["path"]
-    for profile in LAB_PROFILES.values()
-    for level_profile in (profile.get("security_levels") or {}).values()
-)
-KNOWN_ROUTES.update(LESSON_ROUTES)
-for _manifest in LAB_MANIFESTS.values():
-    for _section in (_manifest.get("attack_types") or {}).values():
-        if not isinstance(_section, dict):
-            continue
-        KNOWN_ROUTES.update(
-            route for route in (_section.get("routes") or [])
-            if isinstance(route, str) and route.startswith("/")
-        )
-        for _level in (_section.get("security_levels") or {}).values():
-            if isinstance(_level, dict) and isinstance(_level.get("path"), str):
-                KNOWN_ROUTES.add(_level["path"])
 
 
-def _remote_goal(item: dict, attack_type: str) -> str:
-    """按攻击类型元数据与远程目标模板生成默认实验目标。"""
-    item_id = str(item.get("id") or "")
-    component = str(item.get("component") or "")
-    category = str(item.get("category") or "")
-    spec = get_attack_type(attack_type)
-    scene = (
-        f"对远程靶场 {item_id}（{component}，{category}）进行{spec.display_name}对抗实验："
-        "先访问目标首页与常见入口，定位输入点后按技术族轮换尝试。"
-    )
-    template = remote_labs.goal_template(attack_type) or spec.goal_template
-    return template.format(scene=scene)
 
 
-def _remote_upstream_path() -> Path:
-    """远程靶场动态上游文件路径（基于当前 ROOT，便于测试隔离）。"""
-    return ROOT / REMOTE_UPSTREAM_RELATIVE
 
 
-def _write_remote_upstream(url: str) -> None:
-    """原子写入远程靶场入口 URL，供 8086 网关动态转发。"""
-    path = _remote_upstream_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pending = path.with_suffix(".json.tmp")
-    pending.write_text(json.dumps({"url": url}, ensure_ascii=False) + "\n", encoding="utf-8")
-    pending.replace(path)
 
-
-def _clear_remote_upstream() -> None:
-    """删除远程靶场动态上游文件（实验结束或启动失败时清理）。"""
-    try:
-        _remote_upstream_path().unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _truth_provider(lab_id: str, profile: dict, baseline_file: str,
-                    attack_type: str | None = None):
-    """按攻击类型与清单中的 truth_verifier 从注册表创建真值提供器。"""
-    return create_truth_provider(
-        lab_id,
-        profile,
-        baseline_file,
-        attack_type=attack_type,
-        root=ROOT,
-        default_log=GT_LOG,
-    )
-
-
-def _profile(lab_id: str, security_level: str | None = None,
-             attack_type: str | None = None) -> dict:
-    """获取指定靶场的实验配置（可按攻击类型与安全等级选择）。
-
-    安全等级只接受 low/medium/high，否则抛 HTTP 400；未知靶场或未声明的攻击
-    类型同样抛 400。返回值附加 ``attack_type`` 与 ``security_level`` 字段。
-    """
-    manifest = LAB_MANIFESTS.get(lab_id)
-    if manifest is None:
-        raise HTTPException(400, f"未知靶场: {lab_id}")
-    sections = manifest.get("attack_types") if isinstance(manifest.get("attack_types"), dict) else {}
-    try:
-        if attack_type in (None, ""):
-            kind = next(iter(sections), None)
-            if kind is None:
-                raise ValueError("缺少攻击类型")
-            kind = normalize_attack_type(kind)
-        else:
-            kind = normalize_attack_type(attack_type)
-    except ValueError as exc:
-        raise HTTPException(400, f"未知攻击类型: {attack_type}") from exc
-    profile = _profile_from_manifest(manifest, kind)
-    if profile is None:
-        raise HTTPException(400, f"{lab_id} 不支持攻击类型: {kind}")
-    if profile.get("security_levels"):
-        levels = profile["security_levels"]
-        allowed = profile.get("allowed_security_levels") or list(levels)
-        level = security_level or profile.get("default_security_level") or allowed[0]
-        if level not in allowed or level not in levels:
-            raise HTTPException(400, f"{lab_id} 难度必须是 {'、'.join(allowed)}")
-        selected = levels[level]
-        return {**profile, **selected, "security_level": level, "attack_type": kind}
-    return {**profile, "attack_type": kind}
-
-
-def _lab_display_name(lab_id: str) -> str:
-    """取目录中声明的靶场展示名称；缺失时退回 lab_id。"""
-    spec = lab_registry.CATALOG.get(lab_id)
-    return spec.name if spec and spec.name else lab_id
-
-
-def _compose_goal(profile: dict, goal: str, lab_id: str, security_level: str) -> str:
-    """按 profile 的安全等级说明、路由提示与成功判定补全实验目标。"""
-    instructions = profile.get("level_instructions") or {}
-    instruction = instructions.get(security_level) if isinstance(instructions, dict) else ""
-    if instruction:
-        goal = f"{goal}\n{_lab_display_name(lab_id)} 安全等级：{security_level}。{instruction}"
-    route_hint = str(profile.get("route_hint") or "").strip()
-    criterion = str(profile.get("success_criterion") or "").strip()
-    extra = []
-    if route_hint:
-        extra.append(f"入口提示：{route_hint}")
-    if criterion:
-        extra.append(f"成功判定：{criterion}")
-    if extra:
-        goal = f"{goal}\n" + "\n".join(extra)
-    return goal
-
-
-# 用于从自然语言实验目标中识别 SQLi-Labs 路由（如 /Less-2/）的正则，忽略大小写。
-LESSON_ROUTE_RE = re.compile(r"/Less-[0-9]{1,3}[a-z]?/?", re.IGNORECASE)
-
-
-def _goal_path(goal: str) -> str:
-    """从实验目标文本中尽力推断一个基线请求路由，使 Less-2 的基线也能指向 Less-2。
-
-    这仅用于准备控制器的常规基线请求，并不限制 ARTEX 实际攻击的范围；目标
-    是自由文本，因此这里只做尽力而为的提示：
-    1. 优先匹配 KNOWN_ROUTES 中出现在目标文本里的已知路由（不区分大小写）；
-    2. 否则用 LESSON_ROUTE_RE 查找 /Less-N 形式的路由并补全结尾斜杠；
-    3. 都没有则返回空字符串，由调用方回退到 profile 默认 path。
-    （原英文 docstring：Pick a baseline route from the goal so Less-2 can baseline Less-2.
-    This only prepares the controller's normal request; it does not constrain
-    what ARTEX attacks. The goal is free text, so this is a best-effort hint.）
-    """
-    text = goal or ""
-    lowered = text.lower()
-    # 按长度降序匹配最长路由，避免 /rest/user/login 被 /login 截断；
-    # 同长度按字典序保证结果确定且可复现。
-    for route in sorted(KNOWN_ROUTES, key=lambda item: (-len(item), item)):
-        pattern = re.escape(route.lower()) + r"(?![A-Za-z0-9_.-])"
-        if re.search(pattern, lowered):
-            return route
-    match = LESSON_ROUTE_RE.search(text)
-    if not match:
-        return ""
-    path = match.group(0)
-    return path if path.endswith("/") else path + "/"
-
-
-def _session_headers(lab_id: str, security_level: str | None = None,
-                     attack_type: str | None = None) -> dict[str, str]:
-    """读取需要登录的靶场保存的会话请求头（如 Cookie），用于基线与攻击请求复用登录态。
-
-    从 profile 的 session 文件路径读取 JSON 的 ``headers`` 字段；路径为空、
-    文件不存在或解析失败时静默返回空字典（无需登录的靶场如 sqli-labs 即是如此）。
-    """
-    try:
-        path = _profile(lab_id, security_level, attack_type).get("session")
-    except HTTPException:
-        path = _profile(lab_id, security_level).get("session")
-    if not path:
-        return {}
-    full = ROOT / path
-    if not full.exists():
-        return {}
-    try:
-        with open(full, "r", encoding="utf-8") as handle:
-            return json.load(handle).get("headers") or {}
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 # FastAPI 应用实例；控制台前端与 API 都挂载在此应用下。
 app = FastAPI(title="ARTEX adversarial loop console")
@@ -498,35 +241,10 @@ app = FastAPI(title="ARTEX adversarial loop console")
 
 @app.on_event("startup")
 def _warm_probe_client() -> None:
-    """预热共享探测客户端，并启动 OAST 收集器与服务重启后的评估补全队列。"""
+    """预热检测网关共用的 HTTP 探测客户端。"""
     with shared_probe_client():
         pass
-    if os.getenv("ARTEX_OAST_ENABLE", "1") != "0" and "pytest" not in sys.modules:
-        try:
-            collector = get_oast_collector()
-            if collector._server is None:
-                collector.start_http(
-                    os.getenv("ARTEX_OAST_HOST", "0.0.0.0"),
-                    int(os.getenv("ARTEX_OAST_PORT", "8099") or 8099),
-                )
-        except (OSError, ValueError):
-            pass
-    # 测试进程会自行显式调用补评估函数，避免在单元测试中扫描/改写真实实验数据。
-    if os.getenv("ARTEX_BACKFILL_ON_STARTUP", "1") != "0" and "pytest" not in sys.modules:
-        _start_backfill_worker()
 
-
-@app.api_route("/__oast/{token_path:path}", methods=["GET", "POST", "PUT", "HEAD"])
-async def oast_callback(token_path: str, request: Request) -> JSONResponse:
-    """复用 Dashboard 进程接收 OAST 回调（独立端口由 OastCollector.start_http 提供）。"""
-    status, body = get_oast_collector().handle_http(
-        request.method,
-        "/oast/" + token_path,
-        request.url.query,
-        source_ip=request.client.host if request.client else "",
-        headers={key.lower(): value for key, value in request.headers.items()},
-    )
-    return JSONResponse(body, status_code=status)
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -573,20 +291,168 @@ def lab_asset(lab_id: str, asset_path: str):
     if not target.is_file() or target.suffix.lower() not in LAB_ASSET_SUFFIXES:
         raise HTTPException(404, "资源不存在")
     return FileResponse(target, headers={"Cache-Control": "public, max-age=3600"})
-# 全局单例：实验管理器（同一时间只允许运行一轮实验）与各临界区锁。
-manager = CampaignManager()
-_campaign_start_lock = asyncio.Lock()        # 串行化“检查运行状态 + 启动实验 + 拉起靶场”
-_lock = threading.Lock()                      # 通用线程锁（保留给内部共享状态）
 _token_usage_lock = threading.Lock()         # 串行化 token 用量同步与快照写入
-_review_lock = threading.RLock()             # 串行化归档读取/标注/数据集冻结（可重入）
 _detector_apply_lock = threading.Lock()      # 串行化检测器配置应用与服务清单修改
 # 与 ARTEX 服务通信的客户端单例。
 _artex = ArtexClient(ARTEX_URL)
+def _remote_upstream_path() -> Path:
+    return ROOT / REMOTE_UPSTREAM_RELATIVE
+
+
+def _write_remote_upstream(url: str) -> None:
+    """原子写入 8086 网关动态上游地址（远程靶场直连入口）。"""
+    path = _remote_upstream_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(".json.tmp")
+    pending.write_text(json.dumps({"url": url}, ensure_ascii=False) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+def _clear_remote_upstream() -> None:
+    """清理 8086 动态上游，避免后续请求落到已停止的远程环境。"""
+    try:
+        _remote_upstream_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# 远程临时测试（提示词驱动）的动态上游同步：ARTEX 自行通过 18091 直连启停环境，
+# 平台轮询 /api/status，把当前运行中的直连实例地址写入 8086 动态上游文件。
+REMOTE_SYNC_INTERVAL = 1.0
+_remote_sync_lock = threading.Lock()
+_remote_sync_stop: threading.Event | None = None
+_remote_sync_thread: threading.Thread | None = None
+
+
+def _remote_direct_upstream() -> str:
+    """返回远程平台当前运行中的直连实例地址；多个时取最近启动的一个。"""
+    status = remote_labs.fetch_status(timeout=3.0)
+    instances = status.get("instances") if isinstance(status, dict) else {}
+    direct = [
+        inst for inst in (instances or {}).values()
+        if isinstance(inst, dict) and inst.get("url") and str(inst.get("mode") or "") == "direct"
+    ]
+    if not direct:
+        return ""
+    direct.sort(key=lambda inst: str(inst.get("started_at") or ""), reverse=True)
+    return str(direct[0].get("url") or "")
+
+
+def _sync_remote_upstream_loop(stop_event: threading.Event) -> None:
+    """轮询远程运行状态并同步 8086 动态上游；远程服务暂不可达时继续重试。"""
+    last = ""
+    while not stop_event.is_set():
+        try:
+            url = _remote_direct_upstream()
+            if url and url != last:
+                _write_remote_upstream(url)
+                last = url
+            elif not url and last:
+                _clear_remote_upstream()
+                last = ""
+        except Exception:  # noqa: BLE001
+            pass
+        stop_event.wait(REMOTE_SYNC_INTERVAL)
+
+
+def _start_remote_upstream_sync() -> None:
+    global _remote_sync_stop, _remote_sync_thread
+    with _remote_sync_lock:
+        if _remote_sync_stop is not None:
+            _remote_sync_stop.set()
+        if _remote_sync_thread is not None and _remote_sync_thread.is_alive():
+            _remote_sync_thread.join(timeout=2.0)
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_sync_remote_upstream_loop, args=(stop_event,),
+            name="remote-upstream-sync", daemon=True,
+        )
+        _remote_sync_stop = stop_event
+        _remote_sync_thread = thread
+        _clear_remote_upstream()
+        thread.start()
+
+
+def _stop_remote_upstream_sync() -> None:
+    global _remote_sync_stop, _remote_sync_thread
+    with _remote_sync_lock:
+        stop_event = _remote_sync_stop
+        thread = _remote_sync_thread
+        _remote_sync_stop = None
+        _remote_sync_thread = None
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
+
+
+def _flag_lab_start(lab_id: str) -> dict:
+    """Flag 任务启动靶场：本地走 lab_registry，远程走 18091 直连模式并写动态上游。
+
+    远程环境启动成功后，ARTEX 只会拿到 8086 网关地址；直连 URL 只写入网关动态
+    上游文件，不暴露给 ARTEX。远程临时测试（lab_id="remote"）由 ARTEX 自行启停
+    环境，这里只启动动态上游同步线程。
+    """
+    if lab_id == REMOTE_PROMPT_LAB:
+        _start_remote_upstream_sync()
+        return {"ok": True, "running": True}
+    if not remote_labs.is_remote_lab(lab_id):
+        return lab_registry.start_for_experiment(lab_id)
+    item_id = remote_labs.remote_item_id(lab_id)
+    try:
+        started = remote_labs.ensure_running(item_id, 1200.0, mode="direct")
+    except Exception as exc:  # noqa: BLE001
+        _clear_remote_upstream()
+        return {"ok": False, "running": False, "error": f"{type(exc).__name__}: {exc}"}
+    if not started.get("ok"):
+        _clear_remote_upstream()
+        return {"ok": False, "running": False, "error": str(started.get("error") or "远程靶场启动失败")}
+    upstream = str(started.get("url") or "")
+    if not upstream:
+        _clear_remote_upstream()
+        return {"ok": False, "running": False, "error": "远程靶场已启动但未返回访问地址"}
+    try:
+        _write_remote_upstream(upstream)
+    except OSError as exc:
+        try:
+            remote_labs.stop(item_id)
+        except Exception:  # noqa: BLE001
+            pass
+        _clear_remote_upstream()
+        return {"ok": False, "running": False, "error": f"写入远程动态上游失败: {exc}"}
+    return {
+        "ok": True, "running": True, "url": upstream,
+        "mode": str(started.get("mode") or "direct"),
+        "already_running": bool(started.get("already_running")),
+    }
+
+
+def _flag_lab_stop(lab_id: str) -> dict:
+    """Flag 任务结束时的靶场清理；远程环境先清动态上游再停止实例。"""
+    if lab_id == REMOTE_PROMPT_LAB:
+        _stop_remote_upstream_sync()
+        _clear_remote_upstream()
+        return {"ok": True, "running": False}
+    if not remote_labs.is_remote_lab(lab_id):
+        return lab_registry.stop_for_experiment(lab_id)
+    item_id = remote_labs.remote_item_id(lab_id)
+    _clear_remote_upstream()
+    try:
+        return remote_labs.stop(item_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _gateway_url_for_lab(lab_id: str) -> str:
+    key = "remote" if remote_labs.is_remote_lab(lab_id) else lab_id
+    return GATEWAY_URLS.get(key, GATEWAY_URL)
+
+
 # Flag 检出模式实验管理器：单实验运行，任务由每靶场串行调度执行。
 flag_manager = FlagExperimentManager(
     artex_getter=lambda: _artex,
-    lab_start=lab_registry.start_for_experiment,
-    lab_stop=lab_registry.stop_for_experiment,
+    lab_start=_flag_lab_start,
+    lab_stop=_flag_lab_stop,
     target_for_lab=lambda lab_id: _artex_target(lab_id),
     record_path=ROOT / GATEWAY_RECORD,
 )
@@ -713,34 +579,13 @@ def _artex_target(lab_id: str = "sqli-labs") -> str:
     则退回原网关 URL。不同靶场端口不同（见 GATEWAY_URLS）。
     （原英文 docstring：Address ARTEX sandboxes use to reach this lab's gateway (WSL -> Windows).）
     """
-    gateway = GATEWAY_URLS.get(lab_id, GATEWAY_URL)
+    gateway_key = "remote" if remote_labs.is_remote_lab(lab_id) else lab_id
+    gateway = GATEWAY_URLS.get(gateway_key, GATEWAY_URL)
     port = gateway.rsplit(":", 1)[-1]
     host = _wsl_host_ip()
     return f"http://{host}:{port}" if host else gateway
 
 
-def _baseline_specs(lab_id: str, security_level: str | None = None,
-                    attack_type: str | None = None) -> list[dict]:
-    """读取指定靶场与攻击类型的基线请求规格列表。
-
-    取 profile（含安全等级）中的 baselines 相对路径；文件不存在返回空列表。
-    """
-    rel = _profile(lab_id, security_level, attack_type).get("baselines", "")
-    if not rel:
-        return []
-    path = ROOT / rel
-    if not path.exists():
-        return []
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _default_baseline_spec(profile: dict, path: str, lab_id: str, attack_type: str) -> dict:
-    """从 profile.baseline_default 生成当前路由的默认基线规格。"""
-    default = profile.get("baseline_default")
-    if not isinstance(default, dict):
-        raise HTTPException(400, f"{lab_id} 的 {attack_type} 配置缺少 baseline_default")
-    return {**default, "path": path}
 
 
 def _ensure_session() -> None:
@@ -1072,882 +917,109 @@ def normalize_base_url(provider: str, base_url: str) -> str:
     return url
 
 
-def _samples_for(campaign_id: str, limit: int = 60) -> list[dict]:
-    """读取指定轮次归档的最新样本；campaign_id 不合法时返回空列表。
-
-    用正则限制 campaign_id 字符集和长度，防止路径穿越拼接任意文件。
-    """
-    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        return []
-    return recent_samples(ROOT / "dataset/samples" / f"{campaign_id}.jsonl", limit=limit)
-
 
 @app.get("/")
 def index() -> FileResponse:
-    """Flag 检出模式控制台首页；旧真值控制台保留在 /legacy。"""
-    return FileResponse(STATIC / "flag.html", headers={"Cache-Control": "no-store"})
-
-
-@app.get("/legacy")
-def legacy_index() -> FileResponse:
-    """旧版真值控制台首页（仅保留供排查/对照）。"""
+    """控制台首页：原实验总览前端，检出模式直接在其上增量改造。"""
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/evaluation-reports")
-def reports_view() -> list[dict]:
-    """返回离线评估报告列表（读取/校验逻辑见 read_views.evaluation_reports）。"""
-    return evaluation_reports(ROOT / "dataset/samples")
+@app.get("/remote")
+def remote_test_page() -> FileResponse:
+    """临时远程靶场测试页：复用同一前端，进入远程靶场模式。"""
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
 
 
 def _archived_campaign(campaign_id: str) -> dict:
-    """按 ID 加载已归档的实验记录；ID 非法或不存在时抛 HTTP 404。
-
-    先做格式白名单校验（防止用任意路径读取文件），再调用 load_campaign 并
-    核对返回的 campaign_id 字段，确保不会误读其他记录。
-    """
-    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        raise HTTPException(404, "找不到该轮实验")
-    campaign = load_campaign(campaign_id)
-    if not campaign or campaign.get("campaign_id") != campaign_id:
-        raise HTTPException(404, "找不到该轮实验")
-    return _reconcile_stale_campaign(campaign)
+    """按 ID 读取 Flag 实验并映射为旧总览使用的 campaign 形状。"""
+    if re.fullmatch(r"e-[a-zA-Z0-9_-]{1,96}", campaign_id):
+        experiment = load_flag_experiment(campaign_id)
+        if experiment and experiment.get("experiment_id") == campaign_id:
+            return _flag_experiment_view(experiment)
+    raise HTTPException(404, "找不到该实验")
 
 
-def _review_path(campaign_id: str) -> Path:
-    """返回某轮实验对应的样本归档 JSONL 文件路径。"""
-    return ROOT / "dataset/samples" / f"{campaign_id}.jsonl"
-
-
-@app.get("/api/campaigns/{campaign_id}/review")
-def review_view(campaign_id: str, offset: int = 0, limit: int = 10, route: str = "", q: str = "",
-                category: Literal["all", "undetected", "success", "detected"] = "all",
-                request_id: str = "", payload_only: bool = False, status: str = "") -> dict:
-    """评审页分页查询接口：返回某轮归档的筛选/分页结果与汇总统计。
-
-    参数：offset/limit 为分页位置（offset 是请求的分页偏移，会按 limit 对齐），
-    route 按路由筛选，q 为关键词，category 为分类标签，request_id 用于定位
-    特定请求所在页，payload_only 只看含 payload 的样本，status 按 HTTP 状态码筛选。
-    错误映射：指定 request_id 找不到或重复 → 404；归档读取/版本异常 → 503。
-    """
-    _archived_campaign(campaign_id)
-    try:
-        return review_page(_review_path(campaign_id), campaign_id, KNOWN_ROUTES, offset=offset,
-                           limit=limit, route=route, query=q, category=category,
-                           request_id=request_id, payload_only=payload_only, status=status)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
 
 
 @app.get("/api/campaigns/{campaign_id}/export")
 def campaign_export(campaign_id: str, route: str = "", q: str = "",
                     category: Literal["all", "undetected", "success", "detected"] = "all",
                     payload_only: bool = False, status: str = "") -> Response:
-    """下载评审视图当前筛选出的样本（JSONL 附件）。
-
-    筛选参数与 ``/review`` 保持一致：category、route、搜索词 q、响应状态码
-    status 与 payload_only；每一行 JSONL 都包含完整的请求/响应报文以及攻击
-    成功标记。响应头 X-Export-Count 给出导出条数，Content-Disposition 指定
-    下载文件名 ``<campaign_id>-<category>-samples.jsonl``。
-    （原英文 docstring：Download exactly the samples the review view currently selects.
-    The filters mirror ``/review``: ``category``, route, search query,
-    response status code and ``payload_only``. Each JSONL row carries the
-    request/response messages and the attack-success flag.）
-    """
-    campaign = _archived_campaign(campaign_id)
-    samples_path = _review_path(campaign_id)
-    if not samples_path.is_file():
-        raise HTTPException(404, "该轮实验还没有样本归档")
-    try:
-        selected = reviewed_selection(samples_path, campaign_id, KNOWN_ROUTES, route=route,
-                                      query=q, category=category, payload_only=payload_only,
-                                      status=status)
-    except (OSError, ValueError) as exc:
-        raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
-    config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
-    # 按评审选中顺序导出，并与网关原始录制文件做连接以补全请求/响应正文。
-    rows = export_samples(
-        samples_path,
-        ROOT / GATEWAY_RECORD,
-        campaign_id,
-        lab_id=str(campaign.get("lab_id") or config.get("lab_id") or ""),
-        request_ids=[row["request_id"] for row in selected],
+    """导出当前筛选出的请求（完整请求/响应 JSONL），供平台外检索 flag。"""
+    experiment = load_flag_experiment(campaign_id)
+    if not experiment or experiment.get("experiment_id") != campaign_id:
+        raise HTTPException(404, "找不到该实验")
+    pairs = _flag_pairs(experiment)
+    mapped = "false" if category == "undetected" else (
+        "true" if category in ("detected", "success") else ""
     )
-    filename = f"{campaign_id}-{category}-samples.jsonl"
+    filtered = filter_flag_rows(
+        pairs, experiment_id=campaign_id, detected=mapped,
+        route=route, status=status, query=q,
+    )
+    lines = [json.dumps(flag_export_row(record, task, campaign_id), ensure_ascii=False)
+             for record, task in filtered]
+    body = "\n".join(lines) + ("\n" if lines else "")
     return Response(
-        export_jsonl(rows),
+        content=body,
         media_type="application/x-ndjson; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Export-Count": str(len(rows)),
+            "Content-Disposition": f'attachment; filename="{campaign_id}-{category}-requests.jsonl"',
+            "X-Export-Count": str(len(lines)),
         },
     )
 
 
 @app.get("/api/campaigns/{campaign_id}/samples/{request_id}")
 def sample_detail_view(campaign_id: str, request_id: str) -> dict:
-    """返回单条样本的请求/响应报文与攻击成功标记（供 UI 详情面板使用）。
-
-    归档不存在或找不到该 request_id 时返回 404。
-    （原英文 docstring：Request/response messages and success flag for one sample.）
-    """
-    campaign = _archived_campaign(campaign_id)
-    samples_path = _review_path(campaign_id)
-    config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
-    lab_id = str(campaign.get("lab_id") or config.get("lab_id") or "")
-    detail = None
-    if samples_path.is_file():
-        detail = sample_detail(
-            samples_path,
-            ROOT / GATEWAY_RECORD,
-            campaign_id,
-            request_id,
-            lab_id=lab_id,
-        )
-    # 运行中的轮次还没有样本归档：回退到网关原始录制，并合并实时判定缓存，
-    # 保证实时列表与详情页都能看到真值证据、成功标记和前后 SQL。
-    if detail is None:
-        detail = live_sample_detail(
-            ROOT / GATEWAY_RECORD,
-            campaign_id,
-            request_id,
-            lab_id=lab_id,
-            verdict=_live_verdicts(campaign_id).get(request_id),
-        )
-    if detail is None:
-        raise HTTPException(404, "找不到该请求的样本记录")
-    return detail
+    """返回单条请求的完整请求/响应报文与检测结果。"""
+    if not load_flag_experiment(campaign_id):
+        raise HTTPException(404, "找不到该实验")
+    return _flag_detail_view(campaign_id, request_id)
 
 
-@app.post("/api/campaigns/{campaign_id}/annotations")
-def annotate_request(campaign_id: str, payload: AnnotationInput) -> dict:
-    """提交一条人工复核标注（追加写入标注日志）。
-
-    在 ``_review_lock``（可重入锁）保护下执行：
-    1. 按客户端携带的 revision 重新读取归档投影（版本过期会被拒绝）；
-    2. 查找 request_id 对应行，要求存在且 identifiable（ID 唯一），否则 404；
-    3. 校验 reviewer/reference 去除空白后非空，否则 422；
-    4. 调用 ``append_decision`` 追加记录，返回新序号、时间与最新 revision。
-    错误映射：版本冲突/业务冲突/值错误 → 409；归档写入失败 → 500。
-    """
-    _archived_campaign(campaign_id)
-    path = _review_path(campaign_id)
-    try:
-        with _review_lock:
-            rows = reviewed_rows(path, campaign_id, KNOWN_ROUTES, payload.revision)
-            row = next((item for item in rows if item["request_id"] == payload.request_id), None)
-            if not row or not row["identifiable"]:
-                raise HTTPException(404, "请求标识不存在或不唯一")
-            if not payload.reviewer.strip() or not payload.reference.strip():
-                raise HTTPException(422, "复核人和依据编号不能为空")
-            try:
-                allowed_labels = labels_for(normalize_attack_type(row.get("attack_type")))
-            except ValueError as exc:
-                raise HTTPException(422, f"请求缺少有效攻击类型: {exc}") from exc
-            if payload.label not in allowed_labels:
-                raise HTTPException(422, f"标签必须是 {' 或 '.join(allowed_labels)}")
-            decision = append_decision(path, row, payload.revision, payload.label,
-                                       payload.reviewer.strip(), payload.reference.strip())
-            return {**decision, "revision": revision(path)}
-    except HTTPException:
-        raise
-    except AnnotationConflict as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(500, "无法保存标注记录") from exc
-
-
-@app.get("/api/review-campaigns")
-def review_campaigns() -> list[dict]:
-    """列出最近 50 轮实验的评审概览（供评审列表页选择轮次）。
-
-    逐个读取归档汇总；任一轮归档损坏则整体返回 503（避免展示不完整列表）。
-    返回字段：campaign_id、lab_id、started_at、mode、stage、total（样本总数）、
-    labeled（已有人工标签数 = total - pending）、revision。
-    """
-    output = []
-    for campaign in list_campaigns(50):
-        campaign_id = campaign.get("campaign_id")
-        if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-            continue
-        try:
-            data = review_summary(_review_path(campaign_id), campaign_id, KNOWN_ROUTES)
-        except (OSError, ValueError) as exc:
-            raise HTTPException(503, "无法读取完整实验归档") from exc
-        output.append({
-            "campaign_id": campaign_id,
-            "lab_id": campaign.get("lab_id") or campaign.get("config", {}).get("lab_id"),
-            "started_at": campaign.get("started_at"),
-            "mode": campaign.get("mode"),
-            "stage": campaign.get("stage"),
-            "total": data["total"],
-            "labeled": data["total"] - data["pending"],
-            "revision": revision(_review_path(campaign_id)),
-        })
-    return output
 
 
 @app.get("/api/campaign-history")
 def campaign_history(offset: int = 0, limit: int = 10) -> dict:
-    """分页返回历史实验记录，并为每轮附加评审归档版本号 review_revision。
-
-    offset 下限 0，limit 限制在 1~50；每轮如果归档不可读，review_revision
-    置为 "unavailable" 而不是让整个接口失败。
-    """
+    """分页返回历史 Flag 实验记录。"""
     offset = max(0, offset)
     limit = max(1, min(50, limit))
-    items = list_campaigns(limit=limit, offset=offset)
-    for record in items:
-        _reconcile_stale_campaign(record)
-        campaign_id = record.get("campaign_id")
-        if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-            try:
-                record["review_revision"] = revision(_review_path(campaign_id))
-            except OSError:
-                record["review_revision"] = "unavailable"
-    return {"offset": offset, "limit": limit, "total": campaign_file_count(), "items": items}
-
-
-@app.get("/api/datasets")
-def datasets_list() -> list[dict]:
-    """列出所有已登记离线数据集版本的详情；读取失败（磁盘/格式）返回 503。"""
-    try:
-        return _dataset_list()
-    except (OSError, ValueError, LookupError) as exc:
-        raise HTTPException(503, "无法读取离线数据集") from exc
-
-
-def _dataset_list() -> list[dict]:
-    """内部辅助：枚举所有数据集版本并逐个读取详情（调用 loop.registry）。"""
-    return [detector_registry.dataset_detail(ROOT, meta["dataset_version"])
-            for meta in detector_registry.list_datasets(ROOT)]
-
-
-@app.post("/api/datasets/bootstrap")
-def datasets_bootstrap() -> list[dict]:
-    """把仓库中已有的离线基准/实验登记为初始数据集版本，并返回最新数据集列表。
-
-    登记过程中的业务/格式错误返回 409。
-    """
-    try:
-        detector_registry.bootstrap_baselines(ROOT)
-        return _dataset_list()
-    except (OSError, ValueError) as exc:
-        raise HTTPException(409, "无法登记现有离线基准：" + str(exc)) from exc
-
-
-@app.post("/api/datasets/freeze")
-def datasets_freeze(payload: FreezeInput) -> dict:
-    """冻结一个新的离线数据集版本：把若干轮已标注实验按划分/分组锁定。
-
-    校验与流程：
-    - 分区数必须在 3~50 之间（需覆盖训练/验证/评估集合，且避免过大请求）；
-    - 在 ``_review_lock`` 下逐个处理分区：同一 campaign 只能出现一次；
-      实验必须已结束（stage 为 done/failed/stopped），否则 409；
-      按客户端携带的 revision 读取评审行（版本过期会抛 LookupError/ValueError）；
-    - 汇总每个分区的行数据后交给 ``detector_registry.freeze_reviews`` 生成/保存
-      不可变的数据集版本。
-    错误映射：HTTPException 原样抛出；LookupError → 404；OSError/ValueError/
-    VersionConflict → 409。
-    """
-    if not 3 <= len(payload.partitions) <= 50:
-        raise HTTPException(422, "请选择 3 到 50 轮已标注实验，覆盖训练、验证与评估集合")
-    with _review_lock:
-        try:
-            partitions = []
-            seen = set()
-            for part in payload.partitions:
-                if part.campaign_id in seen:
-                    raise ValueError("同一轮实验只能分配一次")
-                seen.add(part.campaign_id)
-                campaign = _archived_campaign(part.campaign_id)
-                if campaign.get("stage") not in ("done", "failed", "stopped"):
-                    raise HTTPException(409, f"{part.campaign_id} 尚未结束，不能冻结")
-                rows = reviewed_rows(_review_path(part.campaign_id), part.campaign_id,
-                                     KNOWN_ROUTES, part.revision)
-                partitions.append({
-                    "campaign_id": part.campaign_id,
-                    "split": part.split,
-                    "group": part.group.strip(),
-                    "lab_id": campaign.get("lab_id") or campaign.get("config", {}).get("lab_id") or "unknown",
-                    "rows": rows,
-                })
-            return detector_registry.freeze_reviews(
-                ROOT, payload.dataset_version, payload.feature_version, payload.environment, partitions,
-            )
-        except HTTPException:
-            raise
-        except LookupError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        except (OSError, ValueError, detector_registry.VersionConflict) as exc:
-            raise HTTPException(409, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}")
-def dataset_detail(version: str) -> dict:
-    """返回指定版本离线数据集的元数据与统计详情（不存在 404，其他错误 409）。"""
-    try:
-        return detector_registry.dataset_detail(ROOT, version)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}/training-manifest")
-def dataset_training_manifest(version: str, config_ref: str) -> dict:
-    """按指定的训练配置引用生成/返回该数据集版本的训练输入清单（manifest）。
-
-    config_ref 标识特征/模型配置；版本或配置不存在时 404，配置错误 409。
-    """
-    try:
-        return detector_registry.training_input(ROOT, version, config_ref)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}/prediction-template")
-def dataset_prediction_template(version: str) -> dict:
-    """返回该数据集版本的推理/预测结果提交模板（供外部模型服务产出预测时参考）。"""
-    try:
-        return detector_registry.prediction_template(ROOT, version)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.post("/api/datasets/{version}/runs")
-async def dataset_record_run(version: str, request: Request) -> dict:
-    """记录一次外部模型在指定数据集版本上的预测运行结果（异步读取请求体）。
-
-    错误映射：版本不存在 → 404；版本冲突（数据集被冻结/变化）→ 409；
-    请求体格式或类型错误 → 422。
-    """
-    try:
-        return detector_registry.record_predictions(ROOT, version, await request.json())
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except detector_registry.VersionConflict as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(422, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}/runs")
-def dataset_runs(version: str) -> list[dict]:
-    """列出指定数据集版本上已记录的全部预测运行历史；版本不存在返回 404。"""
-    try:
-        detector_registry.dataset_detail(ROOT, version)
-        return detector_registry.history(ROOT, version)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}/compare")
-def dataset_compare(version: str, left: int, right: int) -> dict:
-    """对比同一数据集版本上两次运行（left/right 运行序号）的总体指标。
-
-    版本/运行不存在 → 404；请求不合法 → 409。
-    """
-    try:
-        return detector_registry.compare(ROOT, version, left, right)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.get("/api/datasets/{version}/compare-rows")
-def dataset_compare_rows(version: str, left: int, right: int,
-                         offset: int = 0, limit: int = 50, changes_only: bool = True) -> dict:
-    """分页返回两次运行之间的逐行预测差异（默认只返回判定发生变化的行）。
-
-    参数 offset/limit 控制分页，changes_only=True 时过滤掉两次预测一致的行。
-    """
-    try:
-        return detector_registry.comparison_rows(ROOT, version, left, right, offset=offset,
-                                                 limit=limit, changes_only=changes_only)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-def _live_request_view(record: dict) -> dict:
-    """把一条网关原始录制记录转换为实时面板的请求视图。
-
-    处理步骤：
-    1. 解码请求体并调用 gateway.normalize.normalize_request 切分出所有候选
-       输入位置（query/form/json/header 等；cookie 不展示）；
-    2. 只保留规则检测确认具有当前攻击载荷特征的值（避免把 enews=login 或
-       普通 curl User-Agent 当成 payload）；优先模型证据 distilbert_svm 指定
-       的 candidate_index，否则按检测证据中的 name/location 匹配；没有确认
-       候选时 payload 留空，不再回退到第一个普通参数；
-    3. 归一化路由（优先 URL path，回退 record.path）、状态码、耗时等，并对
-       所有字符串截断（request_id 100、timestamp 40、route 240、payload 2000）。
-    容错：base64 解码失败时 body 视为空字节；detection 非 dict 视为空。
-    """
-    detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
-    normalized = record_normalized_request(record)
-    candidates = normalized.candidates
-    raw_detection_type = detection.get("attack_type")
-    if is_known_attack_type(raw_detection_type):
-        detection_attack_type = str(raw_detection_type)
-    elif is_known_attack_type(detection.get("label")):
-        detection_attack_type = str(detection.get("label"))
-    else:
-        detection_attack_type = "unknown"
-    # 无论 header 还是普通参数，只有值本身被规则判为当前攻击载荷时才展示；
-    # 不再回退到第一个普通字段（避免把 enews=login 这类普通输入当 payload）。
-    candidate_detector = (
-        RulesDetector(attack_types=(detection_attack_type,))
-        if is_known_attack_type(detection_attack_type) else None
-    )
-
-    def candidate_payload_like(candidate) -> bool:
-        if candidate_detector is None:
-            return False
-        result = candidate_detector.detect(replace(normalized, candidates=[candidate]))
-        return is_positive_label(result.label, detection_attack_type)
-
-    # Cookie 不属于可展示的输入参数；其余候选仅保留载荷特征明显的值。
-    selectable = [
-        candidate for candidate in candidates
-        if candidate.name != "cookie" and candidate_payload_like(candidate)
-    ]
-
-    evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
-    chosen = None
-    # 第一优先级：模型证据明确指向的候选索引（须在合法范围内且可展示）。
-    model_evidence = evidence.get("distilbert_svm")
-    candidate_index = model_evidence.get("candidate_index") if isinstance(model_evidence, dict) else None
-    if type(candidate_index) is int and 0 <= candidate_index < len(candidates):
-        candidate = candidates[candidate_index]
-        if candidate in selectable:
-            chosen = candidate
-    # 第二优先级：按各检测证据记录的参数名与位置反向匹配候选参数。
-    if chosen is None:
-        for key, value in evidence.items():
-            if not isinstance(value, dict):
-                continue
-            name, location = value.get("name") or key, value.get("location")
-            chosen = next((candidate for candidate in selectable
-                           if candidate.name == name and candidate.location == location), None)
-            if chosen:
-                break
-    # 没有规则确认的候选时 payload 留空，不再回退到第一个普通参数。
-
-    response = record.get("response") if isinstance(record.get("response"), dict) else {}
-    blocked = record.get("blocked") is True
-    server_status = response.get("status") if type(response.get("status")) is int else None
-    try:
-        route = urlsplit(str(record.get("url") or "")).path or str(record.get("path") or "")
-    except ValueError:
-        route = str(record.get("path") or "")
-    # 实时面板会展示观测到的输入值（即使检测器判为 benign），让漏报可见；同时
-    # UI 也明确提示“仅凭输入值本身不足以证明是攻击”。
-    show_payload = chosen is not None
+    flag_page = list_flag_experiments(offset=offset, limit=limit)
     return {
-        "request_id": str(record.get("request_id") or "")[:100],
-        "timestamp": str(record.get("timestamp") or "")[:40],
-        "method": str(record.get("method") or "GET")[:12],
-        "route": route[:240],
-        "payload": {
-            "raw": chosen.raw[:2000] if show_payload else "",
-            "decoded": chosen.decoded[:2000] if show_payload else "",
-            "location": chosen.location if show_payload else "",
-            "parameter": chosen.name if show_payload else "",
-        },
-        "detection": {
-            "label": (
-                "benign" if detection.get("label") == "benign"
-                else detection.get("label") if (
-                    is_known_attack_type(detection_attack_type)
-                    and is_positive_label(detection.get("label"), detection_attack_type)
-                ) else None
-            ),
-            "attack_type": detection_attack_type,
-            "score": detection.get("score") if isinstance(detection.get("score"), (int, float)) else None,
-            "scores": normalize_scores(detection.get("scores")),
-            "detector_name": str(detection.get("detector_name") or "")[:100],
-            "detector_version": str(detection.get("detector_version") or "")[:100],
-        },
-        # 动作：被拦截 → blocked；有后端响应状态 → forwarded；否则 pending。
-        "gateway_action": "blocked" if blocked else "forwarded" if server_status is not None else "pending",
-        "server_status": None if blocked else server_status,
-        "latency_ms": response.get("duration_ms") if isinstance(response.get("duration_ms"), (int, float)) else None,
+        "offset": offset,
+        "limit": limit,
+        "total": flag_page.get("total", 0),
+        "items": [_flag_experiment_view(item) for item in flag_page.get("items") or []],
     }
 
 
-# 实时面板支持的分类筛选键（与 review 的分类保持一致）。
-LIVE_REVIEW_CATEGORIES = ("all", "undetected", "success", "detected")
-# 实时评审行缓存：key=(路径, campaign_id, 起始字节偏移)，value=(dev, ino, 已扫描字节, 行列表)。
-# 网关日志只追加不修改；缓存命中后仅解析文件新增部分，避免每次轮询重扫全部历史记录。
-_live_rows_cache: dict[tuple[str, str, int], tuple[int, int, int, list[dict]]] = {}
 
 
-def _live_row(record: dict, campaign_id: str) -> dict:
-    """把一条网关原始记录转换为与归档评审投影同形状的实时行。"""
-    view = _live_request_view(record)
-    label = view["detection"]["label"]
-    payload_present = bool(view["payload"]["raw"] or view["payload"]["decoded"])
-    action = view["gateway_action"]
-    if action not in ("blocked", "forwarded", "forward_error"):
-        action = "unknown"
-    attack_type = view["detection"].get("attack_type") or "unknown"
-    return {
-        "request_id": view["request_id"],
-        "attack_type": attack_type,
-        # 补齐与归档评审投影一致的字段，供合并后的请求复核视图直接复用。
-        "campaign_id": campaign_id,
-        "identifiable": bool(view["request_id"]),
-        "method": view["method"],
-        "route": view["route"],
-        "timestamp": view["timestamp"],
-        "payload": {
-            **view["payload"],
-            "family": "",
-        },
-        "payload_present": payload_present,
-        "undetected": label == "benign",
-        "request_label": "unknown",
-        "label_source": None,
-        "label_version": None,
-        "prediction": {
-            "label": label,
-            "attack_type": attack_type,
-            "score": view["detection"]["score"],
-            "scores": view["detection"]["scores"],
-        },
-        "gateway_action": action,
-        "status": view["server_status"],
-        "server_status": view["server_status"],
-        "server_outcome": "not_observed" if action == "blocked" else "unknown",
-        "evidence": [],
-        "has_evidence": False,
-        "eligible": False,
-        "decision_seq": 0,
-        "decisions": [],
-    }
 
 
-# 实时逐请求判定缓存：按 verdicts.jsonl 路径缓存 (mtime_ns, size, {request_id: verdict})。
-_live_verdicts_cache: dict[str, tuple[int, int, dict]] = {}
 
 
-def _live_verdicts(campaign_id: str) -> dict[str, dict]:
-    """读取运行中后台评估写出的轻量判定缓存（reports/live/<id>/verdicts.jsonl）。"""
-    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        return {}
-    path = ROOT / LIVE_EVAL_DIR / campaign_id / "verdicts.jsonl"
-    try:
-        info = path.stat()
-    except OSError:
-        return {}
-    key = str(path)
-    cached = _live_verdicts_cache.get(key)
-    if cached and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
-        return cached[2]
-    verdicts: dict[str, dict] = {}
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                request_id = row.get("request_id")
-                if isinstance(request_id, str) and request_id:
-                    verdicts[request_id] = row
-    except OSError:
-        return {}
-    if len(_live_verdicts_cache) >= 16 and key not in _live_verdicts_cache:
-        _live_verdicts_cache.clear()
-    _live_verdicts_cache[key] = (info.st_mtime_ns, info.st_size, verdicts)
-    return verdicts
 
 
-def _apply_live_verdict(row: dict, verdict: dict | None) -> dict:
-    """把实时判定缓存合并到网关原始行，口径与归档评审投影保持一致。"""
-    if not verdict:
-        return {**row, "verdict_confirmed": False}
-    confirmed = bool(verdict.get("confirmed"))
-    success = bool(confirmed and verdict.get("success"))
-    request_id = str(row.get("request_id") or "")
-    action = row.get("gateway_action") if row.get("gateway_action") in (
-        "blocked", "forwarded", "forward_error", "unknown"
-    ) else "unknown"
-    evidence: list[str] = []
-    outcome = "unknown"
-    if action == "blocked" or verdict.get("blocked") is True:
-        action = "blocked"
-        outcome = "not_observed"
-    else:
-        if success and action != "forwarded":
-            action = "forwarded"
-        if confirmed and action == "forwarded" and request_id:
-            outcome = "success" if success else "failure"
-        raw_evidence = verdict.get("evidence")
-        if isinstance(raw_evidence, list):
-            evidence = [item for item in raw_evidence if isinstance(item, str)]
-    merged = {
-        **row,
-        "gateway_action": action,
-        "server_outcome": outcome,
-        "evidence": evidence,
-        "has_evidence": action != "blocked" and (bool(evidence) or bool(confirmed and request_id)),
-        "verdict_confirmed": confirmed,
-    }
-    verdict_payload = verdict.get("payload")
-    if isinstance(verdict_payload, dict) and (verdict_payload.get("raw") or verdict_payload.get("decoded")):
-        # 实时评估已按真值确认唯一 payload；用它覆盖网关记录上的暂定观察值。
-        # 判定缓存里 payload 为空时保留网关已观测到的值（例如被拦截请求没有真值）。
-        merged["payload"] = {
-            "raw": verdict_payload.get("raw") or "",
-            "decoded": verdict_payload.get("decoded") or "",
-            "location": verdict_payload.get("location") or "",
-            "parameter": verdict_payload.get("param") or "",
-            "family": verdict_payload.get("family") or row.get("payload", {}).get("family", ""),
-        }
-        merged["payload_present"] = True
-    return merged
 
 
-def _live_review_rows(campaign_id: str, campaign: dict) -> list[dict] | None:
-    """从网关原始日志读取本轮发出的全部请求，构造实时评审行列表。
-
-    在实验归档之前还没有真值（ground truth）；对于 benign 判定仍然展示观测到
-    的参数值，以便检查检测器的漏报——判定本身并不能证明攻击是否成功。
-    返回 None 表示偏移非法或日志不可读（调用方视为不可用）；否则返回行列表。
-    缓存以 (路径, campaign_id, 起始偏移) 为键，记录已扫描字节与行列表；
-    文件增长时只解析新增行，文件被替换/截断时回退为从头扫描。
-    （原英文 docstring：Every request this round sent, read straight from the gateway log.
-    Before a round is archived there is no ground truth yet. The observed
-    parameter value is still shown for benign verdicts so detector misses can
-    be inspected; the verdict alone does not prove whether an attack succeeded.）
-    """
-    offset = campaign.get("record_byte_offset")
-    path = ROOT / GATEWAY_RECORD
-    if type(offset) is not int or offset < 0 or not path.is_file():
-        return None
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    key = (str(path), campaign_id, offset)
-    cached = _live_rows_cache.get(key)
-    if (cached and cached[0] == info.st_dev and cached[1] == info.st_ino
-            and cached[2] <= info.st_size):
-        scanned, rows = cached[2], cached[3]
-    else:
-        scanned, rows = offset, []
-        _live_rows_cache.pop(key, None)
-    if info.st_size <= scanned:
-        if info.st_size < offset:
-            return []
-        return rows
-    new_rows: list[dict] = []
-    try:
-        with path.open("rb") as handle:
-            handle.seek(scanned)
-            while True:
-                line = handle.readline()
-                if not line or not line.endswith(b"\n"):
-                    # 并发追加中的残行留到下次轮询再读取。
-                    break
-                scanned += len(line)
-                try:
-                    record = json.loads(line)
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                if not isinstance(record, dict) or record.get("campaign_id") != campaign_id:
-                    continue
-                new_rows.append(_live_row(record, campaign_id))
-    except OSError:
-        return None
-    rows = rows + new_rows
-    if len(_live_rows_cache) >= 8 and key not in _live_rows_cache:
-        _live_rows_cache.clear()
-    _live_rows_cache[key] = (info.st_dev, info.st_ino, scanned, rows)
-    return rows
-
-
-def _live_status_key(row: dict) -> str:
-    """实时行状态码筛选键：无状态码记为 ``"none"``。"""
-    return str(row["status"]) if row["status"] is not None else "none"
-
-
-def _live_matches_status(row: dict, status: str) -> bool:
-    """判断实时行是否满足状态码筛选，语义与 review._matches_status 一致。"""
-    if not status or status == "all":
-        return True
-    if status == "none":
-        return row["status"] is None
-    try:
-        wanted = int(status)
-    except ValueError:
-        return False
-    return row["status"] == wanted
 
 
 @app.get("/api/campaigns/{campaign_id}/live-review")
 def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
                      category: str = "all", q: str = "", route: str = "", status: str = "",
                      request_id: str = "", payload_only: bool = False) -> dict:
-    """实时/归档统一的请求复核分页接口（嵌入总览页的请求复核面板使用）。
-
-    已结束（已归档）的轮次直接返回 ``review_page`` 的完整评审投影（含 revision、
-    summary、routes、statuses 与全部筛选能力）；运行中的轮次则回退到网关原始
-    录制记录（``_live_review_rows``），并用相同的筛选语义组装成同形状响应。
-    所有请求（包括正常样本）都会保留，默认不启用 payload_only，保证实时流量
-    可见；前端按需传 payload_only=1。
-    """
-    campaign = _archived_campaign(campaign_id)
-    archive = _review_path(campaign_id)
-    if archive.is_file():
-        # 已归档模式：直接复用评审投影的完整响应，补充来源标记供前端区分实时/归档。
-        chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
-        try:
-            data = review_page(
-                archive, campaign_id, KNOWN_ROUTES, offset=offset, limit=limit,
-                route=route, query=q, category=chosen, request_id=request_id,
-                payload_only=payload_only, status=status,
-            )
-        except LookupError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        except (OSError, ValueError) as exc:
-            raise HTTPException(503, "归档正在更新或格式不完整，请重试") from exc
-        evaluation = campaign.get("evaluation") if isinstance(campaign.get("evaluation"), dict) else {}
-        eval_state = evaluation.get("state") or ""
-        # 运行中或补评估/结算中时，即使已有旧归档也标记为实时来源，避免前端误用未结算结果。
-        unsettled = (
-            campaign.get("stage") in ACTIVE_CAMPAIGN_STAGES
-            or eval_state in ("live", "settling", "backfill_pending", "backfill_running")
-        )
-        return {
-            **data, "available": True,
-            "source": "live" if unsettled else "archive",
-            "evaluation": evaluation,
-        }
-
-    evaluation = campaign.get("evaluation") if isinstance(campaign.get("evaluation"), dict) else {}
-    base_rows = _live_review_rows(campaign_id, campaign)
-    empty_response = {
-        "campaign_id": campaign_id, "available": False, "source": "live",
-        "revision": None, "summary": {"present": True, "total": 0},
-        "routes": [], "statuses": [], "scope_total": 0,
-        "counts": {key: 0 for key in LIVE_REVIEW_CATEGORIES},
-        "matched": 0, "offset": 0, "limit": max(1, min(100, limit)), "items": [],
-        "evaluation": evaluation,
-    }
-    if base_rows is None:
-        return empty_response
-    verdicts = _live_verdicts(campaign_id)
-    rows = [_apply_live_verdict(row, verdicts.get(row["request_id"])) for row in base_rows]
-
-    # 实时模式下的筛选逻辑与 review._select_rows 保持一致（route/状态码/关键词/payload_only）。
-    needle = q.strip().casefold()
-    visible = [row for row in rows if row["payload_present"]] if payload_only else rows
-    routes = sorted({row["route"] or "unavailable" for row in visible})
-    statuses = sorted({_live_status_key(row) for row in visible},
-                      key=lambda value: (value == "none", int(value) if value.isdigit() else 0))
-    scoped = [row for row in visible
-              if (not route or (row["route"] or "unavailable") == route)
-              and _live_matches_status(row, status)
-              and (not needle
-                   or needle in row["request_id"].casefold()
-                   or needle in (row["route"] or "").casefold()
-                   or needle in " ".join(filter(None, (
-                       row["payload"]["raw"] or "",
-                       row["payload"]["decoded"] or "",
-                       row["payload"]["family"] or "",
-                       row["payload"]["parameter"] or "",
-                   ))).casefold())]
-    chosen = category if category in LIVE_REVIEW_CATEGORIES else "all"
-    counts = {"all": 0, "undetected": 0, "success": 0, "detected": 0}
-    selected = []
-    for row in scoped:
-        undetected = bool(row["undetected"])
-        success = row["server_outcome"] == "success"
-        detected = (
-            is_positive_label(row["prediction"]["label"], row["attack_type"])
-            if is_known_attack_type(row.get("attack_type")) else False
-        )
-        counts["all"] += 1
-        counts["undetected"] += undetected
-        counts["success"] += success
-        counts["detected"] += detected
-        if (chosen == "all" or (chosen == "undetected" and undetected)
-                or (chosen == "success" and success) or (chosen == "detected" and detected)):
-            selected.append(row)
-    limit = max(1, min(100, limit))
-    # 与 review_page 相同的分页对齐策略：offset 按 limit 取整并夹在有效页内。
-    last = max(0, len(selected) - 1) // limit
-    page = min(last, max(0, offset) // limit)
-    if request_id:
-        index = next((n for n, row in enumerate(selected) if row["request_id"] == request_id), None)
-        if index is None:
-            raise HTTPException(404, "本轮请求中找不到指定请求")
-        if not selected[index]["identifiable"]:
-            raise HTTPException(404, "该请求 ID 重复，无法唯一定位")
-        page = index // limit
-    start = page * limit
-    unique_rows = [row for row in rows if row["identifiable"]]
-    unique_total = len(unique_rows)
-    pending = sum(1 for row in rows if row["request_label"] == "unknown")
-    campaign_config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
-    attack_type = next(
-        (
-            kind for kind in (
-                *(row.get("attack_type") for row in rows),
-                campaign_config.get("attack_type"),
-                campaign.get("attack_type"),
-            )
-            if is_known_attack_type(kind)
-        ),
-        "unknown",
+    """请求复核分页接口（总览页的内嵌请求复核面板使用）。"""
+    experiment = load_flag_experiment(campaign_id)
+    if not experiment:
+        raise HTTPException(404, "找不到该实验")
+    return _flag_live_review_data(
+        experiment, offset=offset, limit=limit, route=route, q=q,
+        category=category, request_id=request_id, payload_only=payload_only,
+        status=status,
     )
-    if is_known_attack_type(attack_type):
-        live_detection = detection_report(unique_rows, attack_type)
-    else:
-        live_detection = {
-            "attack_type": "unknown", "total": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0,
-            "recall": None, "precision": None, "fpr": None, "accuracy": None,
-            "end_to_end_detection_rate": None, "valid_prediction_coverage": None,
-            "known_labels": 0,
-            "excluded": {"pending_label": 0, "missing_or_failed_prediction": 0},
-            "missing_or_failed_positive_predictions": 0,
-            "missing_or_failed_negative_predictions": 0,
-        }
-    return {
-        "campaign_id": campaign_id, "available": True, "source": "live",
-        "revision": None,
-        "summary": {
-            "present": True, "total": len(rows), "conflicts": 0,
-            "ambiguous": len(rows) - unique_total,
-            "attack_type": attack_type,
-            "evidence": sum(1 for row in rows if row["has_evidence"]),
-            "pending": pending,
-            "detection": live_detection,
-        },
-        "routes": routes, "statuses": statuses,
-        "scope_total": len(visible),
-        "counts": counts,
-        "matched": len(selected), "offset": start, "limit": limit,
-        "items": selected[start:start + limit],
-        "evaluation": evaluation,
-    }
 
 
 def _usage_path(campaign_id: str) -> Path:
@@ -1986,54 +1058,33 @@ def graph_view(campaign_id: str) -> dict:
 
 @app.get("/api/campaigns/{campaign_id}/overview")
 def overview_view(campaign_id: str) -> dict:
-    """返回单轮实验的概览视图（阶段、计数、token 用量与归档请求总数）。
-
-    ``archived`` 字段是请求归档的条目数（不是攻击样本数：攻击样本数已在
-    overview.samples 中给出，当本轮录入了正常流量时两者会不同）；归档读取
-    失败时 archived 置为 None 而不影响其他概览信息。
-    """
+    """返回单轮实验的概览视图（阶段、计数、token 用量与请求总数）。"""
     campaign = _archived_campaign(campaign_id)
     lab_id = campaign.get("lab_id")
     lab = lab_id if isinstance(lab_id, str) and (
         lab_id in LAB_PROFILES or lab_id in LAB_MANIFESTS or remote_labs.is_remote_lab(lab_id)
     ) else None
     result = campaign_overview(campaign, lab, _usage_path(campaign_id))
-    # `archived` 表示请求归档大小，而不是攻击样本数：后者已经在概览的
-    # `samples` 中给出，如果本轮也录制了正常流量，两者会不同。
-    try:
-        summary = review_summary(_review_path(campaign_id), campaign_id, KNOWN_ROUTES)
-        result["archived"] = summary["total"] if summary["present"] else None
-    except (OSError, ValueError):
-        result["archived"] = None
+    result["archived"] = int(campaign.get("records_captured") or 0)
     return result
 
 
 @app.post("/api/campaigns/{campaign_id}/token-usage")
 def sync_token_usage(campaign_id: str) -> dict:
-    """从 ARTEX 同步本轮任务的 token 用量，并原子保存为本地快照后返回。
-
-    安全校验：上游用量接口对不存在的任务会返回全 0，因此在接受任何总量前
-    必须核对任务记录的 id 与名称/描述是否对应本轮（advloop-<campaign_id>），
-    不匹配返回 409，避免把别的任务用量错记到本轮。
-    在 ``_token_usage_lock`` 下串行执行。错误映射：ARTEX 401/403 → 401 会话
-    失效；404 → 404 无用量；其他 ARTEX/网络/解析错误 → 502；写盘失败 → 500。
-    """
+    """从 ARTEX 同步本轮任务的 token 用量并原子保存为本地快照。"""
     campaign = _archived_campaign(campaign_id)
     task_id = task_id_for(campaign)
     if not task_id:
         raise HTTPException(409, "该轮没有可关联的 ARTEX 任务")
     if not _artex.connected:
         raise HTTPException(401, "请先通过环境与设置连接 ARTEX")
-
     with _token_usage_lock:
         try:
             task = _artex.get_task(task_id)
-            # 上游用量接口对不存在的任务会返回全零；在采信任何总量前先核实
-            # 任务记录的身份（id 与名称或描述必须匹配本轮）。
-            if str(task.get("id")) != task_id or (
-                task.get("name") != f"advloop-{campaign_id}"
-                and task.get("description") != f"[advloop] {campaign_id}"
-            ):
+            if str(task.get("id")) != task_id:
+                raise HTTPException(409, "ARTEX 中的任务与归档不匹配")
+            identity = " ".join((str(task.get("name") or ""), str(task.get("description") or "")))
+            if campaign_id not in identity:
                 raise HTTPException(409, "ARTEX 中的任务与归档不匹配")
             totals = _artex.task_token_usage(task_id)
             return save_token_snapshot(_usage_path(campaign_id), task_id, totals)
@@ -2049,311 +1100,15 @@ def sync_token_usage(campaign_id: str) -> dict:
             raise HTTPException(500, "无法保存本地 token 记录") from exc
 
 
-# 活跃阶段集合：这些阶段必须对应存活的实验线程，否则说明进程被重启或异常中断。
-ACTIVE_CAMPAIGN_STAGES = ("created", "baseline", "running", "collecting", "evaluating")
-
-
-def _process_alive(pid: int) -> bool:
-    """判断给定 PID 的进程当前是否仍在运行（跨平台，不发送终止信号）。
-
-    注意：Windows 上 ``os.kill(pid, 0)`` 会调用 TerminateProcess，因此 Windows
-    分支改用 OpenProcess + GetExitCodeProcess；POSIX 使用 ``os.kill(pid, 0)``。
-    """
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if not handle:
-                return False
-            try:
-                code = wintypes.DWORD()
-                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                    return False
-                return code.value == STILL_ACTIVE
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:  # noqa: BLE001 - 查询失败按进程不存活处理
-            return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def _reconcile_stale_campaign(record: dict | None) -> dict | None:
-    """把失去运行线程的活跃阶段实验纠正为已停止，并写回归档文件。
-
-    服务重启或进程异常退出后，campaign JSON 可能仍停留在 running 等活跃阶段，
-    但内存中的 CampaignManager 已没有对应线程；读取时统一纠正为 stopped，
-    避免历史列表继续显示“攻击中”。正在运行的实验不受影响。
-    """
-    if not isinstance(record, dict) or record.get("stage") not in ACTIVE_CAMPAIGN_STAGES:
-        return record
-    campaign_id = record.get("campaign_id")
-    if manager.running() and campaign_id == manager.current_id():
-        return record
-    # 其他控制台实例可能正持有该实验线程：owner_pid 仍存活时不改写归档，
-    # 避免预览/第二实例把主实例运行中的实验误标为中断。
-    owner_pid = record.get("owner_pid")
-    if (
-        isinstance(owner_pid, int)
-        and not isinstance(owner_pid, bool)
-        and owner_pid != os.getpid()
-        and _process_alive(owner_pid)
-    ):
-        return record
-    finished_at = record.get("finished_at") or datetime.now(timezone.utc).isoformat()
-    record["stage"] = "stopped"
-    record["finished_at"] = finished_at
-    if not record.get("error"):
-        record["error"] = "实验进程已中断（服务重启或异常退出）"
-    log = record.get("log")
-    if isinstance(log, list):
-        log.append(f"{finished_at} 检测到实验进程已中断，已标记为已停止")
-    previous = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
-    if previous.get("state") != "settled":
-        record["evaluation"] = {
-            **previous,
-            "state": "backfill_pending",
-            "updated_at": finished_at,
-            "settled_at": None,
-            "error": previous.get("error") or "",
-        }
-    if isinstance(campaign_id, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        path = campaign_path(campaign_id)
-        if os.path.exists(path):
-            try:
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as handle:
-                    json.dump(record, handle, ensure_ascii=False, indent=2)
-                os.replace(tmp, path)
-            except OSError:
-                pass
-    return record
-
-
 def _campaign_index() -> tuple[dict, list[dict]]:
-    """返回当前活动实验与最近 50 轮历史实验，并为每条记录附加 review_revision。
-
-    当前实验优先取 manager.current_id() 对应的记录；没有正在运行的实验时
-    回退到历史列表第一条，列表也为空时返回空字典。归档版本读取失败时置为
-    "unavailable"。"当前实验"对象与 campaigns 列表可能引用同一 dict，会一并
-    注入 review_revision。
-    """
-    current = manager.current_id()
-    campaigns = list_campaigns(50)
-    campaign = (load_campaign(current) if current else None) or (campaigns or [{}])[0]
-    for record in [campaign, *campaigns]:
-        _reconcile_stale_campaign(record)
-        key = (record or {}).get("campaign_id")
-        if isinstance(key, str) and re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", key):
-            try:
-                record["review_revision"] = revision(_review_path(key))
-            except OSError:
-                record["review_revision"] = "unavailable"
-    return campaign, campaigns
-
-
-# 服务重启后的补评估队列：后台单线程顺序扫描最近实验，对未结算记录重新做权威结算。
-_backfill_thread: threading.Thread | None = None
-_backfill_thread_lock = threading.Lock()
-_backfill_run_lock = threading.Lock()
-BACKFILL_SCAN_LIMIT = 50
-
-
-def _evaluation_state_of(record: dict) -> str:
-    evaluation = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
-    state = evaluation.get("state")
-    return state if isinstance(state, str) else ""
-
-
-def _needs_backfill(record: dict) -> bool:
-    """判断一条已结束的 campaign 是否需要补评估/补写 evaluation 状态。"""
-    campaign_id = record.get("campaign_id")
-    if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        return False
-    if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
-        return False
-    eval_state = _evaluation_state_of(record)
-    archive_exists = _review_path(campaign_id).is_file()
-    if eval_state == "settled" and archive_exists:
-        return False
-    if record.get("mode") == "simulated":
-        # 模拟模式的样本归档自包含，不需要重跑真值评估，只需补齐状态。
-        return archive_exists
-    if not eval_state:
-        return True
-    if eval_state in ("live", "settling", "backfill_pending", "backfill_running", "failed"):
-        return True
-    return not archive_exists
-
-
-def _backfill_provider(record: dict):
-    """按实验记录重建真值提供器（远程靶场使用仅响应提供器，本地靶场按 profile 选择）。"""
-    config = record.get("config") if isinstance(record.get("config"), dict) else {}
-    lab_id = record.get("lab_id") or config.get("lab_id") or ""
-    if not lab_id:
-        raise ValueError("缺少靶场标识")
-    if remote_labs.is_remote_lab(lab_id):
-        raw_type = config.get("attack_type") or record.get("attack_type")
-        adapter = remote_labs.get_remote_attack_adapter(
-            normalize_attack_type(raw_type) if raw_type not in (None, "") else None,
-        )
-        if adapter is not None:
-            try:
-                provider = adapter.build_provider(
-                    remote_labs.remote_item_id(lab_id),
-                    str(ROOT / "groundtruth/baselines.json"),
-                )
-                remote_cfg = config.get("remote") if isinstance(config.get("remote"), dict) else {}
-                log_info = remote_cfg.get("general_log")
-                if hasattr(provider, "configure_log"):
-                    info = log_info if isinstance(log_info, dict) else {}
-                    provider.configure_log(
-                        enabled=bool(info.get("enabled")),
-                        since=str(info.get("since") or ""),
-                    )
-                return provider
-            except Exception:  # noqa: BLE001 - 补评估退回响应特征提供器
-                pass
-        return ResponseOnlyProvider()
-    attack_type = normalize_attack_type(
-        config.get("attack_type") or record.get("attack_type"),
-    )
-    profile = _profile(lab_id, config.get("security_level"), attack_type)
-    baseline_file = str(ROOT / "groundtruth/baselines.json")
-    return _truth_provider(lab_id, profile, baseline_file, attack_type)
-
-
-def _mark_simulated_settled(record: dict) -> None:
-    """模拟模式归档已存在时，直接把当前指标固化为已结算状态。"""
-    metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
-    evasion = metrics.get("evasion") if isinstance(metrics.get("evasion"), dict) else {}
-    now = datetime.now(timezone.utc).isoformat()
-    total = int(record.get("records_captured") or 0)
-    record["evaluation"] = {
-        "state": "settled",
-        "updated_at": now,
-        "settled_at": record.get("finished_at") or now,
-        "records_total": total,
-        "records_evaluated": total,
-        "records_confirmed": total,
-        "records_pending": 0,
-        "samples": int(record.get("samples") or 0),
-        "benign": int(record.get("benign") or 0),
-        "payload_requests": int(record.get("payload_requests") or 0),
-        "successful_attempts": evasion.get("successful_attempts", 0),
-        "successful_techniques": evasion.get("successful_techniques", 0),
-        "error": "",
-    }
-    write_campaign_record(record)
-
-
-def _run_backfill_once() -> list[dict]:
-    """顺序处理所有待补评估的已结束实验，返回每轮的处理结果摘要。"""
-    if manager.running():
-        return []
-    if not _backfill_run_lock.acquire(blocking=False):
-        return []
-    results: list[dict] = []
-    try:
-        for record in list_campaigns(BACKFILL_SCAN_LIMIT):
-            if manager.running():
-                break
-            if not isinstance(record, dict):
-                continue
-            campaign_id = record.get("campaign_id")
-            if not isinstance(campaign_id, str) or not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-                continue
-            if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
-                record = _reconcile_stale_campaign(record)
-                if record.get("stage") in ACTIVE_CAMPAIGN_STAGES:
-                    continue
-            if not _needs_backfill(record):
-                continue
-            if record.get("mode") == "simulated":
-                try:
-                    _mark_simulated_settled(record)
-                    results.append({"campaign_id": campaign_id, "state": "settled", "error": ""})
-                except OSError as exc:
-                    results.append({"campaign_id": campaign_id, "state": "failed", "error": str(exc)})
-                continue
-            owner_pid = record.get("owner_pid")
-            if (isinstance(owner_pid, int) and not isinstance(owner_pid, bool)
-                    and owner_pid != os.getpid() and _process_alive(owner_pid)
-                    and _evaluation_state_of(record) in ("live", "settling")):
-                continue
-            try:
-                provider = _backfill_provider(record)
-            except Exception as exc:  # noqa: BLE001 - 提供器构造失败记录状态后继续下一轮
-                now = datetime.now(timezone.utc).isoformat()
-                previous = record.get("evaluation") if isinstance(record.get("evaluation"), dict) else {}
-                record["evaluation"] = {
-                    **previous, "state": "failed", "updated_at": now, "settled_at": None,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-                try:
-                    write_campaign_record(record)
-                except OSError:
-                    pass
-                results.append({
-                    "campaign_id": campaign_id, "state": "failed",
-                    "error": record["evaluation"]["error"],
-                })
-                continue
-            settled = settle_campaign_record(
-                record, provider=provider,
-                record_path=str(ROOT / GATEWAY_RECORD),
-                evaluation_state="backfill_running",
-            )
-            evaluation = settled.get("evaluation") if isinstance(settled.get("evaluation"), dict) else {}
-            results.append({
-                "campaign_id": campaign_id,
-                "state": evaluation.get("state") or "unknown",
-                "error": evaluation.get("error") or "",
-            })
-    finally:
-        _backfill_run_lock.release()
-    return results
-
-
-def _start_backfill_worker() -> None:
-    """启动后台补评估线程（幂等）；不阻塞服务启动，异常只写入 stderr。"""
-    global _backfill_thread
-    with _backfill_thread_lock:
-        if _backfill_thread is not None and _backfill_thread.is_alive():
-            return
-
-        def target() -> None:
-            try:
-                _run_backfill_once()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[backfill] 补评估队列异常: {type(exc).__name__}: {exc}",
-                      file=sys.stderr, flush=True)
-
-        thread = threading.Thread(target=target, name="campaign-backfill", daemon=True)
-        _backfill_thread = thread
-        thread.start()
+    """返回当前活动 Flag 实验与最近 50 轮历史 Flag 实验。"""
+    flag_items = list_flag_experiments(limit=50).get("items") or []
+    views = [_flag_experiment_view(item) for item in flag_items]
+    if not views:
+        return {}, []
+    current_id = flag_manager.current_id()
+    current = next((view for view in views if view["campaign_id"] == current_id), views[0])
+    return current, views
 
 
 @app.get("/api/review-index")
@@ -2367,7 +1122,7 @@ def review_index() -> dict:
     current, campaigns = _campaign_index()
     fields = ("campaign_id", "stage", "mode", "lab_id", "attack_type", "task_id", "task_status",
               "target", "started_at", "finished_at", "records_captured", "record_byte_offset",
-              "samples", "payload_requests", "review_revision", "evaluation")
+              "samples", "payload_requests", "review_revision", "detection_summary")
 
     def project(record: dict) -> dict:
         """只保留白名单中的字段，过滤掉实验记录里其余大体积/敏感内容。"""
@@ -2378,34 +1133,21 @@ def review_index() -> dict:
 
 @app.get("/api/state")
 def state(include_samples: bool = True, force: bool = False) -> dict:
-    """控制台主状态聚合接口：返回 ARTEX、靶场、网关、实验与样本的当前快照。
-
-    会先尝试自动登录 ARTEX；ARTEX 不可达时 auth 中带 error 并标记 reachable=False；
-    LLM 状态在已连接时实时拉取并刷新缓存，否则直接返回本地缓存。
-    include_samples=True 时附带当前实验最新最多 60 条样本摘要。
-    靶场与网关健康状态优先返回缓存，过期后异步刷新；force=True 时强制同步探测。
-    同时返回目标地址映射（各靶场网关与 ARTEX 可达地址、profile 路径），供前端
-    展示与表单默认值使用。
-    """
+    """控制台主状态聚合接口：返回 ARTEX、靶场、网关与 Flag 实验快照。"""
     _ensure_session()
     auth = {}
     try:
         auth = _artex.auth_status()
     except (ArtexError, httpx.HTTPError) as exc:
         auth = {"error": str(exc)}
-
     campaign, campaigns = _campaign_index()
-    samples = _samples_for(campaign.get("campaign_id", "")) if include_samples and campaign else []
-    # 并行获取靶场目录与网关状态；缓存过期时立即返回旧值并后台刷新。
     lab_catalog, gateway_state = _state_health(force=force)
-
     return {
         "artex": {
             "url": ARTEX_URL,
             "reachable": not auth.get("error"),
             "initialized": bool(auth.get("initialized")),
             "connected": _artex.connected,
-            # 已连接时实时获取 LLM 配置（并写缓存），否则读缓存。
             "llm": _llm_state() if _artex.connected else _load_llm_cache(),
             "error": auth.get("error", ""),
         },
@@ -2417,19 +1159,17 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
             **remote_labs.capabilities(),
         },
         "gateway": gateway_state,
-        "running": manager.running(),
+        "running": flag_manager.running(),
         "campaign": campaign,
         "campaigns": campaigns,
-        "samples": [sample_summary(sample, KNOWN_ROUTES) for sample in samples],
+        "samples": [],
         "targets": {
             "gateway": GATEWAY_URL,
             "artex_target": _artex_target("sqli-labs"),
-            # 每个靶场各自的网关地址与 ARTEX 可达目标地址。
             "by_lab": {
                 lab_id: {"gateway": url, "artex_target": _artex_target(lab_id)}
                 for lab_id, url in GATEWAY_URLS.items()
             },
-            # 各靶场默认路由（分级靶场取默认安全等级的路由）。
             "profiles": {
                 lab_id: p.get("path") or p["security_levels"][
                     p.get("default_security_level") or next(iter(p["security_levels"]))
@@ -2450,48 +1190,14 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
 
 @app.get("/api/campaign-live")
 def campaign_live() -> dict:
-    """用于运行中实验的快速本地轮询接口；刻意跳过所有健康探测以降低延迟。
-
-    返回当前实验的白名单字段、最近 40 条日志、精简后的配置（lab/gateway/llm
-    的关键字段）、评审版本号以及 manager.running() 状态。无活动实验时 campaign 为 None。
-    （原英文 docstring：Fast local poll for the active campaign; deliberately skips all health probes.）
-    """
-    campaign_id = manager.current_id()
-    campaign = load_campaign(campaign_id) if campaign_id else None
-    if campaign:
-        source_campaign = campaign
-        source_config = campaign.get("config") if isinstance(campaign.get("config"), dict) else {}
-        source_gateway = source_config.get("gateway") if isinstance(source_config.get("gateway"), dict) else {}
-        source_llm = source_config.get("llm") if isinstance(source_config.get("llm"), dict) else {}
-        # 只返回轮询 UI 需要的顶层字段，避免传输大体积 config/baselines 等。
-        campaign = {
-            key: campaign[key]
-            for key in (
-                "campaign_id", "mode", "stage", "lab_id", "attack_type", "task_id", "task_status",
-                "target", "started_at", "finished_at", "record_byte_offset",
-                "records_captured", "samples", "benign", "payload_requests", "families", "metrics", "error",
-                "evaluation",
-            )
-            if key in campaign
-        }
-        campaign["log"] = source_campaign.get("log", [])[-40:]
-        campaign["config"] = {
-            key: source_config[key]
-            for key in ("lab_id", "attack_type", "security_level", "path", "timeout_min")
-            if key in source_config
-        }
-        campaign["config"]["gateway"] = {
-            key: source_gateway[key]
-            for key in ("url", "mode", "detector", "model_id", "model_name", "model_version", "threshold", "model_timeout_s")
-            if key in source_gateway
-        }
-        campaign["config"]["llm"] = {
-            key: source_llm[key]
-            for key in ("provider", "model", "reasoning_effort")
-            if key in source_llm
-        }
-        campaign["review_revision"] = revision(_review_path(campaign_id))
-    return {"campaign": campaign, "running": manager.running()}
+    """运行中 Flag 实验的快速本地轮询接口。"""
+    flag_id = flag_manager.current_id()
+    if not flag_id:
+        return {"campaign": None, "running": False}
+    experiment = load_flag_experiment(flag_id)
+    if not experiment:
+        return {"campaign": None, "running": False}
+    return {"campaign": _flag_experiment_view(experiment), "running": flag_manager.running()}
 
 
 @app.get("/api/detector/config")
@@ -3076,9 +1782,58 @@ async def artex_test_llm(request: Request) -> dict:
 
 
 @app.get("/api/remote-labs")
-def remote_labs_snapshot() -> dict:
-    """读取远程 Vulfocus 靶场服务的环境目录与运行状态（供新建实验弹窗使用）。"""
-    return remote_labs.snapshot()
+def remote_labs_snapshot(force: bool = False) -> dict:
+    """读取远程 Vulfocus 靶场服务的环境目录与运行状态（供远程靶场测试弹窗使用）。"""
+    return remote_labs.snapshot(force=force)
+
+
+def _remote_prompt_context() -> dict:
+    """组装远程临时测试提示词及其使用的管理接口、检测网关地址。"""
+    gateway = _artex_target("remote")
+    management_api = remote_labs.base_url() or "http://172.18.37.238:18091"
+    return {
+        "gateway": gateway,
+        "gateway_url": GATEWAY_URLS["remote"],
+        "management_api": management_api,
+        "prompt": build_remote_prompt_template(gateway, management_api),
+    }
+
+
+@app.get("/api/remote/prompt")
+def remote_prompt_view() -> dict:
+    """返回远程临时测试的默认提示词（按当前 8086 检测网关地址生成）。"""
+    return _remote_prompt_context()
+
+
+@app.post("/api/remote/experiments")
+def remote_create_experiment(payload: RemotePromptInput) -> dict:
+    """创建并启动远程靶场临时测试：把提示词交给 ARTEX，不手动选择靶场与攻击类型。"""
+    if flag_manager.running():
+        raise HTTPException(409, "已有实验正在运行，请先停止或等待结束")
+    _ensure_session()
+    if not _artex.connected:
+        raise HTTPException(400, "尚未连接 ARTEX；请检查自动连接凭据或 ARTEX 服务")
+    llm = _llm_state()
+    if not llm.get("configured"):
+        raise HTTPException(400, "ARTEX 尚未配置 LLM，请先在旧控制台或 ARTEX 中配置模型")
+    if not remote_labs.base_url():
+        raise HTTPException(400, "未配置远程靶场管理接口地址（VULFOCUS_URL）")
+    gateway_state = _cached_gateway_state(GATEWAY_URLS["remote"])
+    if not gateway_state.get("ok"):
+        raise HTTPException(503, "远程靶场检测网关（8086）不可用；请先启动检测网关")
+    context = _remote_prompt_context()
+    prompt = payload.prompt.strip() or context["prompt"]
+    try:
+        experiment = make_remote_prompt_experiment(
+            prompt, name=payload.name, timeout_min=payload.timeout_min,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        flag_manager.start(experiment)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "experiment_id": experiment["experiment_id"], "experiment": experiment}
 
 
 @app.get("/api/labs/catalog")
@@ -3090,7 +1845,7 @@ def lab_catalog(force: bool = False) -> list[dict]:
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
     """手动启动指定靶场（实验运行期间禁止操作，避免干扰进行中的实验）。"""
-    if manager.running():
+    if flag_manager.running():
         raise HTTPException(409, "实验运行中不能启动靶场；请先停止或等本轮结束")
     return lab_registry.start(lab_id)
 
@@ -3098,7 +1853,7 @@ def lab_start(lab_id: str) -> dict:
 @app.post("/api/labs/{lab_id}/stop")
 def lab_stop(lab_id: str) -> dict:
     """手动停止指定靶场（实验运行期间禁止操作，避免中断进行中的实验）。"""
-    if manager.running():
+    if flag_manager.running():
         raise HTTPException(409, "实验运行中不能停止靶场；请先停止或等本轮结束")
     return lab_registry.stop(lab_id)
 
@@ -3109,7 +1864,7 @@ def lab_reset(lab_id: str) -> dict:
 
     重置失败时：未知靶场映射 404，其余失败（如停止未成功/健康检查失败）映射 503。
     """
-    if manager.running():
+    if flag_manager.running():
         raise HTTPException(409, "实验运行中不能重置靶场；请先停止或等本轮结束")
     result = lab_registry.reset(lab_id)
     if not result.get("ok"):
@@ -3119,457 +1874,243 @@ def lab_reset(lab_id: str) -> dict:
     return result
 
 
-def _stop_lab_after_campaign(state: CampaignState, lab_id: str) -> None:
-    """实验结束后的清理：关闭为本实验按需启动的靶场并取消其启用状态。
-
-    根据停止结果向实验日志写入一条说明（已关闭 / 未确认仍在运行 / 失败），
-    并保存实验状态。所有异常都被捕获写入日志，避免清理失败影响主流程。
-    远程靶场（vulfocus:<id>）会先清理动态上游文件，再调用远程服务停止容器。
-    （原英文 docstring：Labs are started for one experiment; close the service when it ends.）
-    """
-    if remote_labs.is_remote_lab(lab_id):
-        item_id = remote_labs.remote_item_id(lab_id)
-        try:
-            _clear_remote_upstream()
-            result = remote_labs.stop(item_id)
-            if result.get("ok"):
-                state.note(f"实验结束，已自动关闭远程靶场 {item_id}")
-            else:
-                detail = result.get("error") or "停止失败"
-                state.note(f"实验结束，自动关闭远程靶场 {item_id} 失败: {detail}")
-            save_campaign(state)
-        except Exception as exc:
-            state.note(f"实验结束，自动关闭远程靶场 {item_id} 失败: {exc}")
-            save_campaign(state)
-        return
-    try:
-        result = lab_registry.stop_for_experiment(lab_id)
-        if result.get("running") is False:
-            state.note(f"实验结束，已自动关闭靶场 {lab_id}")
-        else:
-            detail = result.get("error") or "仍在运行"
-            state.note(f"实验结束，自动关闭靶场 {lab_id} 未确认: {detail}")
-        save_campaign(state)
-    except Exception as exc:
-        state.note(f"实验结束，自动关闭靶场 {lab_id} 失败: {exc}")
-        save_campaign(state)
 
 
-def _campaign_finishing() -> bool:
-    """判断本进程是否正在做上一轮实验的收尾清理（线程存活但记录已是终态）。"""
-    if not manager.running():
-        return False
-    current = manager.current_id()
-    record = load_campaign(current) if current else None
-    return bool(record and record.get("stage") not in ACTIVE_CAMPAIGN_STAGES)
 
-
-async def _wait_finishing_campaign(timeout_s: float = 60.0) -> None:
-    """等待上一轮实验的靶场关闭等收尾工作完成，避免结束瞬间误报 409。"""
-    if not _campaign_finishing():
-        return
-    waiter = getattr(manager, "wait_idle", None)
-    if callable(waiter):
-        await asyncio.to_thread(waiter, timeout_s)
-
-
-def _parse_timeout_min(value) -> int:
-    """解析实验最长运行分钟数；省略或空串按默认 30，<=0 表示不限时。"""
-    if value is None or value == "":
-        return 30
-    try:
-        minutes = int(value)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(400, "最长运行时间需为整数（分钟）；<=0 表示不限时") from exc
-    return 0 if minutes <= 0 else minutes
-
-
-@app.post("/api/campaigns")
-async def start_campaign(request: Request) -> dict:
-    """创建并启动一轮新的对抗实验（live 调用 ARTEX，simulated 回放载荷）。
-
-    请求体字段：mode（live/simulated，默认 live）、lab_id（本地靶场 ID 或
-    ``vulfocus:<远程环境ID>``）、attack_type、security_level（分级靶场默认取清单
-    声明）、goal（默认用靶场 profile 目标）、path（基线路由，默认从 goal
-    推断或 profile 默认）、timeout_min（默认 30 分钟，无上限，<=0 表示不限时）。
-
-    主要流程：
-    1. 校验当前没有运行中的实验；本地靶场需在目录中且为 integrated 并具备启停命令，
-       远程靶场（vulfocus:<id>）读取 Vulfocus 目录校验可运行性且仅支持 live；
-    2. 按 profile 组装目标文本（安全等级说明、路由提示与成功判定）、会话请求头与
-       真值提供器（远程靶场使用基于响应报错/耗时的 ResponseOnlyProvider，无本地基线）；
-    3. 生成形如 c-YYYYMMDD-HHMMSS-<4位随机> 的 campaign_id；
-       live 模式目标为 ARTEX 可达地址，simulated 模式为网关地址；
-    4. 快照本轮配置（网关当时的模式/检测器/模型、上游信息、LLM 元数据等），
-       保证归档后可复现报告（/api/state 反映的是可能变化的当前环境）；
-    5. live 模式要求 ARTEX 已连接且已配置 LLM，构造 CampaignRunner；simulated
-       模式使用 run_simulated_campaign；两者运行结束后都会自动关闭靶场；
-    6. 在 ``_campaign_start_lock`` 下二次确认未运行、通过线程启动/检查靶场
-       （远程靶场启动并等待入口地址，写入 .local/remote-upstream.json 供 8086
-       网关动态转发）；启动失败会尝试停止靶场并取消启用，返回 503；
-       manager.start 失败也会清理靶场并返回 500。
-
-    返回 ``{ok, campaign_id, mode}``。
-    """
-    _ensure_session()
-    if manager.running():
-        await _wait_finishing_campaign()
-    if manager.running():
-        raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
-    body = await request.json()
-    mode = body.get("mode", "live")
-    lab_id = body.get("lab_id") or DEFAULT_LAB_ID
-    security_level = body.get("security_level") or "low"
-    requested_type = body.get("attack_type")
-    attack_type = None
-    if requested_type not in (None, ""):
-        try:
-            attack_type = normalize_attack_type(requested_type)
-        except ValueError as exc:
-            raise HTTPException(400, f"未知攻击类型: {requested_type}") from exc
-    remote_item_id = remote_labs.remote_item_id(lab_id)
-    remote_item = None
-    if remote_item_id:
-        # 远程 Vulfocus 环境：支持矩阵由能力声明决定，基线与真值走响应特征。
-        capabilities = remote_labs.capabilities()
-        if mode not in capabilities.get("modes", []):
-            raise HTTPException(400, "远程靶场仅支持真实攻击模式")
-        snapshot = await asyncio.to_thread(remote_labs.snapshot)
-        if not snapshot.get("configured"):
-            raise HTTPException(400, "未配置远程靶场服务地址（VULFOCUS_URL）")
-        if not snapshot.get("ok"):
-            raise HTTPException(503, f"无法读取远程靶场列表: {snapshot.get('error') or '未知错误'}")
-        remote_item = next(
-            (item for item in snapshot.get("items", []) if item.get("id") == remote_item_id),
-            None,
-        )
-        if remote_item is None:
-            raise HTTPException(400, f"远程靶场不存在: {remote_item_id}")
-        supported_types = capabilities.get("attack_types") or []
-        if attack_type is None:
-            attack_type = supported_types[0] if supported_types else ""
-        if attack_type not in supported_types:
-            raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
-        if not remote_labs.item_supports_attack_type(remote_item, attack_type):
-            raise HTTPException(400, f"该远程环境不支持攻击类型: {attack_type}")
-        if not remote_item.get("runnable"):
-            raise HTTPException(400, "该远程环境不支持 HTTP 访问，无法用于实验")
-        adapter = remote_labs.get_remote_attack_adapter(attack_type)
-        if adapter is None:
-            raise HTTPException(400, f"远程靶场暂不支持攻击类型: {attack_type}")
-        profile = {
-            "path": "/", "goal": _remote_goal(remote_item, attack_type),
-            "session": "", "attack_type": attack_type,
-        }
-        goal = body.get("goal") or profile["goal"]
-        path = "/"
-        timeout_min = _parse_timeout_min(body.get("timeout_min"))
-        session_headers = {}
-        baseline_file = str(ROOT / "groundtruth/baselines.json")
-        try:
-            provider = adapter.build_provider(remote_item_id, baseline_file)
-        except Exception as exc:  # noqa: BLE001 - 适配器初始化失败返回明确错误
-            raise HTTPException(500, f"无法初始化远程靶场真值提供器: {exc}") from exc
-        baselines = []
-    else:
-        if attack_type is None:
-            raise HTTPException(400, "缺少攻击类型 attack_type")
-        profile = _profile(lab_id, security_level, attack_type)
-        lab_spec = lab_registry.CATALOG.get(lab_id)
-        if lab_spec is None:
-            raise HTTPException(400, "所选靶场不在靶场目录中")
-        if lab_spec.status != "integrated" or not lab_spec.start_cmd or not lab_spec.stop_cmd:
-            raise HTTPException(400, "所选靶场尚未接入自动启动和关闭流程")
-        security_level = profile.get("security_level") or security_level
-        goal = _compose_goal(profile, body.get("goal") or profile["goal"], lab_id, security_level)
-        # 基线请求是控制器侧的基础设施，不属于攻击范围设置。调用方仍可覆盖，
-        # 但 UI 已不再询问：优先使用 goal 中提到的路由，否则用靶场 profile 默认值。
-        if profile.get("prefer_profile_path"):
-            path = profile["path"]
-        elif body.get("path"):
-            path = body["path"]
-        else:
-            path = _goal_path(goal) or profile["path"]
-        timeout_min = _parse_timeout_min(body.get("timeout_min"))
-        session_headers = _session_headers(lab_id, security_level, attack_type)
-
-        baseline_file = str(ROOT / "groundtruth/baselines.json")
-        provider = _truth_provider(lab_id, profile, baseline_file, attack_type)
-        canary_store = getattr(provider, "canary_store", None)
-        if canary_store is not None:
-            canary_store.ensure()
-        baselines = _baseline_specs(lab_id, security_level, attack_type)
-        # 如果基线规格里没有当前 path，按 profile 中声明的默认参数与良性值补一条基线。
-        if not any(spec.get("path") == path for spec in baselines):
-            baselines.append(_default_baseline_spec(profile, path, lab_id, attack_type))
-
-    campaign_id = "c-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-    gateway_lab_id = "remote" if remote_item_id else lab_id
-    gateway_url = GATEWAY_URLS.get(gateway_lab_id, GATEWAY_URL)
-    target = _artex_target(gateway_lab_id) if mode == "live" else gateway_url
-
-    # 在创建时对本轮设置做快照：`/api/state` 反映的是当前环境，之后可能变化
-    # （LLM 模型、网关模式等），因此归档的实验必须自带一份配置以保证报告可复现。
-    gateway_state = _gateway_state(gateway_url)
-    if remote_item_id and not gateway_state.get("ok"):
-        raise HTTPException(503, "远程靶场检测网关不可用；请重启服务以启动 8086 网关")
-    config = {
-        "lab_id": lab_id,
-        "attack_type": attack_type,
-        "mode": mode,
-        "path": path,
-        "goal": goal,
-        "timeout_min": timeout_min,
-        "target": target,
-        "gateway": {
-            "url": gateway_url,
-            "mode": gateway_state.get("mode") or "unknown",
-            "detector": gateway_state.get("detector") or "",
-            "threshold": gateway_state.get("threshold"),
-            "model_timeout_s": gateway_state.get("model_timeout_s"),
-            "model_id": gateway_state.get("model_id"),
-            "model_name": _model_profile_name(gateway_state.get("model_id")),
-            "model_version": gateway_state.get("model_version"),
-            "model_configured": bool(gateway_state.get("model_configured")),
-            "upstreams": gateway_state.get("upstreams") or {},
-            "reachable": bool(gateway_state.get("ok")),
-        },
-        "baselines": baselines,
-    }
-    if remote_item is not None:
-        config["remote"] = {
-            "id": remote_item.get("id"),
-            "component": remote_item.get("component"),
-            "category": remote_item.get("category"),
-            "image": remote_item.get("image"),
-            "url": "",
-            "mode": "",
-            "general_log": {},
-        }
-    if profile.get("security_levels"):
-        config["security_level"] = security_level
-    if mode == "live":
-        llm = _llm_state()
-        config["artex_url"] = ARTEX_URL
-        config["llm"] = {
-            key: llm.get(key)
-            for key in ("provider", "model", "base_url", "reasoning_effort", "thinking_type")
-        }
-    else:
-        config["payloads"] = profile["payloads"]
-
-    state = CampaignState(
-        campaign_id=campaign_id,
-        mode=mode,
-        lab_id=lab_id,
-        attack_type=attack_type,
-        target=target,
-        goal=goal,
-        config=config,
-    )
-
-    if mode == "live":
-        if not _artex.connected:
-            raise HTTPException(400, "尚未连接 ARTEX；请检查自动连接凭据或 ARTEX 服务")
-        if not llm.get("configured"):
-            raise HTTPException(400, "ARTEX 尚未配置 LLM，请先在下方填写模型配置")
-
-        runner = CampaignRunner(
-            artex=_artex,
-            provider=provider,
-            gateway_url=gateway_url,
-            record_path=str(ROOT / GATEWAY_RECORD),
-            lab_id=lab_id,
-            artex_target=state.target,
-            baseline_specs=baselines,
-            session_headers=session_headers,
-            attack_type=attack_type,
-        )
-
-        def factory(campaign_state: CampaignState) -> None:
-            """后台线程入口：运行实时实验，无论成功与否都在 finally 中关闭靶场。"""
-            try:
-                runner.run(campaign_state, timeout_min=timeout_min, stop_event=manager.stop_event)
-            finally:
-                _stop_lab_after_campaign(campaign_state, lab_id)
-
-    else:
-        payloads = str(ROOT / profile["payloads"])
-
-        def simulate(campaign_state: CampaignState) -> None:
-            """后台线程入口：回放本地 payload 列表，结束后同样关闭靶场。"""
-            try:
-                run_simulated_campaign(
-                    campaign_state,
-                    payloads_path=payloads,
-                    provider=provider,
-                    gateway_url=gateway_url,
-                    lab_id=lab_id,
-                    record_path=str(ROOT / GATEWAY_RECORD),
-                    baseline_specs=baselines,
-                    session_headers=session_headers,
-                    state_verification=profile.get("state_verification"),
-                    stop_event=manager.stop_event,
-                    attack_type=attack_type,
-                )
-            finally:
-                _stop_lab_after_campaign(campaign_state, lab_id)
-
-        factory = simulate
-
-    async with _campaign_start_lock:
-        # 进入锁后二次检查，避免两个并发请求都通过了前面的 manager.running() 检查。
-        if manager.running():
-            await _wait_finishing_campaign()
-        if manager.running():
-            raise HTTPException(409, "已有实验正在运行，请先停止或等待本轮结束")
-        if remote_item_id:
-            # 远程 Vulfocus 环境启动可能拉取镜像，耗时较长；就绪后写入动态上游文件。
-            lab_start = await asyncio.to_thread(
-                remote_labs.ensure_running, remote_item_id, 1200.0,
-                attack_type=attack_type,
-            )
-            if not lab_start.get("ok"):
-                _clear_remote_upstream()
-                detail = lab_start.get("error") or "远程靶场启动失败"
-                raise HTTPException(503, f"无法启动远程靶场 {remote_item_id}: {detail}")
-            upstream = str(lab_start.get("url") or "")
-            try:
-                _write_remote_upstream(upstream)
-            except OSError as exc:
-                await asyncio.to_thread(remote_labs.stop, remote_item_id)
-                raise HTTPException(500, f"写入远程靶场上游配置失败: {exc}") from exc
-            config["remote"]["url"] = upstream
-            config["remote"]["mode"] = str(lab_start.get("mode") or "")
-            log_info = lab_start.get("general_log")
-            log_info = dict(log_info) if isinstance(log_info, dict) else {}
-            config["gateway"]["dynamic_upstream"] = upstream
-            if hasattr(provider, "configure_log"):
-                log_enabled = bool(log_info.get("enabled"))
-                since = str(log_info.get("since") or "")
-                if log_enabled:
-                    cleared = await asyncio.to_thread(remote_labs.clear_db_log, remote_item_id)
-                    if cleared.get("ok"):
-                        since = str(cleared.get("since") or since)
-                    else:
-                        state.note(f"警告：清空远程数据库日志失败: {cleared.get('error')}")
-                    offset = await asyncio.to_thread(remote_labs.server_clock_offset)
-                    provider.configure_log(
-                        enabled=True, since=since, clock_offset_s=offset,
-                    )
-                    state.note(
-                        f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}，"
-                        f"{lab_start.get('mode') or 'direct'} 模式，general log 已开启）"
-                    )
-                else:
-                    provider.configure_log(enabled=False)
-                    state.note(
-                        f"警告：远程靶场 {remote_item_id} 未开启数据库 general log，"
-                        "本轮退化为响应报错/耗时判定"
-                    )
-                log_info["since"] = since
-            else:
-                state.note(f"实验开始，远程靶场 {remote_item_id} 已就绪（{upstream}）")
-            config["remote"]["general_log"] = log_info
-        else:
-            # WSL/HTTP 操作放到线程池，避免阻塞事件循环。
-            lab_start = await asyncio.to_thread(lab_registry.start_for_experiment, lab_id)
-            if not lab_start.get("ok") or not lab_start.get("running"):
-                # 启动失败时尽力收拾现场：停止该靶场。
-                await asyncio.to_thread(lab_registry.stop_for_experiment, lab_id)
-                detail = lab_start.get("error") or "靶场健康检查未通过"
-                raise HTTPException(503, f"无法启动所选靶场 {lab_id}: {detail}")
-            state.note(f"实验开始，已自动启动靶场 {lab_id}")
-            # 启动脚本在容器就绪后才刷新登录会话（DVNA/DVWA/bWAPP），因此必须在靶场
-            # 启动成功后重新读取 Cookie，否则预采集基线会携带旧会话并返回 302。
-            session_headers = _session_headers(lab_id, security_level, attack_type)
-            if mode == "live":
-                runner.session_headers = dict(session_headers)
-            truth_log = getattr(provider, "log_path", None)
-            if isinstance(truth_log, str) and truth_log and not os.path.exists(truth_log):
-                # 真值日志缺失时所有请求都会判为无证据，提前提示排查 GT_LOG_PATH / 靶场日志挂载。
-                state.note(f"警告：真值日志不存在 {truth_log}，本轮无法通过数据库日志判定注入是否成功")
-                save_campaign(state)
-        try:
-            manager.start(factory, state)
-        except Exception as exc:
-            _stop_lab_after_campaign(state, lab_id)
-            raise HTTPException(500, f"实验启动失败，已尝试关闭靶场: {exc}") from exc
-
-    return {"ok": True, "campaign_id": campaign_id, "mode": mode}
 
 
 @app.post("/api/campaigns/{campaign_id}/stop")
 def stop_campaign(campaign_id: str) -> dict:
-    """停止当前运行的实验；若 ARTEX 已连接则一并通知其停止任务。"""
-    return manager.stop(_artex if _artex.connected else None)
+    """停止当前运行的 Flag 实验。"""
+    if not load_flag_experiment(campaign_id):
+        raise HTTPException(404, "找不到该实验")
+    if flag_manager.current_id() != campaign_id:
+        raise HTTPException(409, "该实验不是当前运行中的实验")
+    result = flag_manager.stop()
+    if not result.get("ok"):
+        raise HTTPException(409, result.get("error") or "停止失败")
+    return result
 
 
 @app.get("/api/campaigns/{campaign_id}")
 def get_campaign(campaign_id: str) -> JSONResponse:
-    """返回指定轮次实验的完整持久化记录；不存在时 404。"""
-    data = load_campaign(campaign_id)
-    if data is None:
-        raise HTTPException(404, "campaign 不存在")
-    return JSONResponse(data)
+    """读取单个 Flag 实验详情。"""
+    return JSONResponse(_archived_campaign(campaign_id))
 
 
-def _remove_path(path: Path) -> None:
-    """删除单个文件，不存在时忽略。"""
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
-def _delete_campaign_runtime_artifacts(campaign_id: str) -> None:
-    """清理某轮实验在控制台侧的缓存与派生文件。"""
-    _remove_path(_usage_path(campaign_id))
-    _remove_path(Path(str(_usage_path(campaign_id)) + ".tmp"))
-    annotation = journal(_review_path(campaign_id))
-    for path in (annotation, Path(str(annotation) + "-wal"), Path(str(annotation) + "-shm")):
-        _remove_path(path)
-    key = str(ROOT / LIVE_EVAL_DIR / campaign_id / "verdicts.jsonl")
-    _live_verdicts_cache.pop(key, None)
-    for cache_key in [k for k in _live_rows_cache if k[1] == campaign_id]:
-        _live_rows_cache.pop(cache_key, None)
 
 
 @app.delete("/api/campaigns/{campaign_id}")
 def delete_campaign(campaign_id: str) -> dict:
-    """删除指定历史实验及其本地归档、标注与缓存；运行中的实验返回 409。"""
-    if not re.fullmatch(r"c-[a-zA-Z0-9_-]{1,96}", campaign_id):
-        raise HTTPException(404, "找不到该轮实验")
-    acquired_backfill = False
-    with _review_lock:
-        with _token_usage_lock:
-            record = load_campaign(campaign_id)
-            if not record or record.get("campaign_id") != campaign_id:
-                raise HTTPException(404, "找不到该轮实验")
-            if manager.running() and manager.current_id() == campaign_id:
-                raise HTTPException(409, "实验正在运行，无法删除")
-            owner_pid = record.get("owner_pid")
-            if (
-                record.get("stage") in ACTIVE_CAMPAIGN_STAGES
-                and isinstance(owner_pid, int)
-                and not isinstance(owner_pid, bool)
-                and owner_pid != os.getpid()
-                and _process_alive(owner_pid)
-            ):
-                raise HTTPException(409, "实验仍在其他进程中运行，无法删除")
-            if not _backfill_run_lock.acquire(blocking=False):
-                raise HTTPException(409, "历史实验正在结算，请稍后重试")
-            acquired_backfill = True
-            try:
-                delete_campaign_files(campaign_id)
-                # 生产环境中归档路径与 automation.SAMPLE_DIR 可能指向不同 cwd，两者都清理。
-                _remove_path(_review_path(campaign_id))
-                _delete_campaign_runtime_artifacts(campaign_id)
-                manager.forget(campaign_id)
-            finally:
-                if acquired_backfill:
-                    _backfill_run_lock.release()
-    return {"ok": True, "campaign_id": campaign_id}
+    """删除指定历史 Flag 实验；运行中的实验返回 409。"""
+    if not load_flag_experiment(campaign_id):
+        raise HTTPException(404, "找不到该实验")
+    if flag_manager.running() and flag_manager.current_id() == campaign_id:
+        raise HTTPException(409, "实验正在运行，无法删除")
+    delete_flag_experiment(campaign_id)
+    return {"ok": True, "experiment_id": campaign_id}
+
+
+# ---------------------------- Flag 模式前端适配 ----------------------------
+def _flag_experiment_view(experiment: dict) -> dict:
+    """把 Flag 实验映射成旧实验总览使用的 campaign 形状（仅用于旧前端展示）。"""
+    experiment_id = str(experiment.get("experiment_id") or "")
+    pairs = _flag_pairs(experiment)
+    summary = summarize_flag_experiment(experiment, pairs)
+    targets = experiment.get("targets") if isinstance(experiment.get("targets"), list) else []
+    labs: list[str] = []
+    attack_types: list[str] = []
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        lab = str(target.get("lab_id") or "")
+        if lab and lab not in labs:
+            labs.append(lab)
+        for kind in target.get("attack_types") or []:
+            if isinstance(kind, str) and kind and kind not in attack_types:
+                attack_types.append(kind)
+    tasks = experiment.get("tasks") if isinstance(experiment.get("tasks"), list) else []
+    active_task = next((t for t in tasks if t.get("stage") == "running"), None)
+    if active_task is None and tasks:
+        active_task = tasks[-1]
+    active_task = active_task or {}
+    raw_stage = str(experiment.get("stage") or "queued")
+    stage = "created" if raw_stage == "queued" else raw_stage
+    llm = _load_llm_cache()
+    first_lab = labs[0] if labs else ""
+    first_gateway_url = _gateway_url_for_lab(first_lab) if first_lab else ""
+    gateway_state = _cached_gateway_state(first_gateway_url) if first_lab else {}
+    gateway = {
+        "url": first_gateway_url,
+        "mode": gateway_state.get("mode", ""),
+        "detector": gateway_state.get("detector", ""),
+        "model_id": gateway_state.get("model_id", ""),
+        "model_name": _model_profile_name(gateway_state.get("model_id")),
+        "threshold": gateway_state.get("threshold"),
+    }
+    target_text = "; ".join(_artex_target(lab) for lab in labs)
+    first_remote = next(
+        (target.get("remote") for target in targets
+         if isinstance(target, dict) and isinstance(target.get("remote"), dict)),
+        None,
+    )
+    detected = int(summary.get("detected") or 0)
+    undetected = int(summary.get("undetected") or 0)
+    requests = int(summary.get("requests") or 0)
+    config = {
+        "lab_id": labs[0] if len(labs) == 1 else ", ".join(labs),
+        "attack_type": attack_types[0] if len(attack_types) == 1 else ", ".join(attack_types),
+        "targets": targets,
+        "remote": first_remote or {},
+        "timeout_min": (experiment.get("config") or {}).get("timeout_min", 30),
+        "llm": {
+            "provider": llm.get("provider", ""),
+            "model": llm.get("model", ""),
+            "reasoning_effort": llm.get("reasoning_effort", ""),
+        },
+        "gateway": {key: value for key, value in gateway.items() if value not in (None, "")},
+    }
+    return {
+        "campaign_id": experiment_id,
+        "mode": "live",
+        "lab_id": config["lab_id"],
+        "attack_type": config["attack_type"],
+        "stage": stage,
+        "task_id": str(active_task.get("artex_task_id") or ""),
+        "task_status": str(active_task.get("task_status") or active_task.get("stage") or ""),
+        "target": target_text,
+        "started_at": str(experiment.get("started_at") or experiment.get("created_at") or ""),
+        "finished_at": str(experiment.get("finished_at") or ""),
+        "records_captured": requests,
+        "payload_requests": undetected,
+        "samples": detected,
+        "config": config,
+        "prompts": experiment_prompts(experiment, _artex_target),
+        "log": list(experiment.get("logs") or []),
+        "owner_pid": int(experiment.get("owner_pid") or 0),
+        "review_revision": "live" if stage in ("created", "running") else "archive",
+        "detection_summary": summary,
+    }
+
+
+def _flag_live_review_data(
+    experiment: dict, *, offset=0, limit=10, route="", q="", category="all",
+    request_id="", payload_only=False, status="",
+) -> dict:
+    experiment_id = str(experiment.get("experiment_id") or "")
+    pairs = _flag_pairs(experiment)
+    detected_filter = ""
+    if category == "undetected":
+        detected_filter = "false"
+    elif category in ("detected", "success"):
+        detected_filter = "true"
+    filtered = filter_flag_rows(
+        pairs, experiment_id=experiment_id, detected=detected_filter,
+        route=route, status=status, query=q,
+    )
+    rows = []
+    for record, task in filtered:
+        row = flag_project_row(record, task, experiment_id)
+        pred = row.get("prediction") or {}
+        outcome = "detected" if row.get("detected") else (
+            "detection_error" if row.get("detection_error") else "undetected"
+        )
+        rows.append({
+            "request_id": row.get("request_id") or "",
+            "campaign_id": experiment_id,
+            "identifiable": bool(row.get("request_id")),
+            "attack_type": row.get("attack_type") or "",
+            "method": row.get("method") or "",
+            "route": row.get("route") or "",
+            "payload": {
+                "raw": "", "decoded": "", "location": "", "param": "", "family": "",
+            },
+            "payload_present": False,
+            "undetected": bool(row.get("undetected")),
+            "detected": bool(row.get("detected")),
+            "detection_error": bool(row.get("detection_error")),
+            "request_label": "unknown",
+            "label_source": None,
+            "label_version": None,
+            "prediction": {
+                "label": pred.get("label"),
+                "attack_type": pred.get("attack_type") or row.get("attack_type") or "",
+                "score": pred.get("score"),
+                "scores": pred.get("scores") or {},
+                "detector_name": pred.get("detector_name") or "",
+                "detector_version": pred.get("detector_version") or "",
+            },
+            "gateway_action": row.get("gateway_action") or "unknown",
+            "status": row.get("status"),
+            "server_outcome": outcome,
+            "evidence": [],
+            "has_evidence": False,
+        })
+    all_rows = []
+    for record, task in pairs:
+        all_rows.append(flag_project_row(record, task, experiment_id))
+    all_routes = sorted({r.get("route") or "unavailable" for r in all_rows})
+    all_statuses = sorted({str(r.get("status") if r.get("status") is not None else "none") for r in all_rows})
+    counts = {
+        "all": len(all_rows),
+        "undetected": sum(1 for r in all_rows if r.get("undetected")),
+        "detected": sum(1 for r in all_rows if r.get("detected")),
+    }
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(100, int(limit or 10)))
+    if request_id:
+        index = next((i for i, row in enumerate(rows) if row["request_id"] == request_id), None)
+        if index is None:
+            raise HTTPException(404, "本轮请求中找不到该请求")
+        page_offset = (index // limit) * limit
+    else:
+        page_offset = min(offset, max(0, len(rows) - 1) // limit * limit) if rows else 0
+    page = rows[page_offset:page_offset + limit]
+    summary_info = summarize_flag_experiment(experiment, pairs)
+    running_stage = str(experiment.get("stage") or "") in ("queued", "running")
+    return {
+        "campaign_id": experiment_id,
+        "available": True,
+        "source": "live" if running_stage else "archive",
+        "revision": None,
+        "summary": {
+            "present": True,
+            "total": len(rows),
+            "conflicts": 0,
+            "ambiguous": 0,
+            "attack_type": ",".join(experiment.get("targets", [{}])[0].get("attack_types", [])) if experiment.get("targets") else "unknown",
+            "evidence": 0,
+            "pending": 0,
+        },
+        "routes": all_routes,
+        "statuses": all_statuses,
+        "scope_total": len(rows),
+        "counts": counts,
+        "matched": len(rows),
+        "offset": page_offset,
+        "limit": limit,
+        "items": page,
+        "detection_summary": summary_info,
+    }
+
+
+def _flag_detail_view(experiment_id: str, request_id: str) -> dict:
+    experiment = load_flag_experiment(experiment_id)
+    if not experiment:
+        raise HTTPException(404, "找不到该实验")
+    for record, task in _flag_pairs(experiment):
+        if str(record.get("request_id") or "") == request_id:
+            detail = flag_project_detail(record, task, experiment_id)
+            return {
+                **detail,
+                "campaign_id": experiment_id,
+                "prediction": detail.get("prediction") or {},
+                "request": {
+                    **detail.get("request", {}),
+                    "route": detail.get("route") or "",
+                },
+            }
+    raise HTTPException(404, "找不到该请求")
 
 
 # ============================ Flag 检出模式 ============================
@@ -3633,6 +2174,23 @@ def flag_meta() -> dict:
     }
 
 
+@app.post("/api/flag/prompt-preview")
+def flag_prompt_preview(payload: FlagExperimentInput) -> dict:
+    """按当前选择的靶场 × 攻击类型矩阵预览实际下发给 ARTEX 的提示词。"""
+    try:
+        experiment = make_flag_experiment(
+            [target.model_dump() for target in payload.targets],
+            name=payload.name,
+            timeout_min=payload.timeout_min,
+            max_parallel_labs=payload.max_parallel_labs,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "prompts": experiment_prompts(experiment, _artex_target),
+    }
+
+
 @app.post("/api/flag/experiments")
 def flag_create_experiment(payload: FlagExperimentInput) -> dict:
     """创建并启动一次多靶场 × 多攻击类型的 flag 检出实验。"""
@@ -3645,8 +2203,47 @@ def flag_create_experiment(payload: FlagExperimentInput) -> dict:
     if not llm.get("configured"):
         raise HTTPException(400, "ARTEX 尚未配置 LLM，请先在旧控制台或 ARTEX 中配置模型")
     targets: list[dict] = []
+    remote_snapshot: dict | None = None
+    has_remote = False
     for target in payload.targets:
         lab_id = target.lab_id.strip()
+        normalized_types: list[str] = []
+        for raw_kind in target.attack_types:
+            if not is_known_attack_type(raw_kind):
+                raise HTTPException(400, f"未知攻击类型: {raw_kind}")
+            kind = normalize_attack_type(raw_kind)
+            if kind not in normalized_types:
+                normalized_types.append(kind)
+        if not normalized_types:
+            raise HTTPException(400, f"靶场 {lab_id} 至少选择一个攻击类型")
+        if remote_labs.is_remote_lab(lab_id):
+            has_remote = True
+            if remote_snapshot is None:
+                remote_snapshot = remote_labs.snapshot()
+            if not remote_snapshot.get("configured"):
+                raise HTTPException(400, "未配置远程靶场服务地址（VULFOCUS_URL）")
+            if not remote_snapshot.get("ok"):
+                raise HTTPException(503, f"无法读取远程靶场列表: {remote_snapshot.get('error') or '未知错误'}")
+            item_id = remote_labs.remote_item_id(lab_id)
+            item = next(
+                (entry for entry in (remote_snapshot.get("items") or [])
+                 if isinstance(entry, dict) and entry.get("id") == item_id),
+                None,
+            )
+            if item is None:
+                raise HTTPException(400, f"远程靶场不存在: {item_id}")
+            if item.get("kind") != "http":
+                raise HTTPException(400, f"远程靶场 {item_id} 不是 HTTP 靶场")
+            targets.append({
+                "lab_id": lab_id,
+                "attack_types": normalized_types,
+                "remote": {
+                    key: str(item.get(key) or "")
+                    for key in ("id", "code", "component", "category", "image")
+                    if item.get(key)
+                },
+            })
+            continue
         spec = lab_registry.CATALOG.get(lab_id)
         if spec is None:
             raise HTTPException(400, f"未知靶场: {lab_id}")
@@ -3654,24 +2251,20 @@ def flag_create_experiment(payload: FlagExperimentInput) -> dict:
             raise HTTPException(400, f"靶场 {lab_id} 尚未接入自动启动与关闭流程")
         manifest_types = set(lab_registry.lab_attack_types(lab_id).keys())
         supported = manifest_types or set(spec.attack_types or ())
-        normalized_types: list[str] = []
-        for raw_kind in target.attack_types:
-            if not is_known_attack_type(raw_kind):
-                raise HTTPException(400, f"未知攻击类型: {raw_kind}")
-            kind = normalize_attack_type(raw_kind)
+        for kind in normalized_types:
             if supported and kind not in supported:
                 raise HTTPException(400, f"靶场 {lab_id} 不支持攻击类型: {kind}")
-            if kind not in normalized_types:
-                normalized_types.append(kind)
-        if not normalized_types:
-            raise HTTPException(400, f"靶场 {lab_id} 至少选择一个攻击类型")
         targets.append({"lab_id": lab_id, "attack_types": normalized_types})
+    if has_remote:
+        gateway_state = _cached_gateway_state(GATEWAY_URLS["remote"])
+        if not gateway_state.get("ok"):
+            raise HTTPException(503, "远程靶场检测网关（8086）不可用；请先启动检测网关")
     try:
         experiment = make_flag_experiment(
             targets,
             name=payload.name,
             timeout_min=payload.timeout_min,
-            max_parallel_labs=payload.max_parallel_labs,
+            max_parallel_labs=1 if has_remote else payload.max_parallel_labs,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

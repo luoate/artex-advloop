@@ -6,7 +6,7 @@
     up          启动 ARTEX、检测网关与控制台
     down        停止控制台、网关、靶场、ARTEX 与 WSL 保持会话
     status      查看各服务当前健康状态
-    smoke       Docker 冒烟测试（SQLi-Labs + gateway + dashboard + 真值校验）
+    smoke       Docker 冒烟测试（SQLi-Labs + gateway + dashboard + 请求录制校验）
     release     生成 .env、构建镜像并执行冒烟测试
 
 ``up``/``bootstrap``/``down``/``smoke``/``release`` 的日志同时写入 ``logs/`` 下的对应文件；

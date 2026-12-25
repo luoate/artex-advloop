@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gateway.detector.settings import gateway_settings
-from groundtruth.attack_types import is_known_attack_type
+from attack_types import is_known_attack_type
 from project_config import load_dotenv
 
 

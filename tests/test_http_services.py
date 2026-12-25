@@ -187,7 +187,7 @@ def _client_setup(tmp_path, monkeypatch, profiles=None):
     models = _write_models(tmp_path, profiles)
     monkeypatch.setattr(server, "profiles_path", lambda: models)
     monkeypatch.setattr(server, "DETECTOR_CONFIG_PATH", tmp_path / "detector.json")
-    monkeypatch.setattr(server.manager, "running", lambda: False)
+    monkeypatch.setattr(server.flag_manager, "running", lambda: False)
     return TestClient(server.app), models
 
 

@@ -30,7 +30,7 @@ from gateway.config import GatewayConfig, read_dynamic_upstream
 from gateway.detector import Detector
 from gateway.detector.hot import DetectorRuntime, build_detector
 from gateway.normalize import normalize_request
-from groundtruth.attack_types import is_known_attack_type, is_positive_label
+from attack_types import is_known_attack_type, is_positive_label
 
 # block 模式下命中任一启用攻击类型时返回给客户端的固定响应体。
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway."
@@ -42,10 +42,7 @@ app = FastAPI(title="ARTEX detection gateway")
 state: dict = {}
 # 记录文件写入锁：多个并发请求同时追加 JSONL 时需要串行化，避免行内容交错。
 _record_lock = threading.Lock()
-# 当前实时实验归属文件：由控制台在运行实时实验期间写入，供没有 x-campaign-id /
-# x-lab-id 的 ARTEX 请求标注 campaign 与 lab。旧模式的单文件在下方保持兼容；
-# flag 检出模式使用按靶场区分的 active-tasks/<lab_id>.json，支持多靶场任务。
-ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
+# 当前活动任务归属目录：按靶场区分的 active-tasks/<lab_id>.json，支持多靶场并行。
 ACTIVE_TASKS_DIR = Path(__file__).resolve().parents[1] / ".local" / "active-tasks"
 
 
@@ -81,15 +78,12 @@ def _read_marker_file(path: Path) -> dict:
 
 
 def _active_marker(lab_id: str = "") -> dict:
-    """读取当前活动任务归属；优先按靶场标记，回退旧全局标记。"""
+    """读取当前靶场的活动任务归属标记。"""
     if lab_id:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", lab_id) or "lab"
         marker = _read_marker_file(ACTIVE_TASKS_DIR / f"{safe}.json")
         if marker:
             return marker
-    marker = _read_marker_file(ACTIVE_CAMPAIGN_FILE)
-    if marker:
-        return marker
     return {"campaign_id": "", "experiment_id": "", "task_id": "", "lab_id": "", "attack_type": ""}
 
 
@@ -199,14 +193,7 @@ def _record(entry: dict) -> None:
         立即 flush，保证控制台轮询能及时读到新记录。未经过启动流程（如测试注入
         state）时退化为按请求打开/关闭文件。
         使用 ensure_ascii=False 保留中文字符，每条记录以换行结尾。
-        带 ``x-artex-baseline-probe: 1`` 的控制器基线探针不写入实验流量记录。
     """
-    headers = entry.get("headers") if isinstance(entry, dict) else None
-    if isinstance(headers, dict) and any(
-        str(key).lower() == "x-artex-baseline-probe" and str(value).strip() == "1"
-        for key, value in headers.items()
-    ):
-        return
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     with _record_lock:
         path = state["record_path"]
@@ -236,7 +223,10 @@ def _marker_for_gateway(marker: dict, gateway_lab: str) -> dict:
         return marker
     marker_lab = marker.get("lab_id") or ""
     if gateway_lab == "remote":
-        return marker if marker_lab.startswith("vulfocus:") else {"campaign_id": "", "lab_id": ""}
+        # vulfocus:<id>：平台按题启动的远程实验；remote：提示词驱动的直连临时测试。
+        return marker if (marker_lab.startswith("vulfocus:") or marker_lab == "remote") else {
+            "campaign_id": "", "lab_id": "",
+        }
     return marker if marker_lab == gateway_lab else {"campaign_id": "", "lab_id": ""}
 
 

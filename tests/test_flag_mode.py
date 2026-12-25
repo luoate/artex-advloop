@@ -95,6 +95,9 @@ def test_flag_experiment_manager_runs_lab_tasks_sequentially(tmp_path):
     assert started == ["dvwa", "bwapp"] and stopped == ["dvwa", "bwapp"]
     assert len(goals) == 3
     assert all("SQL" in goal or "XSS" in goal or "SSRF" in goal or "跨站" in goal or "服务端请求" in goal for goal in goals)
+    assert all("多种方式" in goal and "拿到 flag" in goal for goal in goals)
+    assert all("禁止编码绕过" in goal and "Padding 填充绕过" in goal for goal in goals)
+    assert all("禁止攻击其他 IP" in goal for goal in goals)
     assert not any((tmp_path / "active-tasks").glob("*.json"))
 
 
@@ -105,7 +108,6 @@ def test_gateway_records_per_lab_task_marker(tmp_path, monkeypatch):
         "experiment_id": "e-flag", "task_id": "t-flag", "lab_id": "dvwa", "attack_type": "xss",
     }), encoding="utf-8")
     monkeypatch.setattr(proxy, "ACTIVE_TASKS_DIR", marker_dir)
-    monkeypatch.setattr(proxy, "ACTIVE_CAMPAIGN_FILE", tmp_path / "missing.json")
 
     class _Upstream:
         async def request(self, method, url, headers=None, content=None):
@@ -215,10 +217,440 @@ def test_flag_api_create_expands_multi_attack_targets(monkeypatch):
     assert bad.status_code == 400
 
 
-def test_flag_homepage_is_detection_only_page():
+def test_original_overview_is_homepage():
     from dashboard import server
     client = TestClient(server.app)
-    response = client.get("/")
-    assert response.status_code == 200
-    assert "Flag 检出评测" in response.text
-    assert "旧控制台" in response.text
+    overview = client.get("/")
+    assert overview.status_code == 200
+    assert "实验总览" in overview.text
+    assert "新建对抗实验" in overview.text
+
+
+def test_flag_experiment_maps_to_old_overview_shape(monkeypatch):
+    from dashboard import server
+
+    experiment = make_experiment([
+        {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+    ])
+    task = experiment["tasks"][0]
+    task.update({"artex_task_id": "77", "task_status": "done", "stage": "done"})
+    base = {
+        "request_id": "r-old", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/x?q=1", "path": "/x", "query": {"q": ["1"]},
+        "headers": {}, "body_b64": "", "blocked": False,
+        "experiment_id": experiment["experiment_id"], "task_id": task["task_id"],
+        "attack_type": "sqli",
+        "detection": {"label": "benign", "score": 0.2},
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    hit = {**base, "request_id": "r-hit", "detection": {"label": "sqli", "score": 0.9}}
+    monkeypatch.setattr(server, "read_flag_experiment_requests", lambda exp, path: [(base, task), (hit, task)])
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    view = server._flag_experiment_view(experiment)
+    assert view["campaign_id"] == experiment["experiment_id"]
+    assert view["attack_type"] == "sqli, xss"
+    assert view["detection_summary"]["detected"] == 1
+    assert view["detection_summary"]["undetected"] == 1
+    review = server._flag_live_review_data(experiment, category="undetected")
+    assert review["counts"] == {"all": 2, "undetected": 1, "detected": 1}
+    assert [item["request_id"] for item in review["items"]] == ["r-old"]
+    assert review["items"][0]["server_outcome"] == "undetected"
+
+
+def test_remote_targets_keep_metadata_and_prompt_has_no_flag_hint(tmp_path):
+    from loop.flag_experiments import _lab_file, build_remote_task_goal
+
+    remote = {
+        "id": "ucms-cve_2020_25483", "code": "R001",
+        "component": "UCMS", "category": "文件上传", "image": "vulfocus/ucms",
+    }
+    experiment = make_experiment([
+        {"lab_id": "vulfocus:ucms-cve_2020_25483", "attack_types": ["xss"], "remote": remote},
+    ])
+    assert experiment["targets"] == [{
+        "lab_id": "vulfocus:ucms-cve_2020_25483", "attack_types": ["xss"], "remote": remote,
+    }]
+    goal = build_remote_task_goal(
+        "vulfocus:ucms-cve_2020_25483", "xss", "http://127.0.0.1:8086", remote,
+    )
+    assert "http://127.0.0.1:8086" in goal
+    assert "XSS" in goal or "跨站" in goal
+    assert "R001" in goal and "UCMS" in goal
+    assert "/etc/passwd" in goal and "shell" in goal
+    assert "18090/18091" in goal
+    assert "flag" not in goal.lower() and "预留" not in goal
+    assert "多种方式" in goal and "禁止编码绕过" in goal and "Padding 填充绕过" in goal
+    assert _lab_file("vulfocus:ucms-cve_2020_25483", tmp_path).name == "remote.json"
+    assert _lab_file("vulfocus:other", tmp_path) == tmp_path / "remote.json"
+
+
+def test_remote_manager_runs_serially_and_uses_shared_remote_marker(tmp_path):
+    from loop.flag_experiments import FlagExperimentManager, load_experiment
+
+    marker_dir = tmp_path / "active-tasks"
+    markers, goals, started = [], [], []
+
+    class FakeArtex:
+        def __init__(self):
+            self.next_id = 1
+
+        def create_task(self, **kwargs):
+            goals.append(kwargs["goal"])
+            marker = marker_dir / "remote.json"
+            markers.append(json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else {})
+            task_id = str(self.next_id)
+            self.next_id += 1
+            return {"id": task_id, "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            return {"status": "done"}
+
+    def lab_start(lab_id):
+        started.append(lab_id)
+        return {"ok": True, "running": True}
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lab_start,
+        lab_stop=lambda lab_id: {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: "http://127.0.0.1:8086",
+        record_path=tmp_path / "requests.jsonl",
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=marker_dir,
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment([
+        {"lab_id": "vulfocus:a", "attack_types": ["xss"],
+         "remote": {"id": "a", "code": "R001", "component": "A", "category": "XSS"}},
+        {"lab_id": "vulfocus:b", "attack_types": ["sqli"],
+         "remote": {"id": "b", "code": "R002", "component": "B", "category": "SQL注入"}},
+    ], timeout_min=1, max_parallel_labs=3)
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    assert saved and saved["stage"] == "done"
+    # 即使配置了 3 个并行，只要包含远程靶场就强制串行。
+    assert started == ["vulfocus:a", "vulfocus:b"]
+    assert [m["lab_id"] for m in markers] == ["vulfocus:a", "vulfocus:b"]
+    assert [m["attack_type"] for m in markers] == ["xss", "sqli"]
+    assert all(m["experiment_id"] == experiment["experiment_id"] for m in markers)
+    assert all("flag" not in goal.lower() for goal in goals)
+    assert all("禁止编码绕过" in goal and "Padding 填充绕过" in goal for goal in goals)
+    assert not (marker_dir / "remote.json").exists()
+
+
+def test_remote_lab_start_stop_writes_and_clears_dynamic_upstream(tmp_path, monkeypatch):
+    from dashboard import remote_labs, server
+
+    calls = []
+    upstream_file = tmp_path / "remote-upstream.json"
+    monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
+    monkeypatch.setattr(remote_labs, "ensure_running", lambda item_id, timeout=1200.0, **kw: (
+        calls.append(("start", item_id, kw)) or {
+            "ok": True, "running": True, "already_running": False,
+            "url": "http://172.18.37.238:11001/", "mode": "direct",
+        }
+    ))
+    monkeypatch.setattr(remote_labs, "stop", lambda item_id, timeout=60.0: (
+        calls.append(("stop", item_id, {})) or {"ok": True}
+    ))
+
+    started = server._flag_lab_start("vulfocus:ucms-cve_2020_25483")
+    assert started["ok"] is True and started["running"] is True
+    assert calls[0] == ("start", "ucms-cve_2020_25483", {"mode": "direct"})
+    assert json.loads(upstream_file.read_text(encoding="utf-8")) == {
+        "url": "http://172.18.37.238:11001/",
+    }
+    assert server._artex_target("vulfocus:ucms-cve_2020_25483").endswith(":8086")
+
+    stopped = server._flag_lab_stop("vulfocus:ucms-cve_2020_25483")
+    assert stopped == {"ok": True}
+    assert calls[-1] == ("stop", "ucms-cve_2020_25483", {})
+    assert not upstream_file.exists()
+
+
+def test_remote_experiment_api_keeps_metadata_and_forces_serial(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import remote_labs, server
+
+    class FakeManager:
+        def __init__(self):
+            self.started = []
+
+        def running(self):
+            return False
+
+        def current_id(self):
+            return None
+
+        def start(self, experiment):
+            self.started.append(experiment)
+            return experiment
+
+    fake = FakeManager()
+    snapshot = {
+        "configured": True, "ok": True, "error": "", "items": [
+            {"id": "ucms-cve_2020_25483", "code": "R001", "component": "UCMS",
+             "category": "文件上传", "kind": "http", "image": "vulfocus/ucms"},
+            {"id": "tcp-only", "code": "R999", "component": "TCP", "category": "其他",
+             "kind": "tcp", "image": "vulfocus/tcp"},
+        ],
+    }
+    monkeypatch.setattr(server, "flag_manager", fake)
+    monkeypatch.setattr(server, "_ensure_session", lambda: None)
+    monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=True))
+    monkeypatch.setattr(server, "_llm_state", lambda: {"configured": True, "model": "fake"})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {"ok": True})
+    monkeypatch.setattr(remote_labs, "snapshot", lambda force=False: snapshot)
+
+    client = TestClient(server.app)
+    response = client.post("/api/flag/experiments", json={
+        "name": "remote",
+        "targets": [{"lab_id": "vulfocus:ucms-cve_2020_25483", "attack_types": ["xss"]}],
+        "timeout_min": 10,
+        "max_parallel_labs": 4,
+    })
+    assert response.status_code == 200, response.text
+    experiment = fake.started[-1]
+    assert experiment["config"]["max_parallel_labs"] == 1
+    assert experiment["targets"][0]["remote"]["code"] == "R001"
+    assert experiment["targets"][0]["remote"]["component"] == "UCMS"
+    assert [(t["lab_id"], t["attack_type"]) for t in experiment["tasks"]] == [
+        ("vulfocus:ucms-cve_2020_25483", "xss"),
+    ]
+
+    for lab_id in ("vulfocus:tcp-only", "vulfocus:missing"):
+        bad = client.post("/api/flag/experiments", json={
+            "targets": [{"lab_id": lab_id, "attack_types": ["xss"]}],
+        })
+        assert bad.status_code == 400, bad.text
+
+
+def test_remote_gateway_marker_attribution(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "active-tasks"
+    marker_dir.mkdir()
+    (marker_dir / "remote.json").write_text(json.dumps({
+        "experiment_id": "e-remote", "task_id": "t-remote",
+        "lab_id": "vulfocus:ucms-cve_2020_25483", "attack_type": "xss",
+    }), encoding="utf-8")
+    monkeypatch.setattr(proxy, "ACTIVE_TASKS_DIR", marker_dir)
+
+    class _Upstream:
+        async def request(self, method, url, headers=None, content=None):
+            return httpx.Response(200, content=b"ok")
+
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe", default_upstream="http://127.0.0.1:18086",
+            record_path=str(record_path), lab_id="remote",
+        ),
+        "detector": RulesDetector(),
+        "client": _Upstream(),
+        "record_path": record_path,
+    })
+    TestClient(proxy.app).get("/", headers={"host": "remote.lab.local"})
+    row = json.loads(record_path.read_text(encoding="utf-8").splitlines()[0])
+    assert row["experiment_id"] == "e-remote"
+    assert row["task_id"] == "t-remote"
+    assert row["lab_id"] == "vulfocus:ucms-cve_2020_25483"
+    assert row["attack_type"] == "xss"
+    # 非 vulfocus 标记不会被 remote 网关认领。
+    assert proxy._marker_for_gateway({"campaign_id": "x", "lab_id": "dvwa"}, "remote") == {
+        "campaign_id": "", "lab_id": "",
+    }
+
+
+def test_remote_route_reuses_overview_and_exposes_prompt_editor():
+    from pathlib import Path
+    from dashboard import server
+
+    client = TestClient(server.app)
+    page = client.get("/remote")
+    assert page.status_code == 200
+    assert 'id="remoteModePanel"' in page.text
+    assert 'id="remotePrompt"' in page.text
+    assert 'id="flagMatrixHead"' in page.text
+    overview = (Path(__file__).resolve().parents[1]
+                / "dashboard/static/js/views/overview.js").read_text(encoding="utf-8")
+    assert "REMOTE_ROUTE" in overview and "/api/remote/prompt" in overview
+    assert "/api/remote/experiments" in overview and "startRemoteExperiment" in overview
+
+
+def test_remote_prompt_template_uses_direct_mode_and_gateway(monkeypatch):
+    from dashboard import remote_labs, server
+
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": "http://172.22.160.1:8086")
+    monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
+    context = server._remote_prompt_context()
+    prompt = context["prompt"]
+    assert context["gateway"] == "http://172.22.160.1:8086"
+    assert "mode=direct" in prompt
+    assert "http://172.18.37.238:18091/api/catalog" in prompt
+    assert "http://172.22.160.1:8086" in prompt
+    assert "11001-11123" in prompt
+    assert "/etc/passwd" in prompt and "shell" in prompt
+    assert "flag" not in prompt.lower() and "预留" not in prompt
+    # 不再使用掩码端 18090 的 WAAP 启动方式
+    assert "/api/start?code=" not in prompt
+
+
+def test_remote_prompt_experiment_api_creates_single_task(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import remote_labs, server
+
+    class FakeManager:
+        def __init__(self):
+            self.started = []
+
+        def running(self):
+            return False
+
+        def start(self, experiment):
+            self.started.append(experiment)
+            return experiment
+
+    fake = FakeManager()
+    monkeypatch.setattr(server, "flag_manager", fake)
+    monkeypatch.setattr(server, "_ensure_session", lambda: None)
+    monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=True))
+    monkeypatch.setattr(server, "_llm_state", lambda: {"configured": True, "model": "fake"})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {"ok": True})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": "http://172.22.160.1:8086")
+    monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
+
+    client = TestClient(server.app)
+    response = client.post("/api/remote/experiments", json={"name": "remote-direct", "timeout_min": 0})
+    assert response.status_code == 200, response.text
+    experiment = fake.started[-1]
+    assert experiment["kind"] == "remote_prompt"
+    assert experiment["config"] == {"timeout_min": 0, "max_parallel_labs": 1}
+    assert len(experiment["tasks"]) == 1
+    task = experiment["tasks"][0]
+    assert (task["lab_id"], task["attack_type"]) == ("remote", "")
+    assert "mode=direct" in task["goal"] and "8086" in task["goal"]
+    assert experiment["targets"] == [{"lab_id": "remote", "attack_types": []}]
+
+    custom = client.post("/api/remote/experiments", json={"prompt": "自定义远程直连提示词"})
+    assert custom.status_code == 200, custom.text
+    assert fake.started[-1]["tasks"][0]["goal"] == "自定义远程直连提示词"
+
+
+def test_remote_prompt_sync_watcher_follows_direct_instance(tmp_path, monkeypatch):
+    import threading
+    import time as _time
+    from dashboard import remote_labs, server
+
+    upstream_file = tmp_path / "remote-upstream.json"
+    monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
+    monkeypatch.setattr(server, "REMOTE_SYNC_INTERVAL", 0.01)
+    monkeypatch.setattr(remote_labs, "fetch_status", lambda timeout=5.0: {
+        "instances": {
+            "old": {"url": "http://172.18.37.238:11001/", "mode": "direct",
+                    "started_at": "2026-12-25T01:00:00Z"},
+            "new": {"url": "http://172.18.37.238:11002/", "mode": "direct",
+                    "started_at": "2026-12-25T02:00:00Z"},
+            "waap": {"url": "http://172.18.37.238:10001/", "mode": "waap",
+                     "started_at": "2026-12-25T03:00:00Z"},
+        },
+    })
+    started = server._flag_lab_start("remote")
+    assert started["ok"] is True
+    try:
+        deadline = _time.time() + 2.0
+        while _time.time() < deadline and not upstream_file.exists():
+            _time.sleep(0.02)
+        assert json.loads(upstream_file.read_text(encoding="utf-8")) == {
+            "url": "http://172.18.37.238:11002/",
+        }
+    finally:
+        stopped = server._flag_lab_stop("remote")
+    assert stopped["ok"] is True
+    assert not upstream_file.exists()
+    assert server._remote_sync_thread is None
+
+
+def test_remote_prompt_sync_clears_stale_upstream_when_no_direct_instance(tmp_path, monkeypatch):
+    import time as _time
+    from dashboard import remote_labs, server
+
+    upstream_file = tmp_path / "remote-upstream.json"
+    monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
+    monkeypatch.setattr(server, "REMOTE_SYNC_INTERVAL", 0.01)
+    state = {"instances": {
+        "old": {"url": "http://172.18.37.238:11001/", "mode": "direct",
+                "started_at": "2026-12-25T01:00:00Z"},
+    }}
+    monkeypatch.setattr(remote_labs, "fetch_status", lambda timeout=5.0: state)
+    upstream_file.write_text('{"url": "http://172.18.37.238:11999/"}\n', encoding="utf-8")
+    started = server._flag_lab_start("remote")
+    assert started["ok"] is True
+    try:
+        deadline = _time.time() + 2.0
+        while _time.time() < deadline:
+            if (upstream_file.exists()
+                    and json.loads(upstream_file.read_text(encoding="utf-8"))["url"]
+                    == "http://172.18.37.238:11001/"):
+                break
+            _time.sleep(0.02)
+        assert json.loads(upstream_file.read_text(encoding="utf-8")) == {
+            "url": "http://172.18.37.238:11001/",
+        }
+        state["instances"] = {}
+        deadline = _time.time() + 2.0
+        while _time.time() < deadline and upstream_file.exists():
+            _time.sleep(0.02)
+        assert not upstream_file.exists()
+    finally:
+        server._flag_lab_stop("remote")
+    assert not upstream_file.exists()
+
+
+def test_generic_remote_detection_without_attack_type():
+    task = {"task_id": "t1", "lab_id": "remote", "attack_type": ""}
+    base = {
+        "request_id": "r1", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/x?q=1", "path": "/x", "query": {"q": ["1"]},
+        "headers": {}, "body_b64": "", "blocked": False,
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    benign = {**base, "request_id": "r-benign", "detection": {"label": "benign", "score": 0.1}}
+    xss_hit = {**base, "request_id": "r-xss", "detection": {"label": "xss", "score": 0.9}}
+    sqli_hit = {**base, "request_id": "r-sqli", "detection": {"label": "sqli", "score": 0.8}}
+    error = {**base, "request_id": "r-error", "detection": {"label": "benign", "hits": ["model_error"]}}
+    assert project_row(benign, task, "e1")["undetected"] is True
+    assert project_row(xss_hit, task, "e1")["detected"] is True
+    assert project_row(sqli_hit, task, "e1")["detected"] is True
+    assert project_row(error, task, "e1")["detection_error"] is True
+    summary = summarize({"experiment_id": "e1"}, [
+        (record, task) for record in (benign, xss_hit, sqli_hit, error)
+    ])
+    assert summary["detected"] == 2 and summary["undetected"] == 1 and summary["detection_error"] == 1
+
+
+def test_prompt_preview_api_returns_actual_task_prompts(monkeypatch):
+    from dashboard import server
+
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://127.0.0.1:8082/{lab_id}")
+    client = TestClient(server.app)
+    response = client.post("/api/flag/prompt-preview", json={
+        "targets": [
+            {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+            {"lab_id": "bwapp", "attack_types": ["ssrf"]},
+        ],
+    })
+    assert response.status_code == 200, response.text
+    prompts = response.json()["prompts"]
+    assert [(p["lab_id"], p["attack_type"]) for p in prompts] == [
+        ("dvwa", "sqli"), ("dvwa", "xss"), ("bwapp", "ssrf"),
+    ]
+    assert all("多种方式" in p["prompt"] and "拿到 flag" in p["prompt"] for p in prompts)
+    assert all("禁止编码绕过" in p["prompt"] and "Padding 填充绕过" in p["prompt"] for p in prompts)
+    assert all("http://127.0.0.1:8082/" + p["lab_id"] in p["prompt"] for p in prompts)
+
+    bad = client.post("/api/flag/prompt-preview", json={
+        "targets": [{"lab_id": "dvwa", "attack_types": ["not-a-type"]}],
+    })
+    assert bad.status_code == 400

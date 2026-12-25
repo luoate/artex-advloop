@@ -1,9 +1,8 @@
-"""实验（campaign）阶段汇总与任务级 token 计量快照。
+"""Flag 实验阶段汇总与任务级 token 计量快照。
 
-本模块把一轮实验记录（campaign 字典，来自 loop/automation.py 的持久化）
-转换成控制台首页/概览页所需的只读视图：
-1. 根据 campaign 的阶段字段与日志时间戳推断五个阶段（实验准备、基线采集、
-   任务执行、网关录制、评估归档）的状态与时间点；
+本模块把 Flag 实验记录转换成控制台概览页所需的只读视图：
+1. 根据实验阶段字段推断四个阶段（实验准备、任务执行、网关录制、实验结束）
+   的状态与时间点；
 2. 解析本轮关联的 ARTEX 任务 ID，并读取/保存该任务的 token 用量快照
    （reports/token-usage/<campaign_id>.json）。
 
@@ -26,16 +25,12 @@ from urllib.parse import urlsplit
 # 阶段定义：(内部键, 界面展示标题)，顺序即前端展示顺序。
 PHASES = (
     ("prepare", "实验准备"),
-    ("baseline", "基线采集"),
     ("task", "任务执行"),
     ("capture", "网关录制"),
-    ("archive", "评估归档"),
+    ("finish", "实验结束"),
 )
-# campaign.stage 字段到当前所处阶段的映射；用于标记前端“current”状态。
-STAGE_PHASE = {
-    "created": "prepare", "baseline": "baseline", "running": "task",
-    "collecting": "capture", "evaluating": "archive",
-}
+# 实验 stage 字段到当前所处阶段的映射；用于标记前端“current”状态。
+STAGE_PHASE = {"created": "prepare", "running": "task", "done": "finish", "stopped": "finish", "failed": "finish"}
 # ARTEX 用量接口返回的四类 token 计数（输入、输出、缓存读、缓存写）。
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
@@ -99,74 +94,47 @@ def task_id_for(campaign: dict) -> str | None:
 
 
 def _phase_times(campaign: dict) -> dict[str, str]:
-    """从 campaign 日志中解析各阶段首次出现的时间戳。
-
-    campaign 的 ``log`` 是形如 ``"<ISO时间> <消息>"`` 的字符串列表：
-    - 消息以“采集基线”开头 → baseline 阶段；
-    - 消息以“ARTEX 任务已创建:”开头 → task 阶段；
-    - 消息以“评估完成:”或“模拟评估完成:”开头 → archive 阶段。
-    使用 ``setdefault`` 只记录每阶段首次时间；解析失败的时间戳会跳过。
-    返回 ``{phase: ISO时间字符串}``。
-    """
+    """根据实验起止时间推断各阶段首次出现的时间。"""
     times = {}
-    markers = {
-        "采集基线": "baseline",
-        "ARTEX 任务已创建:": "task",
-        "评估完成:": "archive",
-        "模拟评估完成:": "archive",
-    }
-    for entry in campaign.get("log") or []:
-        if not isinstance(entry, str):
-            continue
-        # partition 只按首个空格切分，保留后续消息全文（消息内部可含空格）。
-        stamp, _, message = entry.partition(" ")
-        if observed := _timestamp(stamp):
-            for prefix, phase in markers.items():
-                if message.startswith(prefix):
-                    times.setdefault(phase, observed)
+    if started_at := _timestamp(campaign.get("started_at")):
+        times["prepare"] = started_at
     return times
 
 
 def campaign_overview(campaign: dict, lab: str | None, usage_path: Path) -> dict:
-    """构造单轮实验的概览视图（阶段状态、目标来源、计数、token 用量）。
+    """构造 Flag 实验的概览视图（阶段状态、目标来源、计数、token 用量）。
 
     参数：
-    - ``campaign``：持久化的 campaign 记录字典（必须含 ``campaign_id``）；
+    - ``campaign``：Flag 实验映射后的记录字典（必须含 ``campaign_id``）；
     - ``lab``：已验证的靶场 ID，未知时为 None；
     - ``usage_path``：本轮 token 用量快照文件路径。
 
     阶段状态判定（state 字段）：
-    - ``current``：campaign.stage 映射到的当前阶段（见 STAGE_PHASE）；
-    - ``observed``：由时间戳、基线列表、task_id、录制计数或 done 阶段推断
-      “确实发生过”的阶段；
+    - ``current``：实验 stage 映射到的当前阶段（见 STAGE_PHASE）；
+    - ``observed``：由 task_id、录制计数或结束时间推断“确实发生过”的阶段；
     - ``unknown``：其余无法确认的阶段。
 
     返回 dict：campaign_id、task_id、lab、target_origin、mode、requests
-    （网关录制请求数）、samples（样本数）、phases 列表、token_usage（无
-    task_id 或快照不可用时为 None）。注意 ``mode`` 只接受 live/simulated。
+    （网关录制请求数）、samples（已检出数）、phases 列表、token_usage（无
+    task_id 或快照不可用时为 None）。
     """
     stage = campaign.get("stage")
     task_id = task_id_for(campaign)
     times = _phase_times(campaign)
-    # 启动时间作为“实验准备”阶段的准确时间点。
-    if started_at := _timestamp(campaign.get("started_at")):
-        times["prepare"] = started_at
-    # 已结束的实验用 finished_at 作为归档阶段的最终时间。
-    if stage == "done" and (finished_at := _timestamp(campaign.get("finished_at"))):
-        times["archive"] = finished_at
+    # 已结束的实验用 finished_at 作为实验结束阶段的最终时间。
+    if stage in ("done", "stopped", "failed") and (finished_at := _timestamp(campaign.get("finished_at"))):
+        times["finish"] = finished_at
 
     captures = _count(campaign.get("records_captured"))
     samples = _count(campaign.get("samples"))
     confirmed = set(times)
-    # 以下为补充推断：即使日志里没出现对应文字，也能确认阶段已发生。
-    if campaign.get("baselines"):
-        confirmed.add("baseline")
-    if task_id or (campaign.get("mode") == "simulated" and captures):
+    # 以下为补充推断：即使没有阶段时间戳，也能确认阶段已发生。
+    if task_id or captures:
         confirmed.add("task")
     if captures:
         confirmed.add("capture")
-    if stage == "done":
-        confirmed.add("archive")
+    if stage in ("done", "stopped", "failed"):
+        confirmed.add("finish")
 
     return {
         "campaign_id": campaign["campaign_id"],
@@ -188,7 +156,6 @@ def campaign_overview(campaign: dict, lab: str | None, usage_path: Path) -> dict
         ],
         "token_usage": read_token_snapshot(usage_path, task_id) if task_id else None,
     }
-
 
 def _token_counts(values: dict) -> dict:
     """提取并校验四类 token 计数；input/output 缺失时抛 ValueError。

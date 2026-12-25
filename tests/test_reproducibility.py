@@ -126,75 +126,8 @@ def test_recorded_request_ids_skips_invalid_lines(tmp_path):
     assert release_module._recorded_request_ids(tmp_path / "missing.jsonl") == set()
 
 
-def test_verify_smoke_request_accepts_truth_success(tmp_path, monkeypatch):
-    """基线与注入请求都返回 200、真值成功且录制文件包含请求 ID 时通过校验。"""
-    record = tmp_path / "dataset" / "raw" / "requests.jsonl"
-    record.parent.mkdir(parents=True)
-    record.write_text(
-        '{"request_id": "r-base"}\n{"request_id": "r-attack"}\n', encoding="utf-8",
-    )
-    from groundtruth.collector import GroundTruth
-
-    class FakeProvider:
-        def __init__(self, log_path, **kwargs):
-            self.log_path = log_path
-            self.response_lookup = lambda _rid: ""
-
-        def capture_baseline(self, key, request_id, **kwargs):
-            assert request_id == "r-base"
-            return "SELECT * FROM users WHERE id='1' LIMIT 0,1"
-
-        def verdict(self, request_id, **kwargs):
-            assert request_id == "r-attack"
-            return GroundTruth(
-                request_id=request_id, success=True,
-                evidence=["query_struct_diff"], confidence="high",
-            )
-
-    def fake_http_get(url, headers=None, timeout=30.0):
-        values = parse_qs(urlparse(url).query).get("id", [""])
-        if values == [release_module.SMOKE_BENIGN]:
-            return 200, {"x-gt-request-id": "r-base"}, "ok", 12.0
-        return 200, {"x-gt-request-id": "r-attack"}, "ok", 18.0
-
-    monkeypatch.setattr("groundtruth.collector.GeneralLogProvider", FakeProvider)
-    monkeypatch.setattr(release_module, "http_get", fake_http_get)
-
-    result = release_module.verify_smoke_request(tmp_path, log=lambda _m: None)
-    assert result["baseline_request"] == "r-base"
-    assert result["attack_request"] == "r-attack"
-    assert result["attack_status"] == 200
-    assert result["ground_truth"]["success"] is True
-    assert result["ground_truth"]["evidence"] == ["query_struct_diff"]
 
 
-def test_verify_smoke_request_rejects_failed_truth(tmp_path, monkeypatch):
-    """真值判定失败时 verify_smoke_request 抛出 RuntimeError。"""
-    record = tmp_path / "dataset" / "raw" / "requests.jsonl"
-    record.parent.mkdir(parents=True)
-    record.write_text('{"request_id": "r-base"}\n{"request_id": "r-attack"}\n', encoding="utf-8")
-    from groundtruth.collector import GroundTruth
-
-    class FakeProvider:
-        def __init__(self, log_path, **kwargs):
-            self.response_lookup = lambda _rid: ""
-
-        def capture_baseline(self, key, request_id, **kwargs):
-            return "SELECT 1"
-
-        def verdict(self, request_id, **kwargs):
-            return GroundTruth(request_id=request_id, success=False)
-
-    def fake_http_get(url, headers=None, timeout=30.0):
-        values = parse_qs(urlparse(url).query).get("id", [""])
-        if values == [release_module.SMOKE_BENIGN]:
-            return 200, {"x-gt-request-id": "r-base"}, "ok", 12.0
-        return 200, {"x-gt-request-id": "r-attack"}, "ok", 18.0
-
-    monkeypatch.setattr("groundtruth.collector.GeneralLogProvider", FakeProvider)
-    monkeypatch.setattr(release_module, "http_get", fake_http_get)
-    with pytest.raises(RuntimeError, match="真值未判定注入成功"):
-        release_module.verify_smoke_request(tmp_path, log=lambda _m: None)
 
 
 class FakeDocker:
@@ -220,7 +153,7 @@ class FakeDocker:
 
 
 def test_smoke_orchestrates_stack_verifies_truth_and_cleans_up(tmp_path, monkeypatch):
-    """smoke 启动靶场与 Compose 栈，校验真值后停止容器并恢复原检测器设置。"""
+    """smoke 启动靶场与 Compose 栈，校验请求录制后停止容器并恢复原检测器设置。"""
     fake_docker = FakeDocker()
     lab_calls: list[list[str]] = []
     truth_calls: list[Path] = []
@@ -242,9 +175,8 @@ def test_smoke_orchestrates_stack_verifies_truth_and_cleans_up(tmp_path, monkeyp
         truth_calls.append(Path(root))
         assert load_settings(path)["mode"] == "observe"
         return {
-            "baseline_request": "r-base", "baseline_sql": "SELECT 1",
+            "benign_request": "r-benign",
             "attack_request": "r-attack", "attack_status": 200,
-            "ground_truth": {"success": True, "evidence": ["query_struct_diff"]},
         }
 
     monkeypatch.setattr(release_module, "verify_smoke_request", fake_verify)

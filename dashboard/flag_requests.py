@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from gateway.normalize import decode_body_text
-from groundtruth.attack_types import is_known_attack_type, is_positive_label
+from attack_types import is_known_attack_type, is_positive_label
 
 EXPORT_SCHEMA = 1
 
@@ -128,17 +128,22 @@ def _detection_fields(record: dict, attack_type: str) -> dict:
     detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
     label = detection.get("label")
     hits = detection.get("hits") if isinstance(detection.get("hits"), list) else []
+    # 空的 attack_type 表示远程临时测试：不限定攻击类型，任何已知攻击类别的正类标签都算检出。
+    generic = not attack_type
     prediction_error = (
         bool(detection.get("error"))
         or "model_error" in hits
         or not isinstance(label, str)
         or not label.strip()
-        or not is_known_attack_type(attack_type)
+        or (not generic and not is_known_attack_type(attack_type))
     )
     blocked = record.get("blocked") is True
-    positive = (
-        False if prediction_error else is_positive_label(label, attack_type)
-    )
+    if prediction_error:
+        positive = False
+    elif generic:
+        positive = bool(label == "attack" or is_known_attack_type(label))
+    else:
+        positive = is_positive_label(label, attack_type)
     detected = bool(blocked or positive)
     undetected = bool((not prediction_error) and not detected)
     return {

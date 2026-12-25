@@ -94,14 +94,14 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   await page.locator("#pills").waitFor();
   assert.match(await page.innerText("#pills"), /ARTEX/);
   const headers = await page.locator(".review-table thead th").allInnerTexts();
-  assert.deepEqual(headers, ["请求标识与路由", "检测判定", "网关动作", "服务端"]);
+  assert.deepEqual(headers, ["请求标识与路由", "检测判定", "网关动作", "检出结果"]);
   const historyText = await page.innerText("#historyBody");
   assert.match(historyText, /Rules v0 · block · 0\.50/);
   assert.match(historyText, /linersvc · block · 0\.50/);
   assert.doesNotMatch(historyText, /DistilBERT/);
   assert.match(historyText, /65 \/ 40/);
   const historyHeaders = await page.locator(".history thead th").allInnerTexts();
-  assert.ok(historyHeaders.includes("请求 / 含 Payload"));
+  assert.ok(historyHeaders.includes("请求 / 未检出"));
   assert.ok(!historyHeaders.includes("检测召回"));
   await page.click("#sampleLast");
   await page.locator('[data-trace-request="c-a-61"]').click();

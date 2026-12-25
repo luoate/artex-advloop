@@ -81,16 +81,12 @@ services:
       # 下发给 ARTEX 的宿主机网关地址（ARTEX 代码会自动拼 http://<host>:<port>）。
       ARTEX_TARGET: ${ADVLOOP_ARTEX_TARGET_HOST:-172.30.0.1}
       GATEWAY_RECORD: dataset/raw/requests.jsonl
-      # OAST 回调收集器监听地址（供 SSRF/XXE/命令外带回调）。
-      ARTEX_OAST_HOST: 0.0.0.0
-      ARTEX_OAST_PORT: "8099"
     volumes:
       - ./.local:/app/.local
       - ./dataset:/app/dataset
       - ./logs:/app/logs
       - ./reports:/app/reports
       - ./labs:/app/labs
-      - ./groundtruth:/app/groundtruth
       # 控制台需要写入 config/models.json（新增/编辑 HTTP 检测服务），因此以读写方式挂载。
       - ./config:/app/config
       # 供控制台重启 gateway 容器（仅挂载在 dashboard 容器中）。
@@ -98,8 +94,6 @@ services:
     ports:
       # 控制台宿主绑定地址由 CONSOLE_HOST 控制：默认仅本机，设为 0.0.0.0 允许局域网访问。
       - "${CONSOLE_HOST:-127.0.0.1}:${CONSOLE_PORT:-8090}:8090"
-      # OAST 收集器回调端口（靶场容器经 host.docker.internal:8099 或宿主 IP 访问）。
-      - "${ARTEX_OAST_PORT:-8099}:8099"
     networks:
       - advloop
     depends_on:

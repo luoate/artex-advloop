@@ -1,0 +1,55 @@
+/* 新建实验：靶场 × 攻击类型矩阵 */
+.campaign-dialog { width: min(760px, calc(100vw - 28px)); }
+.experiment-form { display: flex; flex-direction: column; gap: 14px; }
+.experiment-form .exp-form-row { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 12px; }
+.experiment-form .exp-form-row label { display: grid; gap: 5px; margin: 0; font-size: 12px; color: var(--muted, #6b7280); }
+.experiment-form .exp-form-row input { width: 100%; }
+.experiment-form .exp-matrix-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-top: 2px; }
+.experiment-form .exp-matrix-head strong { display: block; font-size: 13px; color: var(--text, #1f2937); }
+.experiment-form .exp-matrix-head span { display: block; color: var(--muted, #6b7280); font-size: 11.5px; margin-top: 2px; }
+.experiment-form .exp-matrix-actions { display: flex; gap: 6px; }
+.experiment-form .exp-matrix-actions button { padding: 4px 8px; font-size: 12px; }
+.target-matrix { display: flex; flex-direction: column; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; background: var(--panel, #fff); max-height: 300px; overflow: auto; }
+.target-matrix-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 9px 12px; border-bottom: 1px solid var(--line-soft, #eef0f3); }
+.target-matrix-row:last-child { border-bottom: 0; }
+.target-matrix-row:hover { background: var(--panel-2, #f8fafc); }
+.target-matrix-row label { display: inline-flex !important; align-items: center; gap: 5px; white-space: nowrap; cursor: pointer; margin: 0; font-size: 12.5px; }
+.target-matrix-row input[type="checkbox"] { width: auto !important; margin: 0 !important; padding: 0; flex: none; accent-color: var(--accent, #2563eb); }
+.remote-mode-panel[hidden] { display: none; }
+.experiment-form .exp-matrix-head[hidden],
+.target-matrix[hidden],
+.target-matrix-row[hidden] { display: none; }
+.target-matrix-lab { min-width: 150px; font-weight: 600; }
+.target-matrix-types { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; flex: 1; }
+.target-matrix-type { padding: 2px 6px; border-radius: 5px; }
+.target-matrix-type:has(input:not(:disabled)):hover { background: var(--accent-soft, #eff6ff); }
+.target-matrix-empty { color: var(--muted, #6b7280); padding: 12px; }
+.experiment-form .exp-matrix-summary { padding: 8px 10px; border: 1px solid var(--line-soft, #e5e7eb); border-radius: 7px; background: var(--panel-2, #f8fafc); color: var(--muted, #6b7280); font-size: 12px; }
+.experiment-form .exp-matrix-summary.is-ready { color: var(--accent-strong, #1d4ed8); border-color: var(--accent-line, #bfdbfe); background: var(--accent-soft, #eff6ff); }
+/* 临时远程测试路由（/remote） */
+.remote-route-banner { margin: 0 0 14px; padding: 9px 12px; border: 1px solid var(--accent-line, #bfdbfe); border-radius: 8px; background: var(--accent-soft, #eff6ff); color: var(--accent-strong, #1d4ed8); font-size: 12.5px; }
+.remote-mode-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line, #e5e7eb); border-radius: 10px; background: var(--panel-2, #f8fafc); }
+.remote-mode-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.remote-mode-head strong { display: block; font-size: 13px; color: var(--text, #1f2937); }
+.remote-mode-head span { display: block; margin-top: 2px; color: var(--muted, #6b7280); font-size: 11.5px; }
+.remote-mode-head button { flex: none; padding: 4px 8px; font-size: 12px; }
+.remote-mode-panel input[type="search"] { width: 100%; }
+.remote-prompt-label { display: flex; flex-direction: column; gap: 6px; margin: 0; font-size: 12px; color: var(--muted, #6b7280); }
+.remote-mode-panel textarea { width: 100%; min-height: 230px; padding: 9px 10px; border: 1px solid var(--line, #e5e7eb); border-radius: 7px; background: var(--panel, #fff); color: var(--text, #1f2937); font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
+.remote-mode-panel textarea:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 1px; }
+/* 新建实验弹窗：将下发提示词预览 */
+.prompt-preview { border: 1px solid var(--line-soft, #e5e7eb); border-radius: 7px; background: var(--panel, #fff); }
+.prompt-preview > summary, .prompt-panel > summary { padding: 8px 10px; color: var(--accent, #1b4fc4); cursor: pointer; font-size: 12px; font-weight: 600; }
+.prompt-preview-body, .prompt-list { display: grid; gap: 8px; padding: 0 10px 10px; max-height: 320px; overflow: auto; }
+.prompt-card { border: 1px solid var(--line-soft, #e5e7eb); border-radius: 6px; background: var(--panel-2, #f3f7fc); }
+.prompt-card > summary { padding: 6px 9px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text, #12233d); overflow-wrap: anywhere; }
+.prompt-card > pre { margin: 0; padding: 8px 9px; border-top: 1px solid var(--line-soft, #e5e7eb); white-space: pre-wrap; word-break: break-word; font: 11.5px/1.55 var(--mono, Consolas, monospace); color: var(--text, #12233d); }
+.prompt-empty { margin: 0; padding: 8px 10px; color: var(--muted, #5a708c); font-size: 12px; }
+/* 所选实验面板：已下发提示词 */
+.prompt-panel { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft, #dce6f2); }
+.prompt-panel > summary { padding: 0; }
+.prompt-panel .prompt-list { padding: 8px 0 0; }
+@media (max-width: 620px) {
+  .experiment-form .exp-form-row { grid-template-columns: 1fr; }
+  .target-matrix-lab { min-width: 100%; }
+}

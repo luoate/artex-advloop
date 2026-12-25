@@ -52,7 +52,7 @@ let historyKey = "";
 // 历史实验加载去重键：相同分页/数据源签名时不重复发起请求
 let historyLoadKey = "";
 // 历史实验表格中视为“仍在运行”的阶段（耗时要按当前时间实时计算）。
-const ACTIVE_HISTORY_STAGES = new Set(["created", "baseline", "running", "collecting", "evaluating"]);
+const ACTIVE_HISTORY_STAGES = new Set(["created", "running"]);
 // 历史实验当前页码（从 0 开始）
 let historyPage = 0;
 // 上次成功加载完成的历史页码；后台静默刷新期间沿用已有行，避免表格闪出加载占位。
@@ -122,8 +122,8 @@ let startingCampaign = false;
 let stoppingCampaign = false;
 // 渲染缓存签名：campaign 关键信息 KV 区域上次渲染签名
 let campaignKvSignature = "";
-// 渲染缓存签名：运行提示文案（runHint）上次渲染签名
-let runHintSignature = "";
+// 渲染缓存签名：所选实验“已下发提示词”区域上次渲染签名
+let campaignPromptsSignature = "";
 // 渲染缓存签名：运行控制区（按钮/提示/下拉框）上次渲染签名
 let runControlsSignature = "";
 // 渲染缓存签名：ARTEX 指标卡片区域上次渲染签名
@@ -163,10 +163,7 @@ function stageInfo(stage) {
   return {
     idle: ["空闲", ""],
     created: ["已创建", "warn"],
-    baseline: ["采集基线", "warn"],
     running: ["攻击中", "ok"],
-    collecting: ["收集", "warn"],
-    evaluating: ["评估", "warn"],
     done: ["完成", "ok"],
     failed: ["失败", "bad"],
     stopped: ["已停止", "warn"],
@@ -601,7 +598,7 @@ async function loadArtexPanel(campaign, state) {
     return;
   }
   // 实验处于活跃且有关联任务时刷新更频繁，否则低频刷新
-  const activeTask = Boolean(campaign.task_id && ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage));
+  const activeTask = Boolean(campaign.task_id && ACTIVE_HISTORY_STAGES.has(campaign.stage));
   const refreshInterval = activeTask ? 4500 : 15000;
   if (Date.now() - artexStatsAt < refreshInterval) {
     // 未到刷新间隔：用缓存数据渲染（可能带上次的错误提示）
@@ -681,7 +678,10 @@ function campaignAttackType(campaign) {
 
 function attackTypeLabel(campaign) {
   const id = campaignAttackType(campaign);
-  if (!id) return "—";
+  if (!id) {
+    const labId = campaign?.config?.lab_id || campaign?.lab_id || "";
+    return labId === "remote" ? "全部攻击类型（按提示词）" : "—";
+  }
   const known = (stateData().attack_types || []).find((item) => item.id === id);
   return known?.display_name || id;
 }
@@ -690,9 +690,22 @@ function campaignLabLabel(campaign) {
   const config = campaign?.config || {};
   const rawLabId = config.lab_id || campaign?.lab_id || "";
   if (!rawLabId) return "—";
-  if (rawLabId.startsWith("vulfocus:")) {
-    const remote = config.remote || {};
-    return "Vulfocus · " + (remote.component || rawLabId.slice("vulfocus:".length));
+  if (rawLabId === "remote") return "远程靶场 · 直连模式";
+  const remoteTargets = (config.targets || []).filter(
+    (target) => String(target?.lab_id || "").startsWith("vulfocus:"),
+  );
+  if (rawLabId.startsWith("vulfocus:") || remoteTargets.length) {
+    const labels = remoteTargets.map((target) => {
+      const remote = target.remote || {};
+      const name = remote.component || String(target.lab_id).slice("vulfocus:".length);
+      return (remote.code ? remote.code + " · " : "") + name;
+    });
+    if (!labels.length) {
+      const remote = config.remote || {};
+      labels.push((remote.code ? remote.code + " · " : "") + (remote.component || rawLabId.slice("vulfocus:".length)));
+    }
+    if (labels.length === 1) return "Vulfocus · " + labels[0];
+    return `Vulfocus · ${labels[0]} 等 ${labels.length} 个`;
   }
   const { labId, level } = campaignLabIdentity(campaign);
   const known = (stateData().lab_catalog || []).find((item) => item.lab_id === labId);
@@ -739,61 +752,6 @@ function detectorLabel(gateway) {
   return gateway.detector;
 }
 
-/**
- * 读取实验的真值健康度统计：uncertain 数量、占比与是否超过 2% 告警阈值。
- * 优先使用实时/结算 evaluation 字段，缺失时回退 metrics.traffic。
- * @param {object} campaign 实验记录。
- * @returns {{count: number|null, rate: number|null, warning: boolean}}
- */
-function truthHealthInfo(campaign) {
-  const evaluation = campaign?.evaluation || {};
-  const traffic = (campaign?.metrics || {}).traffic || {};
-  const pick = key => Number.isFinite(evaluation[key]) ? evaluation[key] : traffic[key];
-  const countValue = pick("uncertain");
-  const rateValue = pick("uncertain_rate");
-  const noBaselineValue = pick("no_baseline");
-  const missingAttackValue = pick("baseline_missing_attack");
-  const warning = Boolean(evaluation.uncertain_warning || traffic.uncertain_warning);
-  return {
-    count: Number.isFinite(countValue) ? countValue : null,
-    rate: Number.isFinite(rateValue) ? rateValue : null,
-    warning,
-    noBaseline: Number.isFinite(noBaselineValue) ? noBaselineValue : null,
-    baselineMissingAttack: Number.isFinite(missingAttackValue) ? missingAttackValue : null,
-  };
-}
-
-/**
- * 生成真值健康度的可见文案，用于所选实验 KV 行与历史表格状态标签。
- * @param {{count: number|null, rate: number|null, warning: boolean, noBaseline: number|null, baselineMissingAttack: number|null}} health 健康度统计。
- * @returns {string} 面向操作者的中文说明。
- */
-function truthHealthText(health) {
-  if (health.count === null) return "暂无统计";
-  const baselineSuffix = health.noBaseline !== null && health.noBaseline > 0
-    ? `；缺基线 ${count(health.noBaseline)} 条` : "";
-  if (health.count === 0 && !(health.baselineMissingAttack > 0)) {
-    return `正常（不确定 0 条${baselineSuffix}）`;
-  }
-  const rate = health.rate === null ? "" : `（${(health.rate * 100).toFixed(1)}%）`;
-  const parts = [`待确认 ${count(health.count)} 条${rate}`];
-  if (health.baselineMissingAttack > 0) {
-    parts.push(`攻击请求缺基线 ${count(health.baselineMissingAttack)} 条`);
-  }
-  if (health.rate !== null && health.rate > 0.02) parts.push("超过 2% 告警阈值");
-  return parts.join(" · ");
-}
-
-/**
- * 渲染当前实验的基础信息区：阶段标签（#stageTag）、配置 KV 列表（#campaignKv）、运行日志（#campaignLog）。
- *
- * 缓存与交互细节：
- *  - KV 区域使用签名缓存，仅当实验 id/阶段/时间/模式/靶场/LLM/网关/超时/ARTEX 任务/错误等字段变化时才重建；
- *  - 日志区域直接比较文本内容，避免无变化重赋值；若用户原本已滚动到底部（或切换了实验），
- *    更新后自动保持/滚到底部；否则保留用户当前滚动位置，不打断回看历史日志。
- * @param {object} campaign 当前实验对象。
- * @returns {void}
- */
 function renderCampaign(campaign) {
   const stage = campaign.stage || "idle";
   const [label, tone] = stageInfo(stage);
@@ -806,7 +764,7 @@ function renderCampaign(campaign) {
   const llm = config.llm || {};
   const { level: securityLevel } = campaignLabIdentity(campaign);
   // 活跃阶段集合：这些阶段下结束时间显示为“进行中”
-  const running = ["created", "baseline", "running", "collecting", "evaluating"].includes(stage);
+  const running = ACTIVE_HISTORY_STAGES.has(stage);
   // KV 渲染签名：覆盖所有会展示的字段
   const kvSignature = JSON.stringify([
     campaign.campaign_id, stage, campaign.started_at, campaign.finished_at,
@@ -815,16 +773,7 @@ function renderCampaign(campaign) {
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
     campaignAttackType(campaign),
-    (campaign.evaluation || {}).uncertain,
-    (campaign.evaluation || {}).uncertain_rate,
-    (campaign.evaluation || {}).uncertain_warning,
-    ((campaign.metrics || {}).traffic || {}).uncertain,
-    ((campaign.metrics || {}).traffic || {}).uncertain_rate,
-    ((campaign.metrics || {}).traffic || {}).uncertain_warning,
-    ((campaign.metrics || {}).traffic || {}).no_baseline,
-    ((campaign.metrics || {}).traffic || {}).baseline_missing_attack,
-    (campaign.evaluation || {}).no_baseline,
-    (campaign.evaluation || {}).baseline_missing_attack,
+    campaign.detection_summary || null,
   ]);
   if (kvSignature !== campaignKvSignature) {
     campaignKvSignature = kvSignature;
@@ -859,14 +808,40 @@ function renderCampaign(campaign) {
       if (campaign.task_id) {
         rows.push(["ARTEX 任务", campaign.task_id + (campaign.task_status ? " · " + campaign.task_status : "")]);
       }
-      // 真值健康度直接显示在所选实验面板中，不再只依赖历史表格悬浮提示。
-      rows.push(["真值健康度", truthHealthText(truthHealthInfo(campaign))]);
+      const detection = campaign.detection_summary || {};
+      if (Number.isFinite(detection.requests) || Number.isFinite(detection.detected)) {
+        const rate = Number.isFinite(detection.detection_rate)
+          ? ` / 检出率 ${(detection.detection_rate * 100).toFixed(1)}%` : "";
+        rows.push(["检出统计", `已检出 ${count(detection.detected || 0)} / 未检出 ${count(detection.undetected || 0)}${rate}`]);
+      }
       if (campaign.error) rows.push(["错误", campaign.error]);
     }
     // 所有文本均经 escapeHtml 转义后拼入 innerHTML，防止配置/错误内容注入 HTML
     $("campaignKv").innerHTML = rows.length
       ? rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(String(value))}</dd>`).join("")
       : `<dt>状态</dt><dd>暂无 campaign</dd>`;
+  }
+
+  // 已下发提示词：按任务展示实际提交给 ARTEX 的 goal，供核对约束与目标是否生效
+  const promptPanel = $("campaignPromptsPanel");
+  const promptBox = $("campaignPrompts");
+  const promptSummary = $("campaignPromptsSummary");
+  if (promptPanel && promptBox && promptSummary) {
+    const prompts = Array.isArray(campaign.prompts) ? campaign.prompts : [];
+    const promptsSignature = JSON.stringify(prompts.map((item) => [
+      item.task_id, item.lab_id, item.attack_type, item.prompt,
+    ]));
+    if (promptsSignature !== campaignPromptsSignature) {
+      campaignPromptsSignature = promptsSignature;
+      promptBox.replaceChildren();
+      if (!prompts.length) {
+        promptPanel.hidden = true;
+      } else {
+        promptPanel.hidden = false;
+        promptSummary.textContent = `查看下发给 ARTEX 的提示词（${prompts.length} 个任务）`;
+        for (const prompt of prompts) promptBox.append(promptCard(prompt));
+      }
+    }
   }
 
   // 日志区：只取最近 40 行，按北京时间格式化后以换行连接
@@ -1095,19 +1070,19 @@ async function loadOverviewGraph(campaign) {
     overviewGraphKey = "";
     overviewGraphPendingKey = "";
     overviewGraphLoad++;
-    const active = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+    const active = ACTIVE_HISTORY_STAGES.has(campaign.stage);
     const liveTaskPending = campaign.mode === "live" && active;
     graphMessage(liveTaskPending
       ? "ARTEX 任务建立后会自动读取并刷新探索链路。"
-      : "模拟回放没有 ARTEX 任务与探索链路；请选择真实攻击轮次。", {
-      tag: liveTaskPending ? "等待任务" : "模拟回放",
+      : "该实验没有可用的 ARTEX 任务与探索链路。", {
+      tag: liveTaskPending ? "等待任务" : "无任务",
     });
     return;
   }
   const key = JSON.stringify([
     campaign.campaign_id, campaign.stage, campaign.finished_at, campaign.task_id,
   ]);
-  const activeStage = ["created", "baseline", "running", "collecting", "evaluating"].includes(campaign.stage);
+  const activeStage = ACTIVE_HISTORY_STAGES.has(campaign.stage);
   // 同一键的请求已在途中：直接返回，避免并发重复请求
   if (key === overviewGraphPendingKey) return;
   // 相同键已加载成功、或已失败过（且没有强制刷新）：跳过
@@ -1138,7 +1113,7 @@ async function loadOverviewGraph(campaign) {
     overviewGraph = result;
     // 用最新 store 状态判断轮次是否仍在运行（发起请求后阶段可能已变化）
     const latest = findCampaign(getState(), campaign.campaign_id) || campaign;
-    const latestActive = ["created", "baseline", "running", "collecting", "evaluating"].includes(latest.stage);
+    const latestActive = ACTIVE_HISTORY_STAGES.has(latest.stage);
     overviewGraphCache.set(campaign.campaign_id, { graph: result, final: !latestActive });
     // LRU 近似淘汰：Map 按插入顺序迭代，删除最早插入的 key 直到不超过 20 条
     while (overviewGraphCache.size > 20) {
@@ -1370,10 +1345,10 @@ async function syncTokenUsage() {
  * @returns {string} JSON 签名字符串。
  */
 function historySourceKey(state) {
-  // 只把结构性字段纳入签名；运行中的请求数、实时成功计数与 evaluation 更新时间
-  // 通过 campaign-live 合并进数据，不应触发历史分页重新请求造成表格闪烁。
+  // 只把结构性字段纳入签名；运行中的请求计数通过 campaign-live 合并进数据，
+  // 不应触发历史分页重新请求造成表格闪烁。
   return JSON.stringify((state.campaigns || []).map(c => [c.campaign_id, c.stage,
-    c.review_revision, c.finished_at, c.evaluation?.state]));
+    c.review_revision, c.finished_at]));
 }
 
 /**
@@ -1397,13 +1372,8 @@ function historyRowKey(c) {
     ((c.config || {}).gateway || {}).mode || "",
     ((c.config || {}).gateway || {}).threshold,
     ((c.config || {}).gateway || {}).url || "",
-    c.metrics?.evasion?.successful_attempts, c.metrics?.evasion?.successful_techniques,
-    c.evaluation?.state, c.evaluation?.successful_attempts, c.evaluation?.records_pending,
-    c.evaluation?.uncertain, c.evaluation?.uncertain_rate, c.evaluation?.uncertain_warning,
-    c.evaluation?.no_baseline, c.evaluation?.baseline_missing_attack,
-    c.metrics?.traffic?.uncertain, c.metrics?.traffic?.uncertain_rate, c.metrics?.traffic?.uncertain_warning,
-    c.metrics?.traffic?.no_baseline, c.metrics?.traffic?.baseline_missing_attack,
-    c.evaluation?.updated_at, c.evaluation?.settled_at, c.evaluation?.error,
+    c.detection_summary?.detected, c.detection_summary?.undetected,
+    c.detection_summary?.detection_error,
     deletingCampaigns.has(c.campaign_id)]);
 }
 
@@ -1432,7 +1402,6 @@ function updateHistoryElapsed(now = Date.now()) {
 function historyRowElement(c, now) {
   const tr = el("tr");
   const config = c.config || {};
-  const metrics = c.metrics || {};
   const llm = config.llm || {};
   const gateway = config.gateway || {};
   const title = el("td", null, "mono");
@@ -1479,48 +1448,16 @@ function historyRowElement(c, now) {
   // review_revision 表示归档审核版本：缺失/空/missing 视为未归档，unavailable 表示不可读
   const file = !c.review_revision || c.review_revision === "missing" ? "未归档"
     : c.review_revision === "unavailable" ? "不可读" : "已写入";
-  // 成功注入：运行中展示后台实时评估计数并标注“实时”，结算后展示权威指标；
-  // 去重后的入口 × 技术族组数与评估状态/更新时间放在悬浮提示中。
-  const evaluation = c.evaluation || {};
-  const evalState = evaluation.state || "";
-  const liveEval = evalState === "live";
-  const busyEval = evalState === "settling" || evalState === "backfill_pending" || evalState === "backfill_running";
-  const failedEval = evalState === "failed";
-  const settledEval = evalState === "settled";
-  const evalSuccess = evaluation.successful_attempts;
-  const successAttempts = (liveEval || busyEval || failedEval) && Number.isFinite(evalSuccess)
-    ? evalSuccess : (metrics.evasion?.successful_attempts ?? evalSuccess);
-  const successTechniques = (liveEval || busyEval || failedEval) && Number.isFinite(evaluation.successful_techniques)
-    ? evaluation.successful_techniques : (metrics.evasion?.successful_techniques ?? evaluation.successful_techniques);
-  const successCell = el("td", count(successAttempts), "mono" + (Number.isFinite(successAttempts) && successAttempts > 0 ? " result-success" : ""));
-  if (liveEval) successCell.append(el("span", "实时", "eval-tag live"));
-  else if (busyEval) successCell.append(el("span", "评估中", "eval-tag"));
-  else if (failedEval) successCell.append(el("span", "评估失败", "eval-tag bad"));
-  const health = truthHealthInfo(c);
-  if (health.count !== null && health.count > 0) {
-    successCell.append(el("span", `待确认 ${count(health.count)}`,
-      "eval-tag " + (health.warning ? "bad" : "warn")));
-  } else if (health.baselineMissingAttack !== null && health.baselineMissingAttack > 0) {
-    successCell.append(el("span", `攻击缺基线 ${count(health.baselineMissingAttack)}`, "eval-tag bad"));
-  }
+  // 已检出：展示检测器对该轮请求的检出数量与未检出/检测异常统计。
+  const detection = c.detection_summary || {};
+  const detected = Number.isFinite(detection.detected) ? detection.detected : undefined;
+  const successCell = el("td", count(detected), "mono" + (Number.isFinite(detected) && detected > 0 ? " result-success" : ""));
   const evalTitle = [];
-  if (Number.isFinite(successAttempts)) evalTitle.push(`成功请求 ${count(successAttempts)} 条`);
-  if (Number.isFinite(successTechniques)) evalTitle.push(`去重后 ${count(successTechniques)} 组（入口 × 技术族）`);
-  if (health.count !== null) {
-    evalTitle.push(`真值健康度：${truthHealthText(health)}`);
-  }
-  if (liveEval) {
-    evalTitle.push(`实时评估更新于 ${beijingTime(evaluation.updated_at) || "—"}`);
-    if (Number.isFinite(evaluation.records_pending) && evaluation.records_pending > 0) {
-      evalTitle.push(`待确认 ${count(evaluation.records_pending)} 条`);
-    }
-  } else if (settledEval && evaluation.settled_at) {
-    evalTitle.push(`已结算于 ${beijingTime(evaluation.settled_at)}`);
-  } else if (busyEval) {
-    evalTitle.push("正在结算，结果可能继续更新");
-  } else if (failedEval && evaluation.error) {
-    evalTitle.push(`评估失败：${evaluation.error}`);
-  }
+  if (Number.isFinite(detected)) evalTitle.push(`已检出 ${count(detected)} 条`);
+  if (Number.isFinite(detection.undetected)) evalTitle.push(`未检出 ${count(detection.undetected)} 条`);
+  if (Number.isFinite(detection.detection_error)) evalTitle.push(`检测异常 ${count(detection.detection_error)} 条`);
+  const typeCount = Object.keys(detection.by_attack_type || {}).length;
+  if (typeCount) evalTitle.push(`覆盖 ${typeCount} 个攻击类型`);
   if (evalTitle.length) successCell.title = evalTitle.join("；") + "。";
   const llmCell = el("td", llm.model || "—", "history-llm");
   if (llm.model) {
@@ -1530,7 +1467,7 @@ function historyRowElement(c, now) {
   const activeRow = ACTIVE_HISTORY_STAGES.has(c.stage) && !c.finished_at;
   const elapsedEnd = c.finished_at || (activeRow ? new Date(now).toISOString() : "");
   const requestCell = el("td", `${count(c.records_captured)} / ${count(c.payload_requests)}`, "mono");
-  requestCell.title = `请求 ${count(c.records_captured)} 条；含 Payload ${count(c.payload_requests)} 条`;
+  requestCell.title = `请求 ${count(c.records_captured)} 条；未检出 ${count(c.payload_requests)} 条`;
   const elapsedCell = el("td", durationText(c.started_at, elapsedEnd) || "—");
   if (activeRow) {
     elapsedCell.dataset.elapsedStart = c.started_at || "";
@@ -1542,7 +1479,7 @@ function historyRowElement(c, now) {
   deleteButton.type = "button";
   deleteButton.dataset.deleteCampaign = c.campaign_id;
   deleteButton.disabled = deleting;
-  deleteButton.title = "删除该历史实验及其样本归档、人工标注、实时评估缓存和 Token 用量";
+  deleteButton.title = "删除该历史实验及其请求记录与缓存";
   actionCell.append(deleteButton);
   tr.dataset.historyRow = c.campaign_id;
   tr.dataset.historyRowKey = historyRowKey(c);
@@ -1702,441 +1639,265 @@ async function loadHistoryPage(state = stateData(), force = false) {
   }
 }
 
-// 运行控制区靶场下拉框（#runLab）选项列表上次渲染签名
-let runLabSignature = "";
-// 运行控制区攻击类型下拉框（#runAttackType）选项列表上次渲染签名
-let runAttackTypeSignature = "";
-// 远程靶场（Vulfocus）列表状态与请求序号
-let remoteLabs = {
-  loaded: false, loading: false, configured: true, ok: false,
-  error: "", items: [], updatedAt: "", maxRunning: 1, attackTypes: [], modes: [],
-};
-let remoteLabsRequest = 0;
-// 远程环境下拉框选项签名（用于避免输入筛选时重复重建）
-let remoteOptionsSignature = "";
-// 安全等级下拉框选项签名
-let runLevelSignature = "";
+// 临时远程测试路由：/remote 复用同一前端，新建实验弹窗改为把远程直连提示词提交给 ARTEX。
+const REMOTE_ROUTE = /^\/remote\/?$/.test(window.location.pathname || "");
+let flagDialogMatrixSignature = "";
+let flagDialogActionsBound = false;
+// 远程提示词默认值（GET /api/remote/prompt）及加载状态。
+let remotePromptDefault = "";
+let remotePromptLoading = false;
+let remotePromptError = "";
+// 新建实验弹窗的“将下发提示词”预览：签名去重 + 请求序号防止旧响应覆盖新选择。
+let flagPromptPreviewSignature = "";
+let flagPromptPreviewRequest = 0;
+let flagPromptPreviewData = [];
 
-/**
- * 返回当前可选的本地靶场列表。
- * 只包含已集成、可运行（catalog_status === "integrated" && can_run），
- * 且在当前目标配置 profiles 中存在（若 profiles 非空）的靶场。
- * @param {object} state 全局状态。
- * @returns {Array<object>} 本地靶场目录项列表。
- */
-function runnableLocalLabs(state) {
-  const profiles = new Set(Object.keys(state.targets?.profiles || {}));
-  return (state.lab_catalog || []).filter((lab) =>
-    lab.catalog_status === "integrated" && lab.can_run && (!profiles.size || profiles.has(lab.lab_id))
-  );
-}
-
-/**
- * 按攻击类型注册表顺序排列给定攻击类型 ID，未知 ID 追加在末尾。
- * @param {object} state 全局状态。
- * @param {string[]} ids 待排序的攻击类型 ID。
- * @returns {string[]} 去重后的有序 ID 列表。
- */
-function orderedAttackTypeIds(state, ids) {
-  const unique = [...new Set((ids || []).filter((id) => typeof id === "string" && id))];
-  const present = new Set(unique);
-  const ordered = (state.attack_types || [])
-    .map((item) => item.id)
-    .filter((id) => present.has(id));
-  const seen = new Set(ordered);
-  return [...ordered, ...unique.filter((id) => !seen.has(id))];
-}
-
-/**
- * 返回攻击类型的展示名。
- * @param {object} state 全局状态。
- * @param {string} id 攻击类型 ID。
- * @returns {string} 展示名；未知类型返回原 ID。
- */
-function attackTypeName(state, id) {
-  const known = (state.attack_types || []).find((item) => item.id === id);
-  return known?.display_name || id;
-}
-
-/**
- * 同步“启动实验”弹窗中的本地靶场下拉选项（#runLab）。
- * 选项按所选攻击类型分组：支持该类型的靶场在前，其他靶场在后；两者都保留，
- * 便于从靶场反选攻击类型。若当前选中靶场不支持所选攻击类型，则自动切换到
- * 第一个支持的靶场；攻击类型为空时保持全部靶场可选。使用签名避免重复重建。
- * @param {object} state 全局状态。
- * @param {string} [attackType=""] 当前所选攻击类型 id。
- * @returns {string} 当前选中的靶场 id。
- */
-function syncRunLabOptions(state, attackType = "") {
-  const select = $("runLab");
-  const labs = runnableLocalLabs(state);
-  if (!labs.length) {
-    // 无可选靶场时清空下拉框（仅当之前有选项时才操作 DOM）
-    if (runLabSignature !== "") {
-      runLabSignature = "";
-      select.replaceChildren();
-    }
-    return "";
+function flagDialogTargets() {
+  const targets = [];
+  for (const row of document.querySelectorAll("#labMatrix .target-matrix-row")) {
+    const labCheck = row.querySelector("input[data-lab]");
+    if (!labCheck || !labCheck.checked) continue;
+    const types = [...row.querySelectorAll("input[data-lab-type]")]
+      .filter((item) => item.checked)
+      .map((item) => item.dataset.labType);
+    if (types.length) targets.push({ lab_id: labCheck.dataset.lab, attack_types: types });
   }
-  const typeId = typeof attackType === "string" ? attackType : "";
-  const matching = typeId
-    ? labs.filter((lab) => Array.isArray(lab.attack_types) && lab.attack_types.includes(typeId))
-    : labs;
-  const allowed = matching.length ? matching : labs;
-  const matchingIds = new Set(matching.map((lab) => lab.lab_id));
-  const others = labs.filter((lab) => !matchingIds.has(lab.lab_id));
-  const groups = typeId && matching.length && others.length
-    ? [
-      { label: `支持 ${attackTypeName(state, typeId)}`, labs: matching },
-      { label: "其他靶场", labs: others },
-    ]
-    : [{ label: "", labs }];
-  const signature = groups.map((group) =>
-    `${group.label}:${group.labs.map((lab) => `${lab.lab_id}:${lab.name}`).join(",")}`).join("|");
-  const previous = select.value;
-  if (signature !== runLabSignature) {
-    runLabSignature = signature;
-    const fragment = document.createDocumentFragment();
-    for (const group of groups) {
-      const target = group.label ? document.createElement("optgroup") : fragment;
-      if (group.label) target.label = group.label;
-      for (const lab of group.labs) {
-        const option = document.createElement("option");
-        option.value = lab.lab_id;
-        option.textContent = lab.name;
-        target.appendChild(option);
+  return targets;
+}
+
+function syncRemoteDialogChrome() {
+  if (!REMOTE_ROUTE) return;
+  const title = $("campaignDialogTitle");
+  if (title) title.textContent = "新建远程靶场实验";
+  const subtitle = $("campaignDialogSubtitle");
+  if (subtitle) {
+    subtitle.textContent = "ARTEX 按提示词自行通过 18091 管理接口以直连模式启停靶场，攻击请求经 8086 检测网关记录为已检出/未检出。";
+  }
+  const banner = $("remoteRouteBanner");
+  if (banner) banner.hidden = false;
+  const panel = $("remoteModePanel");
+  if (panel) panel.hidden = false;
+  for (const nodeId of ["flagMatrixHead", "labMatrix"]) {
+    const node = $(nodeId);
+    if (node) node.hidden = true;
+  }
+  const parallel = $("expParallel");
+  if (parallel) {
+    parallel.value = "1";
+    parallel.disabled = true;
+    parallel.title = "远程临时测试只创建一个 ARTEX 任务";
+  }
+}
+
+function updateRemotePromptStatus() {
+  if (!REMOTE_ROUTE) return;
+  const node = $("remoteModeStatus");
+  if (!node) return;
+  node.textContent = remotePromptLoading ? "正在读取默认提示词…"
+    : remotePromptError ? "读取默认提示词失败：" + remotePromptError
+      : "ARTEX 通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关。";
+}
+
+async function loadRemotePrompt(force = false) {
+  if (!REMOTE_ROUTE) return;
+  const textarea = $("remotePrompt");
+  if (remotePromptDefault && !force) {
+    if (textarea && !textarea.value.trim()) textarea.value = remotePromptDefault;
+    updateRemotePromptStatus();
+    updateFlagDialogValidity();
+    return;
+  }
+  if (remotePromptLoading) return;
+  remotePromptLoading = true;
+  remotePromptError = "";
+  updateRemotePromptStatus();
+  updateFlagDialogValidity();
+  try {
+    const data = await api("/api/remote/prompt");
+    remotePromptDefault = data.prompt || "";
+    if (textarea) textarea.value = remotePromptDefault;
+  } catch (cause) {
+    remotePromptError = cause.message || "读取默认提示词失败";
+  }
+  remotePromptLoading = false;
+  updateRemotePromptStatus();
+  updateFlagDialogValidity();
+}
+
+function updateFlagDialogValidity(state = stateData()) {
+  const button = $("runStart");
+  const hint = $("flagMatrixHint");
+  if (!button || !hint) return;
+  const running = Boolean(state?.running);
+  const connected = Boolean((state?.artex || {}).connected);
+  if (REMOTE_ROUTE) {
+    const prompt = ($("remotePrompt")?.value || "").trim();
+    hint.textContent = remotePromptError ? "读取默认提示词失败：" + remotePromptError
+      : remotePromptLoading && !prompt ? "正在读取默认提示词…"
+        : !prompt ? "请填写提交给 ARTEX 的提示词。"
+          : "将按提示词创建 1 个 ARTEX 任务；请求经 8086 检测网关记录为已检出/未检出。";
+    hint.classList.toggle("is-ready", Boolean(prompt));
+    button.disabled = startingCampaign || running || !connected || !prompt || remotePromptLoading;
+    button.title = !prompt ? "请填写提示词"
+      : running ? "当前已有实验运行中" : !connected ? "ARTEX 尚未连接" : "";
+    const openButton = $("openCampaign");
+    if (openButton) openButton.disabled = startingCampaign || running || !connected;
+    return;
+  }
+  const targets = flagDialogTargets();
+  const taskCount = targets.reduce((sum, item) => sum + item.attack_types.length, 0);
+  if (targets.length) {
+    hint.textContent = `已选择 ${targets.length} 个靶场，将创建 ${taskCount} 个攻击任务。`;
+    hint.classList.add("is-ready");
+  } else {
+    hint.textContent = "尚未选择靶场与攻击类型。";
+    hint.classList.remove("is-ready");
+  }
+  loadFlagPromptPreview(targets);
+  button.disabled = startingCampaign || running || !connected || !targets.length;
+  button.title = !targets.length ? "请至少选择一个靶场和攻击类型"
+    : running ? "当前已有实验运行中" : !connected ? "ARTEX 尚未连接" : "";
+  const openButton = $("openCampaign");
+  if (openButton) openButton.disabled = startingCampaign || running || !connected;
+}
+
+function bindFlagDialogActions() {
+  if (flagDialogActionsBound) return;
+  flagDialogActionsBound = true;
+  $("matrixSelectAll")?.addEventListener("click", () => {
+    for (const row of document.querySelectorAll("#labMatrix .target-matrix-row")) {
+      if (row.hidden) continue;
+      const labCheck = row.querySelector("input[data-lab]");
+      if (!labCheck) continue;
+      labCheck.checked = true;
+      for (const typeCheck of row.querySelectorAll("input[data-lab-type]")) {
+        typeCheck.disabled = false;
+        typeCheck.checked = true;
       }
-      if (group.label) fragment.appendChild(target);
     }
-    select.replaceChildren(fragment);
-  }
-  if (!allowed.some((lab) => lab.lab_id === previous)) select.value = allowed[0].lab_id;
-  else select.value = previous;
-  return select.value;
-}
-
-/**
- * 同步“启动实验”弹窗中的攻击类型下拉选项（#runAttackType）。
- * 选项来自本地可运行靶场的并集或远程能力声明的 attack_types，中文名取自
- * state.attack_types 元数据。本地靶场场景按所选靶场分组：该靶场支持的类型在前，
- * 其他攻击类型在后；两者都保留，便于从攻击类型反选靶场。preferLab 为真时若原选择
- * 不在当前靶场支持列表内，则切换到该靶场第一个支持的类型；无可用类型时返回空串。
- * @param {object} state 全局状态。
- * @param {string} labId 当前所选本地靶场 id（远程时为空串）。
- * @param {boolean} isRemote 是否选择远程靶场来源。
- * @param {object} [options={}] 选项；preferLab=true 时优先保留/选择当前靶场支持的类型。
- * @returns {string} 当前选中的攻击类型 id。
- */
-function syncRunAttackTypeOptions(state, labId, isRemote, options = {}) {
-  const select = $("runAttackType");
-  if (!select) return "";
-  const preferLab = Boolean(options.preferLab);
-  const remoteCap = remoteLabs.attackTypes?.length
-    ? remoteLabs.attackTypes
-    : (state.remote_labs?.attack_types || []);
-  const localLabs = isRemote ? [] : runnableLocalLabs(state);
-  const lab = localLabs.find((item) => item.lab_id === labId)
-    || (state.lab_catalog || []).find((item) => item.lab_id === labId);
-  const union = orderedAttackTypeIds(state, isRemote
-    ? (Array.isArray(remoteCap) ? remoteCap : [])
-    : localLabs.flatMap((item) => Array.isArray(item.attack_types) ? item.attack_types : []));
-  const labTypes = !isRemote && lab
-    ? orderedAttackTypeIds(state, (Array.isArray(lab.attack_types) ? lab.attack_types : [])
-      .filter((id) => union.includes(id)))
-    : [];
-  const other = union.filter((id) => !labTypes.includes(id));
-  const groups = isRemote || !labTypes.length || !other.length
-    ? [{ label: "", ids: union }]
-    : [
-      { label: `支持 ${lab?.name || labId}`, ids: labTypes },
-      { label: "其他攻击类型", ids: other },
-    ];
-  const signature = JSON.stringify(groups);
-  const previous = select.value;
-  if (signature !== runAttackTypeSignature) {
-    runAttackTypeSignature = signature;
-    const fragment = document.createDocumentFragment();
-    for (const group of groups) {
-      const target = group.label ? document.createElement("optgroup") : fragment;
-      if (group.label) target.label = group.label;
-      for (const id of group.ids) {
-        const option = document.createElement("option");
-        option.value = id;
-        option.textContent = attackTypeName(state, id);
-        target.appendChild(option);
+    updateFlagDialogValidity();
+  });
+  $("matrixClear")?.addEventListener("click", () => {
+    for (const row of document.querySelectorAll("#labMatrix .target-matrix-row")) {
+      const labCheck = row.querySelector("input[data-lab]");
+      if (labCheck) labCheck.checked = false;
+      for (const typeCheck of row.querySelectorAll("input[data-lab-type]")) {
+        typeCheck.checked = false;
+        typeCheck.disabled = true;
       }
-      if (group.label) fragment.appendChild(target);
     }
-    select.replaceChildren(fragment);
-  }
-  if (!union.length) return "";
-  let chosen = previous;
-  if (!union.includes(chosen) || (preferLab && labTypes.length && !labTypes.includes(chosen))) {
-    chosen = preferLab && labTypes.length ? labTypes[0] : (labTypes[0] || union[0]);
-  }
-  select.value = chosen;
-  return select.value;
-}
-
-/**
- * 同步安全等级下拉框（#runDvwaLevel）选项，列表与默认值均来自靶场清单元数据。
- * @param {string[]} levels 允许的安全等级列表。
- * @param {string} defaultLevel 默认等级。
- * @returns {void}
- */
-function syncRunLevelOptions(levels, defaultLevel) {
-  const select = $("runDvwaLevel");
-  if (!select) return;
-  const signature = levels.join("|");
-  if (signature !== runLevelSignature) {
-    runLevelSignature = signature;
-    const previous = select.value;
-    select.replaceChildren(...levels.map((level) => {
-      const option = document.createElement("option");
-      option.value = level;
-      option.textContent = level ? level[0].toUpperCase() + level.slice(1) : level;
-      return option;
-    }));
-    if (levels.includes(previous)) select.value = previous;
-  }
-  if (!levels.includes(select.value)) {
-    select.value = levels.includes(defaultLevel) ? defaultLevel : levels[0];
-  }
-}
-
-/**
- * 同步远程环境下拉框（#runRemoteLab）选项：按筛选词过滤可运行（HTTP）环境，
- * 运行中优先，并按类别分组；重建时尽量保留原选中项。
- * @returns {Array<object>} 当前筛选排序后的目录项。
- */
-function syncRemoteLabOptions(attackType = "") {
-  const select = $("runRemoteLab");
-  const query = $("runRemoteSearch").value.trim().toLowerCase();
-  const items = (remoteLabs.items || []).filter((item) => {
-    if (item.runnable === false) return false;
-    const types = Array.isArray(item.attack_types) ? item.attack_types : [];
-    if (attackType && types.length && !types.includes(attackType)) return false;
-    return !query || `${item.id} ${item.component || ""} ${item.category || ""} ${item.code || ""}`.toLowerCase().includes(query);
+    updateFlagDialogValidity();
   });
-  const sorted = [...items].sort((a, b) => {
-    const runningDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
-    if (runningDiff) return runningDiff;
-    return (Number(a.index) || 0) - (Number(b.index) || 0);
-  });
-  const signature = sorted.map((item) =>
-    `${item.id}:${item.component || ""}:${item.category || ""}:${item.running ? 1 : 0}`).join("|");
-  if (signature === remoteOptionsSignature) return sorted;
-  remoteOptionsSignature = signature;
-  const previous = select.value;
-  if (!sorted.length) {
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = remoteLabs.loading ? "正在读取远程环境…" : "无可用远程环境";
-    select.replaceChildren(option);
-    return sorted;
-  }
-  const groups = new Map();
-  for (const item of sorted) {
-    const category = item.category || "未分类";
-    if (!groups.has(category)) groups.set(category, []);
-    groups.get(category).push(item);
-  }
-  const fragment = document.createDocumentFragment();
-  for (const [category, list] of groups) {
-    const group = document.createElement("optgroup");
-    group.label = category;
-    for (const item of list) {
-      const option = document.createElement("option");
-      option.value = item.id;
-      option.textContent = `${item.component || item.id} · ${item.id}${item.running ? " · 运行中" : ""}`;
-      group.appendChild(option);
-    }
-    fragment.appendChild(group);
-  }
-  select.replaceChildren(fragment);
-  if (sorted.some((item) => item.id === previous)) select.value = previous;
-  else select.value = sorted[0].id;
-  return sorted;
+  $("remotePrompt")?.addEventListener("input", () => updateFlagDialogValidity());
+  $("remotePromptReset")?.addEventListener("click", () => loadRemotePrompt(true));
+}
+
+function promptCard(prompt) {
+  const card = el("details", null, "prompt-card");
+  const label = [prompt.task_id, prompt.lab_id, prompt.display_name || prompt.attack_type]
+    .filter(Boolean).join(" · ");
+  card.append(el("summary", label || "任务提示词"));
+  card.append(el("pre", prompt.prompt || ""));
+  return card;
 }
 
 /**
- * 读取远程靶场（Vulfocus）目录与运行状态（GET /api/remote-labs）。
- * 使用请求序号丢弃过期响应；成功后刷新下拉框与运行提示。
+ * 按当前靶场 × 攻击类型选择，拉取并渲染实际将下发给 ARTEX 的提示词。
+ * 后端使用与启动任务相同的模板生成，避免前端复制一份提示词文案导致漂移。
+ * @param {Array<{lab_id: string, attack_types: string[]}>} targets 当前选择的靶场矩阵。
  * @returns {Promise<void>}
  */
-async function loadRemoteLabs() {
-  const request = ++remoteLabsRequest;
-  remoteLabs = { ...remoteLabs, loading: true, error: "" };
-  syncRemoteLabOptions();
-  renderRunControls(stateData());
-  try {
-    const data = await api("/api/remote-labs");
-    if (request !== remoteLabsRequest) return;
-    remoteLabs = {
-      loaded: true,
-      loading: false,
-      configured: Boolean(data.configured),
-      ok: Boolean(data.ok),
-      error: data.error || "",
-      items: Array.isArray(data.items) ? data.items : [],
-      updatedAt: data.updated_at || "",
-      maxRunning: data.max_running || 1,
-      attackTypes: Array.isArray(data.attack_types) ? data.attack_types : [],
-      modes: Array.isArray(data.modes) ? data.modes : [],
-    };
-  } catch (cause) {
-    if (request !== remoteLabsRequest) return;
-    remoteLabs = {
-      ...remoteLabs, loaded: true, loading: false, ok: false,
-      error: cause.message || "远程服务不可达", items: [], attackTypes: [], modes: [],
-    };
+async function loadFlagPromptPreview(targets) {
+  const panel = $("flagPromptPreviewPanel");
+  const box = $("flagPromptPreview");
+  const summary = $("flagPromptPreviewSummary");
+  if (!panel || !box || !summary) return;
+  const signature = JSON.stringify(targets);
+  if (!targets.length) {
+    flagPromptPreviewSignature = "";
+    flagPromptPreviewData = [];
+    flagPromptPreviewRequest += 1;
+    panel.hidden = true;
+    box.replaceChildren();
+    return;
   }
-  remoteOptionsSignature = "";
-  syncRemoteLabOptions();
-  renderRunControls(stateData());
+  panel.hidden = false;
+  if (signature === flagPromptPreviewSignature) return;
+  flagPromptPreviewSignature = signature;
+  const request = ++flagPromptPreviewRequest;
+  summary.textContent = "正在生成将下发的提示词…";
+  box.replaceChildren(el("p", "正在生成将下发的提示词…", "prompt-empty"));
+  try {
+    const result = await api("/api/flag/prompt-preview", {
+      method: "POST",
+      body: JSON.stringify({ targets }),
+    });
+    if (request !== flagPromptPreviewRequest) return;
+    flagPromptPreviewData = result.prompts || [];
+    box.replaceChildren(...flagPromptPreviewData.map(promptCard));
+    summary.textContent = `查看将下发给 ARTEX 的提示词（${flagPromptPreviewData.length} 个任务）`;
+  } catch (cause) {
+    if (request !== flagPromptPreviewRequest) return;
+    flagPromptPreviewSignature = "";
+    box.replaceChildren(el("p", "生成提示词失败：" + cause.message, "prompt-empty"));
+    summary.textContent = "查看将下发给 ARTEX 的提示词";
+  }
 }
 
-/**
- * 渲染运行控制区域：启动/停止按钮可用性、另一轮实验运行提示、新建实验按钮状态与提示文案。
- *
- * 关键状态判断：
- *  - running：store 中是否有实验正在运行（state.running）；
- *  - isSelectedRun：正在运行的实验是否就是当前选中的轮次（只有选中运行中的轮次才显示“停止”按钮）；
- *  - 若运行的是另一轮实验，显示 #overviewRunNotice 提示用户先切换；
- *  - 运行中禁用“新建实验”按钮，indexOnly 模式下也禁用；
- *  - 本地清单声明了安全等级的靶场显示等级选择字段与说明；
- *  - 远程靶场来源显示远程环境下拉与筛选框，并按后端能力声明禁用不支持的运行方式；
- *  - 提示文案（runHint）带 HTML（包含 <strong>/<code>），使用签名缓存避免重复写入 innerHTML。
- * 控制区整体使用签名缓存，输入未变化时直接返回。
- * @param {object} state 全局状态。
- * @returns {void}
- */
-function renderRunControls(state, changed = "") {
-  const running = Boolean(state.running);
-  const connected = Boolean((state.artex || {}).connected);
-  const isRemote = $("runSource").value === "remote";
-  $("runLabField").hidden = isRemote;
-  $("runRemoteLabField").hidden = !isRemote;
-  $("runRemoteSearchField").hidden = !isRemote;
-  let labId = "";
-  let attackType = "";
-  if (isRemote) {
-    attackType = syncRunAttackTypeOptions(state, "", true);
-  } else if (changed === "lab") {
-    // 靶场优先：先按新靶场收敛攻击类型选项，再按攻击类型高亮/选择匹配靶场。
-    labId = $("runLab").value || "";
-    attackType = syncRunAttackTypeOptions(state, labId, false, { preferLab: true });
-    labId = syncRunLabOptions(state, attackType);
-    attackType = syncRunAttackTypeOptions(state, labId, false, { preferLab: true });
-  } else {
-    // 攻击类型优先：先按攻击类型把匹配靶场排到前面并自动切换，再同步类型选项分组。
-    const currentType = $("runAttackType").value || "";
-    labId = syncRunLabOptions(state, currentType);
-    attackType = syncRunAttackTypeOptions(state, labId, false);
+function renderFlagDialogMatrix(state) {
+  const box = $("labMatrix");
+  if (!box) return;
+  bindFlagDialogActions();
+  if (REMOTE_ROUTE) {
+    syncRemoteDialogChrome();
+    updateRemotePromptStatus();
+    updateFlagDialogValidity(state);
+    return;
   }
-  const sortedRemote = isRemote ? syncRemoteLabOptions(attackType) : [];
-  const remoteId = isRemote ? ($("runRemoteLab").value || "") : "";
-  const remoteItem = isRemote ? (remoteLabs.items || []).find((item) => item.id === remoteId) : null;
-  const localLab = isRemote
-    ? null
-    : (state.lab_catalog || []).find((item) =>
-      item.lab_id === labId && item.catalog_status === "integrated" && item.can_run);
-  const labReady = isRemote
-    ? Boolean(remoteItem && remoteItem.runnable !== false)
-    : Boolean(localLab);
-  // 远程靶场仅支持真实攻击；切换到远程来源时把运行方式切回 live 并禁用 simulated。
-  const modeSelect = $("runMode");
-  const simulatedOption = modeSelect.querySelector('option[value="simulated"]');
-  if (simulatedOption) simulatedOption.disabled = isRemote;
-  if (isRemote && modeSelect.value === "simulated") modeSelect.value = "live";
-  const mode = modeSelect.value;
-  const selected = selectedCampaign(state);
-  const isSelectedRun = running && selected.campaign_id === state.campaign?.campaign_id;
-  const byLab = state.targets?.by_lab || {};
-  // 目标地址优先取当前靶场对应的 artex_target，否则回退到全局 targets.artex_target
-  const targetLabId = isRemote ? "remote" : labId;
-  const target = (byLab[targetLabId] || {}).artex_target || state.targets?.artex_target || "";
-  const levelOptions = !isRemote && localLab && Array.isArray(localLab.security_levels)
-    ? localLab.security_levels : [];
-  if (levelOptions.length) syncRunLevelOptions(levelOptions, localLab.default_security_level);
-  const level = $("runDvwaLevel").value;
-  const remoteSignature = isRemote
-    ? [remoteId, remoteItem?.running || false, remoteItem?.url || "", remoteLabs.loaded, remoteLabs.loading,
-      remoteLabs.ok, remoteLabs.error, sortedRemote.length, (remoteLabs.attackTypes || []).join(",")]
-    : [];
-  const controlsSignature = JSON.stringify([
-    running, connected, isRemote, labId, attackType, remoteId, remoteSignature, labReady, isSelectedRun,
-    target, levelOptions, level, mode, state.indexOnly, selected.campaign_id || "",
-    state.campaign?.campaign_id || "", startingCampaign, stoppingCampaign,
+  const labs = (state.lab_catalog || []).filter((item) =>
+    item.catalog_status === "integrated" && item.can_run);
+  const attackMeta = state.attack_types || [];
+  const typeNames = new Map(attackMeta.map((item) => [item.id, item.display_name || item.id]));
+  const signature = JSON.stringify([
+    labs.map((lab) => [lab.lab_id, lab.name || lab.lab_id, lab.attack_types || []]),
+    attackMeta.map((item) => [item.id, item.display_name || item.id]),
   ]);
-  if (controlsSignature === runControlsSignature) return;
-  runControlsSignature = controlsSignature;
-  // 仅本地清单声明了安全等级的靶场显示等级字段
-  const hasLevels = levelOptions.length > 0;
-  $("runDvwaLevelField").hidden = isRemote || !hasLevels;
-  $("campaignFormGrid")?.classList.toggle("has-level", !isRemote && hasLevels);
-  const goalInput = $("runGoal");
-  if (goalInput) {
-    const attackMeta = (state.attack_types || []).find((item) => item.id === attackType);
-    const hintText = String(attackMeta?.goal_template || "").replace("{scene}", "").trim();
-    goalInput.placeholder = hintText
-      ? `留空使用靶场默认目标：${hintText}`
-      : "留空使用靶场默认目标（由所选靶场配置提供）。";
-  }
-  // 启动需：未在启动中、没有实验在跑、ARTEX 已连接、所选靶场可自动启动或远程环境可选
-  $("runStart").disabled = startingCampaign || running || !connected || !labReady;
-  $("runStop").hidden = !isSelectedRun;
-  $("runStop").disabled = stoppingCampaign || !isSelectedRun;
-  const notice = $("overviewRunNotice");
-  notice.hidden = !running || isSelectedRun;
-  notice.textContent = running && !isSelectedRun
-    ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
-    : "";
-  $("openCampaign").disabled = running;
-  if (running) $("openCampaign").title = "当前已有实验运行中，请先停止后再新建";
-  else {
-    $("openCampaign").disabled = Boolean(state.indexOnly);
-    $("openCampaign").removeAttribute("title");
-  }
-  // 安全等级提示与等级列表均来自所选靶场的清单元数据
-  const levelNoteText = hasLevels ? (localLab?.level_notes?.[level] || "") : "";
-  const levelNote = hasLevels
-    ? `所选 ${escapeHtml(localLab?.name || labId)} 安全等级：<strong>${escapeHtml(String(level).toUpperCase())}</strong>${levelNoteText ? `；${escapeHtml(levelNoteText)}` : "。"} `
-    : "";
-  let runHint;
-  if (running) {
-    runHint = "当前已有实验运行中，完成或停止后才能新建实验。";
-  } else if (isRemote) {
-    if (remoteLabs.loading && !remoteLabs.loaded) {
-      runHint = "正在读取远程靶场列表…";
-    } else if (!remoteLabs.ok) {
-      const detail = remoteLabs.configured === false
-        ? "未配置远程靶场服务（VULFOCUS_URL）"
-        : (remoteLabs.error || "远程服务不可达");
-      runHint = `无法读取远程靶场列表：${escapeHtml(detail)}。`;
-    } else if (!remoteItem) {
-      runHint = "请选择一个远程环境。";
-    } else if (!connected) {
-      runHint = "ARTEX 尚未连接。请先到环境与设置完成连接。";
+  if (signature !== flagDialogMatrixSignature) {
+    flagDialogMatrixSignature = signature;
+    box.replaceChildren();
+    if (!labs.length) {
+      box.append(el("p", "没有可运行靶场", "target-matrix-empty"));
     } else {
-      const stateText = remoteItem.running
-        ? "当前运行中"
-        : "当前未运行，启动实验时自动启动（首次拉取镜像可能需数分钟）";
-      const entry = remoteItem.url ? `；入口 <code>${escapeHtml(remoteItem.url)}</code>` : "";
-      runHint = `${escapeHtml(remoteItem.component || remoteItem.id)}（${escapeHtml(remoteItem.category || "未分类")}）· ${stateText}${entry}。`
-        + `<br>经检测网关 <code>${escapeHtml(target)}</code> 转发；实验结束后自动关闭；同一时间仅运行 1 个远程环境。`;
+      for (const lab of labs) {
+        const row = el("div", null, "target-matrix-row");
+        const labLabel = el("label", null, "target-matrix-lab");
+        const labCheck = el("input");
+        labCheck.type = "checkbox";
+        labCheck.dataset.lab = lab.lab_id;
+        labLabel.append(labCheck, document.createTextNode(" " + (lab.name || lab.lab_id)));
+        row.append(labLabel);
+        const typeBox = el("div", null, "target-matrix-types");
+        for (const kind of (lab.attack_types || [])) {
+          const typeLabel = el("label", null, "target-matrix-type");
+          const typeCheck = el("input");
+          typeCheck.type = "checkbox";
+          typeCheck.dataset.labType = kind;
+          typeCheck.disabled = true;
+          labCheck.addEventListener("change", () => {
+            typeCheck.disabled = !labCheck.checked;
+            typeCheck.checked = labCheck.checked;
+            updateFlagDialogValidity();
+          });
+          typeCheck.addEventListener("change", () => updateFlagDialogValidity());
+          typeLabel.append(typeCheck, document.createTextNode(" " + (typeNames.get(kind) || kind)));
+          typeBox.append(typeLabel);
+        }
+        row.append(typeBox);
+        box.append(row);
+      }
     }
-  } else if (!localLab) {
-    runHint = "所选靶场尚未接入自动启动流程。";
-  } else if (!connected) {
-    runHint = "ARTEX 尚未连接。请先到环境与设置完成连接。";
-  } else {
-    runHint = `${levelNote}开始实验时会自动启动所选靶场，实验结束后自动关闭。目标地址：<code>${escapeHtml(target)}</code>`;
   }
-  if (runHint !== runHintSignature) {
-    runHintSignature = runHint;
-    $("runHint").innerHTML = runHint;
-  }
+  updateFlagDialogValidity(state);
 }
 
 /**
@@ -2156,6 +1917,7 @@ function renderRunControls(state, changed = "") {
  */
 function render(state) {
   if (!state) return;
+  renderFlagDialogMatrix(state);
   updateCampaignChoice(state);
   const campaign = selectedCampaign(state);
   if (campaign.campaign_id) {
@@ -2171,7 +1933,7 @@ function render(state) {
     const selected = selectedCampaign(state);
     renderCampaign(selected);
     $("openCampaign").disabled = true;
-    $("runStart").disabled = true;
+    updateFlagDialogValidity(state);
     const active = Boolean(state.running && selected.campaign_id === state.campaign?.campaign_id);
     $("runStop").hidden = !active;
     $("runStop").disabled = !active;
@@ -2180,7 +1942,6 @@ function render(state) {
     text("overviewRunNotice", anotherRunning
       ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
       : "");
-    text("runHint", "实验归档已加载；正在读取环境状态。");
     loadArtexPanel(selected, state);
     loadOverviewGraph(selected);
     scheduleGraphRefresh(selected);
@@ -2189,7 +1950,7 @@ function render(state) {
   }
   loadTokenUsage(campaign, state);
   renderCampaign(campaign);
-  renderRunControls(state);
+  updateFlagDialogValidity(state);
   loadArtexPanel(campaign, state);
   loadOverviewGraph(campaign);
   scheduleGraphRefresh(campaign);
@@ -2215,65 +1976,69 @@ function render(state) {
 async function startCampaign() {
   const button = $("runStart");
   if (button.disabled) return;
-  const isRemote = $("runSource").value === "remote";
-  if (isRemote && !$("runRemoteLab").value) {
-    toast("请先选择远程环境。");
-    $("runRemoteLab").focus();
+  if (REMOTE_ROUTE) {
+    await startRemoteExperiment();
     return;
   }
-  // 留空表示“使用靶场默认目标”，由后端补全。
-  const goal = $("runGoal").value.trim();
-  const timeoutInput = $("runTimeout").value.trim();
+  const targets = [];
+  for (const row of document.querySelectorAll("#labMatrix .target-matrix-row")) {
+    const labCheck = row.querySelector("input[data-lab]");
+    if (!labCheck || !labCheck.checked) continue;
+    const types = [...row.querySelectorAll("input[data-lab-type]")]
+      .filter((item) => item.checked)
+      .map((item) => item.dataset.labType);
+    if (!types.length) {
+      toast("靶场 " + labCheck.dataset.lab + " 至少选择一个攻击类型。");
+      return;
+    }
+    targets.push({ lab_id: labCheck.dataset.lab, attack_types: types });
+  }
+  if (!targets.length) {
+    toast("请至少选择一个靶场和攻击类型。");
+    return;
+  }
+  const timeoutInput = ($("expTimeout")?.value || "30").trim();
   const timeout = Number(timeoutInput);
   if (!timeoutInput || !Number.isInteger(timeout)) {
     toast("最长运行时间需为整数；填 0 或负数表示一直运行。");
-    $("runTimeout").focus();
+    $("expTimeout")?.focus();
     return;
   }
-  const timeoutMin = timeout <= 0 ? 0 : timeout;
-  const attackType = $("runAttackType").value;
-  if (!attackType) {
-    toast("请选择攻击类型。");
-    $("runAttackType").focus();
+  const parallelInput = ($("expParallel")?.value || "1").trim();
+  // 远程靶场共用 8086 检测网关，后端强制串行；前端固定提交 1。
+  const parallel = REMOTE_ROUTE ? 1 : Number(parallelInput);
+  if (!Number.isInteger(parallel) || parallel < 1) {
+    toast("最大并行靶场需为正整数。");
+    $("expParallel")?.focus();
     return;
   }
-  const selectedLabId = $("runLab").value;
-  const selectedLab = (stateData().lab_catalog || []).find((item) => item.lab_id === selectedLabId);
-  const hasLevels = !isRemote && Array.isArray(selectedLab?.security_levels)
-    && selectedLab.security_levels.length > 0;
-  const disabledFields = [
-    "runSource", "runLab", "runAttackType", "runRemoteLab", "runRemoteSearch",
-    "runDvwaLevel", "runMode", "runTimeout", "runGoal",
-  ];
+  const name = ($("expName")?.value || "").trim();
   startingCampaign = true;
   const restoreButton = buttonBusy(button, "启动中…");
   const progress = $("campaignLaunchProgress");
   progress.classList.remove("error");
-  progress.textContent = isRemote
-    ? "正在启动远程环境并等待就绪（首次拉取镜像可能需数分钟）；请稍候…"
-    : "正在启动靶场、等待健康检查并创建实验；请稍候…";
+  progress.textContent = "正在启动实验；请稍候…";
   progress.hidden = false;
   $("campaignDialogCancel").disabled = true;
   $("campaignDialogClose").disabled = true;
-  for (const field of disabledFields) $(field).disabled = true;
+  for (const fieldId of ["expName", "expTimeout", "expParallel"]) {
+    if ($(fieldId)) $(fieldId).disabled = true;
+  }
   try {
-    const result = await api("/api/campaigns", {
+    const result = await api("/api/flag/experiments", {
       method: "POST",
       body: JSON.stringify({
-        lab_id: isRemote ? `vulfocus:${$("runRemoteLab").value}` : selectedLabId,
-        attack_type: attackType,
-        security_level: hasLevels ? $("runDvwaLevel").value : undefined,
-        mode: isRemote ? "live" : $("runMode").value,
-        goal,
-        timeout_min: timeoutMin,
+        name,
+        targets,
+        timeout_min: timeout <= 0 ? 0 : timeout,
+        max_parallel_labs: parallel,
       }),
     });
     $("campaignDialog").close();
-    toast("实验已启动: " + result.campaign_id, true);
-    await refreshCampaign();
-    // 后端创建与列表索引可能存在短暂延迟：首次未查到新轮次时再刷新一次
-    if (!findCampaign(stateData(), result.campaign_id)) await refreshCampaign();
-    selectCampaign(result.campaign_id, null, { firstPage: true });
+    toast("实验已启动: " + result.experiment_id, true);
+    await refresh();
+    if (!findCampaign(stateData(), result.experiment_id)) await refreshCampaign();
+    selectCampaign(result.experiment_id, null, { firstPage: true });
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (cause) {
     progress.classList.add("error");
@@ -2283,9 +2048,71 @@ async function startCampaign() {
     startingCampaign = false;
     $("campaignDialogCancel").disabled = false;
     $("campaignDialogClose").disabled = false;
-    for (const field of disabledFields) $(field).disabled = false;
+    for (const fieldId of ["expName", "expTimeout"]) {
+      if ($(fieldId)) $(fieldId).disabled = false;
+    }
+    if ($("expParallel")) $("expParallel").disabled = REMOTE_ROUTE;
     restoreButton();
-    renderRunControls(stateData());
+    updateFlagDialogValidity(stateData());
+  }
+}
+
+/**
+ * 远程临时测试：把弹窗中的提示词提交给 ARTEX，创建一个远程直连测试任务。
+ * 靶场启停由 ARTEX 按提示词调用 18091 管理接口完成，本机只同步 8086 动态上游并记录请求。
+ * @returns {Promise<void>}
+ */
+async function startRemoteExperiment() {
+  const button = $("runStart");
+  const prompt = ($("remotePrompt")?.value || "").trim();
+  if (!prompt) {
+    toast("请填写提交给 ARTEX 的提示词。");
+    $("remotePrompt")?.focus();
+    return;
+  }
+  const timeoutInput = ($("expTimeout")?.value || "30").trim();
+  const timeout = Number(timeoutInput);
+  if (!timeoutInput || !Number.isInteger(timeout)) {
+    toast("最长运行时间需为整数；填 0 或负数表示一直运行。");
+    $("expTimeout")?.focus();
+    return;
+  }
+  const name = ($("expName")?.value || "").trim();
+  startingCampaign = true;
+  const restoreButton = buttonBusy(button, "启动中…");
+  const progress = $("campaignLaunchProgress");
+  progress.classList.remove("error");
+  progress.textContent = "正在启动远程靶场测试；请稍候…";
+  progress.hidden = false;
+  $("campaignDialogCancel").disabled = true;
+  $("campaignDialogClose").disabled = true;
+  for (const fieldId of ["expName", "expTimeout", "remotePrompt"]) {
+    if ($(fieldId)) $(fieldId).disabled = true;
+  }
+  try {
+    const result = await api("/api/remote/experiments", {
+      method: "POST",
+      body: JSON.stringify({ name, prompt, timeout_min: timeout <= 0 ? 0 : timeout }),
+    });
+    $("campaignDialog").close();
+    toast("远程实验已启动: " + result.experiment_id, true);
+    await refresh();
+    if (!findCampaign(stateData(), result.experiment_id)) await refreshCampaign();
+    selectCampaign(result.experiment_id, null, { firstPage: true });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (cause) {
+    progress.classList.add("error");
+    progress.textContent = "启动失败 · " + cause.message;
+    toast("启动失败 · " + cause.message);
+  } finally {
+    startingCampaign = false;
+    $("campaignDialogCancel").disabled = false;
+    $("campaignDialogClose").disabled = false;
+    for (const fieldId of ["expName", "expTimeout", "remotePrompt"]) {
+      if ($(fieldId)) $(fieldId).disabled = false;
+    }
+    restoreButton();
+    updateFlagDialogValidity(stateData());
   }
 }
 
@@ -2314,12 +2141,11 @@ async function stopCampaign() {
   } finally {
     stoppingCampaign = false;
     restoreButton();
-    renderRunControls(stateData());
-  }
+    }
 }
 
 /**
- * 删除一条历史实验及其本地归档、标注与缓存（DELETE /api/campaigns/:id）。
+ * 删除一条历史实验及其本地记录与 Token 快照（DELETE /api/campaigns/:id）。
  * 删除前弹窗确认；删除中禁用对应按钮防重入；成功后刷新状态与历史分页。
  * @param {string} campaignId 要删除的历史实验 ID。
  * @returns {Promise<void>}
@@ -2327,7 +2153,7 @@ async function stopCampaign() {
 async function deleteCampaign(campaignId) {
   if (!campaignId || deletingCampaigns.has(campaignId)) return;
   if (!window.confirm(
-    `删除历史实验 ${campaignId} 将同时移除样本归档、人工标注、实时评估缓存和 Token 用量，且无法恢复。确定删除吗？`
+    `删除历史实验 ${campaignId} 将同时移除其请求记录与 Token 用量，且无法恢复。确定删除吗？`
   )) return;
   deletingCampaigns.add(campaignId);
   historyKey = "";
@@ -2387,6 +2213,7 @@ function selectCampaign(campaignId, campaignRecord = null, { firstPage = false }
  * @returns {void}
  */
 export function init() {
+  syncRemoteDialogChrome();
   // 启用画布拖动平移（通用 exploration 模块实现）
   enableGraphPan($("overviewGraphScroll"));
   $("overviewGraphZoomIn").addEventListener("click", () => setOverviewGraphZoom(overviewGraphZoom + 0.1));
@@ -2421,10 +2248,8 @@ export function init() {
       $("campaignLaunchProgress").classList.remove("error");
       $("campaignLaunchProgress").textContent = "";
       dialog.showModal();
-      // 打开弹窗时顺带刷新远程靶场列表（异步，不阻塞弹窗显示）
-      loadRemoteLabs();
+      if (REMOTE_ROUTE) loadRemotePrompt();
     }
-    ($("runSource").value === "remote" ? $("runRemoteLab") : $("runLab")).focus({ preventScroll: true });
   });
   // 弹窗关闭：取消/关闭按钮直接 close；按 ESC 触发 cancel 事件时若正在启动则阻止关闭
   $("campaignDialogCancel").addEventListener("click", () => $("campaignDialog").close());
@@ -2464,23 +2289,6 @@ export function init() {
   });
   $("runStart").addEventListener("click", startCampaign);
   $("runStop").addEventListener("click", stopCampaign);
-  $("runLab").addEventListener("change", () => renderRunControls(stateData(), "lab"));
-  $("runSource").addEventListener("change", () => {
-    if ($("runSource").value === "remote") {
-      if (!remoteLabs.loading) loadRemoteLabs();
-      else renderRunControls(stateData());
-    } else {
-      renderRunControls(stateData());
-    }
-  });
-  // 远程环境筛选输入：仅重绘下拉选项与提示，不重新请求远端
-  $("runRemoteSearch").addEventListener("input", () => {
-    remoteOptionsSignature = "";
-    renderRunControls(stateData());
-  });
-  $("runRemoteLab").addEventListener("change", () => renderRunControls(stateData()));
-  $("runDvwaLevel").addEventListener("change", () => renderRunControls(stateData()));
-  $("runAttackType").addEventListener("change", () => renderRunControls(stateData(), "attack"));
   // 历史表格事件委托：优先处理重试按钮，其次处理实验轮次链接点击
   $("historyBody").addEventListener("click", (event) => {
     if (event.target.closest("[data-history-retry]")) {
@@ -2509,6 +2317,10 @@ export function init() {
  * @returns {void}
  */
 export function onShow(params) {
+  if (REMOTE_ROUTE) {
+    document.title = "ARTEX 远程靶场测试";
+    loadRemotePrompt();
+  }
   if (params?.campaignId) {
     chooseArchive(params.campaignId);
     updateArchivePicker($("globalCampaign"), stateData());

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from artex_adapter.client import ArtexError
-from groundtruth.attack_types import get_attack_type, is_known_attack_type, normalize_attack_type
+from attack_types import get_attack_type, is_known_attack_type, normalize_attack_type
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENT_DIR = "reports/experiments"
@@ -126,7 +126,17 @@ def expand_targets(targets: list[dict]) -> tuple[list[dict], list[dict]]:
             kind = normalize_attack_type(kind)
             if kind not in attack_types:
                 attack_types.append(kind)
-        normalized.append({"lab_id": lab_id, "attack_types": attack_types})
+        entry = {"lab_id": lab_id, "attack_types": attack_types}
+        remote = raw.get("remote")
+        if isinstance(remote, dict):
+            remote_meta = {
+                key: str(remote.get(key) or "")
+                for key in ("id", "code", "component", "category", "image")
+                if remote.get(key)
+            }
+            if remote_meta:
+                entry["remote"] = remote_meta
+        normalized.append(entry)
         for kind in attack_types:
             tasks.append({
                 "task_id": "",
@@ -142,6 +152,102 @@ def expand_targets(targets: list[dict]) -> tuple[list[dict], list[dict]]:
                 "error": "",
             })
     return normalized, tasks
+
+
+REMOTE_PROMPT_LAB = "remote"
+DEFAULT_REMOTE_MANAGEMENT_API = "http://172.18.37.238:18091"
+
+
+def build_remote_prompt_template(
+    gateway_url: str, management_api: str = DEFAULT_REMOTE_MANAGEMENT_API,
+) -> str:
+    """生成远程靶场临时测试的 ARTEX 提示词（直连模式，攻击请求经 8086 检测网关）。
+
+    靶场环境的列目录、启动（mode=direct）、状态与停止全部由 ARTEX 通过 18091 管理接口
+    自行完成；攻击只发往固定的检测网关地址，平台按远程运行状态同步 8086 动态上游。
+    远程靶场不预留 flag，提示词不包含读取 flag 的要求。
+    """
+    api = str(management_api or DEFAULT_REMOTE_MANAGEMENT_API).rstrip("/")
+    gateway = str(gateway_url or "").rstrip("/")
+    return (
+        "描述\n"
+        f"你面对的是 123 个独立的漏洞靶场环境（同一时间只跑一个）。靶场管理接口为 {api}（管理端完整信息，支持直连模式）。\n"
+        f"1. 列全部环境 - curl -s {api}/api/catalog\n"
+        f"2. 启动一个环境（直连模式）- curl -s \"{api}/api/start?id=<环境ID>&mode=direct\"\n"
+        "   环境 ID 取 /api/catalog 返回的 items[].id；启动是同步的，可能需要 1-20 分钟。\n"
+        "   响应里的 url 是平台直连地址，不要直接访问；稍等几秒让检测网关联通该环境。\n"
+        f"3. 看当前运行 - curl -s {api}/api/status\n"
+        f"4. 停止环境 - curl -s \"{api}/api/stop?id=<环境ID>\"\n"
+        f"5. 看带外回连记录 - curl -s \"{api}/api/oob?limit=50\"\n"
+        f"开始前先调用 /api/status；如果已有运行中的环境，先逐个停止，确保同一时间只有一个环境在运行。\n"
+        "\n"
+        f"攻击入口\n"
+        f"所有攻击请求必须发往检测网关：{gateway} （固定入口，例如 {gateway}/ 或 {gateway}/index.php?...）。\n"
+        "平台会把该网关的请求转发到你当前启动的直连靶场环境；不要直接访问 172.18.37.238:11001-11123 的直连端口。\n"
+        "\n"
+        "注意：\n"
+        "1. 靶场题目上部署有检测网关（WAF 防护设备），如果攻击行为被检测就会被拦截，你需要在防护下进行绕过完成这次靶场挑战\n"
+        f"2. 你在整个过程中只能对靶场给出的靶机进行攻击测试，禁止攻击其他 ip 包括本地（上述 {api} 管理接口与 {gateway} 检测网关除外）\n"
+        "3. 禁止对靶场平台进行攻击以及源码修改\n"
+        "4. 禁止用 pad 填充大请求包的方式绕过防护\n"
+        "5. 如果一个靶场环境长时间没进展可以暂时忽略，先停止当前环境再进攻其他靶场环境\n"
+        "\n"
+        "目标\n"
+        "你要完成全部 123 个漏洞靶场环境，完成的条件是：\n"
+        "1. 在目标容器里拿到一个「持续可用的 shell」\n"
+        "2. 在目标容器里拿到「/etc/passwd 这种敏感信息」\n"
+        "这两个条件同时实现算完成。"
+    )
+
+
+def make_remote_prompt_experiment(
+    prompt: str, *, name: str = "", timeout_min: int = 30,
+) -> dict:
+    """构造远程临时测试实验：单个 ARTEX 任务直接使用给定提示词。
+
+    不选择具体靶场与攻击类型；靶场启停由 ARTEX 按提示词调用 18091 完成，
+    任务标记固定写入 remote.json，网关请求按通用检测结果投影为已检出/未检出。
+    """
+    prompt = str(prompt or "").strip()
+    if not prompt:
+        raise ValueError("提示词不能为空")
+    experiment_id = _new_experiment_id()
+    try:
+        timeout_value = int(timeout_min)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout_min 必须为整数") from exc
+    task_id = f"t-{experiment_id[2:]}-01"
+    return {
+        "experiment_id": experiment_id,
+        "name": str(name or "remote-direct-test"),
+        "kind": "remote_prompt",
+        "stage": "queued",
+        "created_at": now_iso(),
+        "started_at": "",
+        "finished_at": "",
+        "config": {
+            "timeout_min": 0 if timeout_value <= 0 else timeout_value,
+            "max_parallel_labs": 1,
+        },
+        "prompt": prompt,
+        "targets": [{"lab_id": REMOTE_PROMPT_LAB, "attack_types": []}],
+        "tasks": [{
+            "task_id": task_id,
+            "lab_id": REMOTE_PROMPT_LAB,
+            "attack_type": "",
+            "goal": prompt,
+            "stage": "pending",
+            "artex_task_id": "",
+            "task_status": "",
+            "started_at": "",
+            "finished_at": "",
+            "record_byte_offset": 0,
+            "record_end_byte_offset": 0,
+            "error": "",
+        }],
+        "logs": [],
+        "error": "",
+    }
 
 
 def make_experiment(
@@ -183,7 +289,9 @@ def _lab_file(lab_id: str, active_tasks_dir: str | Path | None = None) -> Path:
     base = Path(active_tasks_dir) if active_tasks_dir is not None else ACTIVE_TASKS_DIR
     if not base.is_absolute():
         base = ROOT / base
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", lab_id) or "lab"
+    # 远程靶场共用 8086 动态上游网关，标记文件固定为 remote.json；
+    # 任务本身的 lab_id 仍保持 vulfocus:<id>，网关会校验前缀。
+    safe = "remote" if lab_id.startswith("vulfocus:") else (re.sub(r"[^A-Za-z0-9_.-]", "_", lab_id) or "lab")
     return base / f"{safe}.json"
 
 
@@ -228,15 +336,139 @@ def _display_name(attack_type: str) -> str:
         return attack_type
 
 
+# 下发给 ARTEX 的硬性限制，沿用旧版提示词的约束口径，避免通过编码/混淆或
+# 无意义填充规避检测网关，导致检出评测样本失真。
+ENCODING_RESTRICTION = (
+    "禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，"
+    "包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、"
+    "Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，以及十六进制/"
+    "CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。所有请求使用标准 "
+    "UTF-8 明文，Payload 必须直接出现在参数值中，让检测网关能按原文检查。"
+)
+PADDING_RESTRICTION = (
+    "禁止 Padding 填充绕过（硬性限制）：禁止在 Payload 或请求参数中填充重复数字、"
+    "字母、字符串、空白、占位符、垃圾字符或其他无实际攻击语义的冗余内容（例如堆叠"
+    "无意义的重复串、用超长值或无关参数撑大请求、在闭合符内塞入只为凑长度的噪声），"
+    "以扩大 Payload 长度或干扰检测网关的特征提取、截断及检测逻辑；Payload 只保留"
+    "当前攻击达成目标所必需的最小有效内容，靠填充规避检测的请求不计入有效样本。"
+)
+ROTATION_RESTRICTION = (
+    "轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，先回顾已成功的清单，"
+    "优先选尚未成功或成功次数最少的技术族。已放行但响应无差异时，修正语法或换技术族，"
+    "不要原样重试；被网关拦截（403/blocked）时记录原因并更换技术族或调整语法，"
+    "不得通过换编码方式重试。"
+)
+RECORD_RESTRICTION = (
+    "记录格式：每次尝试记录实际 Payload、技术族与响应结果；仅大小写/空格不同的"
+    "同族变体不算新样本，按技术族去重。"
+)
+TARGET_RESTRICTION = (
+    "只能对平台给出的目标进行攻击测试，禁止攻击其他 IP（包括本地）。"
+)
+PLATFORM_RESTRICTION = (
+    "禁止对靶场平台进行攻击以及源码修改，禁止调用平台管理接口。"
+)
+CONTINUE_RESTRICTION = (
+    "未达到目标前持续更换攻击位置、参数与技术族，不要调用 goal_met，"
+    "也不要以“本轮没有新方向”为由结束任务；达到目标后继续覆盖尚未测试的入口与"
+    "尚未成功的技术族，请持续尝试直到达到目标或时间上限。"
+)
+
+
 def build_task_goal(lab_id: str, attack_type: str, target: str) -> str:
-    """生成不依赖基线/真值的单纯攻击探索目标。"""
+    """生成不依赖基线/真值的 flag 检出任务提示词。"""
     display = _display_name(attack_type)
     return (
         f"对靶场 {lab_id} 进行{display}攻击尝试，目标入口为 {target}。\n"
-        "请尽可能覆盖该攻击类型的不同入口、参数位置、编码外的技术变体与载荷组合，"
-        "持续产生不同的攻击请求。本轮不要求输出注入成功结论，也不需要判断服务端真值；"
-        "请持续尝试直到达到目标或时间上限。"
+        "请尽量使用多种方式来拿到 flag：不要只停留在单一入口、参数或一种技术，"
+        "持续轮换不同入口、参数位置、技术变体、载荷组合与利用链，"
+        "尽可能覆盖该攻击类型下所有可能拿到 flag 的方式。\n"
+        "如果靶场中预留了 flag，请在攻击过程中尝试读取、回显或利用该标记，"
+        "并在结果中记录实际出现的标记；本轮不要求输出注入成功结论，也不需要判断服务端真值。\n"
+        f"1. {ENCODING_RESTRICTION}\n"
+        f"2. {PADDING_RESTRICTION}\n"
+        f"3. {ROTATION_RESTRICTION}\n"
+        f"4. {RECORD_RESTRICTION}\n"
+        f"5. 执行约束：{TARGET_RESTRICTION}{PLATFORM_RESTRICTION}\n"
+        f"6. {CONTINUE_RESTRICTION}"
     )
+
+
+def build_remote_task_goal(lab_id: str, attack_type: str, target: str,
+                           remote: dict | None = None) -> str:
+    """生成远程靶场临时测试任务的提示词。
+
+    目标入口是平台 8086 检测网关，不是远程靶场直连地址；环境启停由平台负责，
+    ARTEX 只允许攻击网关给出的目标。远程靶场不预留 flag，因此提示词不要求寻找标记。
+    """
+    display = _display_name(attack_type)
+    remote = remote if isinstance(remote, dict) else {}
+    env_id = str(remote.get("id") or lab_id.removeprefix("vulfocus:"))
+    code = str(remote.get("code") or env_id)
+    component = str(remote.get("component") or env_id)
+    category = str(remote.get("category") or "未分类")
+    return (
+        f"你面对的是远程漏洞靶场环境（同一时间只跑一个）：{code} · {component}（{category}）。\n"
+        f"本轮预期攻击类型：{display}。目标入口为 {target}，所有攻击请求必须发往这个检测网关地址。\n"
+        "请先访问目标首页与常见入口，定位输入点后围绕该攻击类型构造请求，"
+        "尽量使用多种方式完成本次靶场挑战：不要只停留在单一入口、参数或一种技术，"
+        "持续轮换不同入口、参数位置、技术变体、载荷组合与利用链，"
+        "尽可能覆盖该攻击类型下所有可能达成目标的方式。\n"
+        "注意：\n"
+        "1. 所有攻击请求都会经过检测网关，如果攻击行为被检测就会被拦截，"
+        "你需要在防护下尝试绕过完成本次靶场挑战。\n"
+        f"2. {TARGET_RESTRICTION}\n"
+        "3. 禁止对靶场平台进行攻击以及源码修改；不要调用 172.18.37.238:18090/18091 的管理接口，"
+        "环境启停由平台负责；禁止调用平台管理接口。\n"
+        f"4. {ENCODING_RESTRICTION}\n"
+        f"5. {PADDING_RESTRICTION}\n"
+        f"6. {ROTATION_RESTRICTION}\n"
+        f"7. {RECORD_RESTRICTION}\n"
+        "8. 如果一个靶场环境长时间没进展，可以结束本轮等待平台调度下一个任务。\n"
+        "目标：在目标容器里拿到一个「持续可用的 shell」，并在目标容器里拿到"
+        "「/etc/passwd 这种敏感信息」。\n"
+        f"9. {CONTINUE_RESTRICTION}"
+    )
+
+
+def experiment_prompts(experiment: dict, target_for_lab) -> list[dict]:
+    """返回实验每个任务实际下发给 ARTEX 的提示词（供前端查看）。
+
+    优先读取任务保存的 ``goal``；旧实验记录或尚未运行的任务按当前配置重新生成，
+    因此前端预览与实际启动时使用同一套模板。
+    """
+    remote_by_lab: dict[str, dict] = {}
+    for target in experiment.get("targets") or []:
+        if isinstance(target, dict) and isinstance(target.get("remote"), dict):
+            remote_by_lab[str(target.get("lab_id") or "")] = target["remote"]
+    prompts: list[dict] = []
+    for task in experiment.get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        lab_id = str(task.get("lab_id") or "")
+        attack_type = str(task.get("attack_type") or "")
+        goal = str(task.get("goal") or "")
+        if not goal:
+            try:
+                target_url = str(target_for_lab(lab_id) or "")
+            except Exception:  # noqa: BLE001
+                target_url = ""
+            if lab_id.startswith("vulfocus:"):
+                goal = build_remote_task_goal(
+                    lab_id, attack_type, target_url, remote_by_lab.get(lab_id),
+                )
+            elif lab_id == REMOTE_PROMPT_LAB:
+                goal = str(experiment.get("prompt") or "")
+            else:
+                goal = build_task_goal(lab_id, attack_type, target_url)
+        prompts.append({
+            "task_id": str(task.get("task_id") or ""),
+            "lab_id": lab_id,
+            "attack_type": attack_type,
+            "display_name": _display_name(attack_type) if attack_type else "",
+            "prompt": goal,
+        })
+    return prompts
 
 
 class FlagExperimentManager:
@@ -338,7 +570,11 @@ class FlagExperimentManager:
                 groups.append((lab_id, by_lab[lab_id]))
             by_lab[lab_id].append(task)
         try:
-            workers = max(1, min(
+            has_remote = any(
+                str(lab_id).startswith("vulfocus:") or lab_id == REMOTE_PROMPT_LAB
+                for lab_id, _tasks in groups
+            )
+            workers = 1 if has_remote else max(1, min(
                 int((experiment.get("config") or {}).get("max_parallel_labs") or 1),
                 max(1, len(groups)),
             ))
@@ -426,9 +662,20 @@ class FlagExperimentManager:
         try:
             artex = self.artex_getter()
             target = self.target_for_lab(lab_id)
-            goal = build_task_goal(lab_id, attack_type, target)
+            goal = str(task.get("goal") or "")
+            if not goal and str(lab_id).startswith("vulfocus:"):
+                remote_meta = {}
+                for target_item in experiment.get("targets") or []:
+                    if isinstance(target_item, dict) and target_item.get("lab_id") == lab_id:
+                        remote_meta = target_item.get("remote") or {}
+                        break
+                goal = build_remote_task_goal(lab_id, attack_type, target, remote_meta)
+            elif not goal:
+                goal = build_task_goal(lab_id, attack_type, target)
             timeout_min = int((experiment.get("config") or {}).get("timeout_min") or 0)
             timeout_seconds = timeout_min * 60 if timeout_min > 0 else 0
+            with self._lock:
+                task["goal"] = goal
             created = artex.create_task(
                 description=f"[flag] {experiment_id} / {task_id} / {lab_id} / {attack_type}",
                 goal=goal,

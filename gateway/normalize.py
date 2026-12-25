@@ -244,7 +244,7 @@ def _multipart_candidates(content_type: str, text: str) -> list[tuple[str, str, 
     """解析 multipart/form-data，返回文件字段与普通字段候选。
 
     文件字段以 ``file-upload`` 位置产出，候选值组合文件名、分片 Content-Type
-    与文件内容，供上传规则与真值标记绑定共同使用。
+    与文件内容，供上传规则检测使用。
     """
     match = _BOUNDARY_RE.search(content_type or "")
     if not match:

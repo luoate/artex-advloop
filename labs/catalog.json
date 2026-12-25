@@ -23,8 +23,7 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh sqli-labs start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh sqli-labs stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh sqli-labs reset",
-      "truth": "MariaDB general_log + @gt_req",
-      "notes": "PHP 8 + MariaDB，general_log 真值埋点",
+      "notes": "PHP 8 + MariaDB，SQLi 场景丰富",
       "attack_types": [
         "sqli"
       ]
@@ -48,8 +47,7 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvna start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvna stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvna reset",
-      "truth": "MariaDB general_log + @gt_req（mysql2 包装）",
-      "notes": "Node + MariaDB，JSON body 注入，复用 general_log 真值链",
+      "notes": "Node + MariaDB，JSON body 注入",
       "attack_types": [
         "sqli"
       ]
@@ -80,7 +78,6 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvwa start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvwa stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh dvwa reset",
-      "truth": "MariaDB general_log + @gt_req（dvwaDatabaseConnect 埋点）",
       "notes": "PHP + MariaDB，单一靶场支持 low / medium / high 难度",
       "attack_types": [
         "sqli",
@@ -114,7 +111,6 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh juice-shop start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh juice-shop stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh juice-shop reset",
-      "truth": "Sequelize logging 回调写 JSONL（SQLite 无 general_log）",
       "setup": "labs-docker.sh juice-shop build/start；官方 release 包固定校验并缓存",
       "docs": "https://github.com/juice-shop/juice-shop",
       "notes": "Node 18 + Express + Sequelize + SQLite；商品搜索 q 参数原生 SQL 注入，补齐 ORM/电商/SQLite 维度",
@@ -150,10 +146,9 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh bwapp start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh bwapp stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh bwapp reset",
-      "truth": "MariaDB general_log + @gt_req（复用 SQLi-Labs mysql_* shim）",
       "setup": "labs-docker.sh bwapp start；自动初始化数据库并刷新 bee/bug 会话",
       "docs": "https://github.com/raesene/bWAPP",
-      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，复用现有 general_log 真值链",
+      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富",
       "attack_types": [
         "sqli",
         "xss",
@@ -181,7 +176,6 @@
       "health_url": "http://127.0.0.1:18092/health",
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh django-nv start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh django-nv stop",
-      "truth": "应用层 connection.execute_wrapper 写 JSONL（/gt/sql.jsonl，按 X-GT-Request-ID 关联）",
       "setup": "labs-docker.sh django-nv start；Python 3.12 + Django 5 + SQLite，启动时自动建表与种子数据",
       "docs": "https://github.com/nVisium/django.nV",
       "notes": "登录后 GET /taskManager/search/?q= 将 q 直接拼入 SQLite 原始 SQL；Python/Django 生态补齐",
@@ -209,7 +203,6 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnado start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnado stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnado reset",
-      "truth": "PostgreSQL log_statement=all + application_name 关联请求",
       "setup": "labs-docker.sh vulnado start；由统一入口管理专属应用、PostgreSQL 与本机入口代理",
       "docs": "https://github.com/OWASP/vulnado",
       "notes": "Java 11 + Spring Boot + PostgreSQL；/login username 原生 SQL 注入（JSON body），/cowsay 命令注入，/links SSRF",
@@ -236,7 +229,6 @@
       "health_url": "http://127.0.0.1:18091/health",
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh webgoat start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh webgoat stop",
-      "truth": "应用层 JDBC 埋点写 JSONL（/gt/sql.jsonl，按 X-GT-Request-ID 关联）",
       "setup": "labs-docker.sh webgoat start；Java 11 + Spring Boot + 内嵌 HSQLDB，启动时自动建表与种子数据",
       "docs": "https://github.com/WebGoat/WebGoat",
       "notes": "登录后 POST/GET /WebGoat/SqlInjection/assignment5a 的 account 直接拼入 HSQLDB SQL",
@@ -263,7 +255,6 @@
       "health_url": "",
       "start_cmd": "",
       "stop_cmd": "",
-      "truth": "应用层埋点",
       "setup": "需要 JDK，运行 jar，建议端口 18088",
       "docs": "https://github.com/SasanLabs/VulnerableApp",
       "notes": "H2 内嵌库，用于补充方言与场景多样性",
@@ -289,7 +280,6 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh nodegoat reset",
-      "truth": "应用侧 MongoDB 查询 JSONL 日志（gt-prepend.js，按 X-GT-Request-ID 关联）",
       "setup": "labs-docker.sh nodegoat start；MongoDB 4.4 + Node 18，启动时自动执行 db-reset 种子数据",
       "docs": "https://github.com/OWASP/NodeGoat",
       "notes": "Express + MongoDB；GET /allocations/2?threshold=... 拼接进 $where，POST /login JSON body 传入 findOne 操作符对象",
@@ -315,7 +305,6 @@
       "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti start",
       "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti stop",
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh ssti reset",
-      "truth": "响应模板求值结果 + 唯一标记（template_marker）",
       "setup": "labs-docker.sh ssti start；本地 vendored Flask/Jinja2 靶场（flask-ssti-lab）",
       "notes": "Flask + Jinja2；登录后 POST /personnel 的 search_term 直接 render_template_string",
       "attack_types": [

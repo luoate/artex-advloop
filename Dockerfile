@@ -29,7 +29,7 @@ RUN pip install -q -r requirements.lock
 # 仅复制运行所需源码（构建上下文由 .dockerignore 排除虚拟环境、数据与靶场源码）。
 COPY advloop /app/advloop
 COPY gateway /app/gateway
-COPY groundtruth /app/groundtruth
+COPY attack_types.py /app/attack_types.py
 COPY artex_adapter /app/artex_adapter
 COPY loop /app/loop
 COPY dashboard /app/dashboard

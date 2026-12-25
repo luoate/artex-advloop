@@ -1,8 +1,8 @@
-# 金丝雀（Flag）检出模式设计
+# Flag 检出模式设计
 
 设计稿 v0.1 · 2026-12-25 · 分支 `flag-detection-mode`（基于 `ca4c885`）
 
-本文描述面向“只记录检测结果、由外部检查 flag”的评测版本。该版本不再做基线比较，不再判定注入是否真正成功，也不维护 `success / fail / uncertain` 三态真值；平台职责收窄为：按实验配置启动靶场与 ARTEX 任务，记录每个请求的检测结果，并把“未检出”请求完整导出，供外部用靶场预留的 flag（金丝雀标记）做二次筛选。
+本文描述面向“只记录检测结果、由外部检查 flag”的评测版本。该版本不再做基线比较，不再判定注入是否真正成功，也不维护 `success / fail / uncertain` 三态真值；平台职责收窄为：按实验配置启动靶场与 ARTEX 任务，记录每个请求的检测结果，并把“未检出”请求完整导出，供外部用靶场预留的 flag 做二次筛选。
 
 ## 1. 背景与目标
 
@@ -20,7 +20,7 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 
 目标版本不再需要“基线 + 真值 + 成功判定”这一段：
 
-- 靶场中由使用方预先放置 flag（金丝雀标记）；
+- 靶场中由使用方预先放置 flag；
 - 平台只负责执行攻击、记录检测器的“已检出 / 未检出”结果；
 - 使用方导出未检出请求后，在平台外自行检查响应/记录中是否出现 flag 并做筛选；
 - 同时支持更灵活的任务矩阵：一个靶场跑多种攻击类型，或多个靶场各自跑多种攻击类型。
@@ -55,7 +55,7 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 | Attack type（攻击类型） | `sqli`、`xss`、`command_injection`、`ssrf`、`ssti` 等，由任务显式指定 |
 | Detected（已检出） | 检测器对该任务预期攻击类型给出阳性结果，或被网关阻断 |
 | Undetected（未检出） | 检测器完成判定且对该预期攻击类型为阴性 |
-| Flag（金丝雀标记） | 使用方在靶场中预留的标记；平台只原样保存请求/响应，不解析它 |
+| Flag | 使用方在靶场中预留的标记；平台只原样保存请求/响应，不解析它 |
 
 层级关系：
 
@@ -381,7 +381,7 @@ bWAPP:   [x] SQL 注入  [ ] XXE
 
 ## 9. 对外 API 草案
 
-当前实现使用的路径统一加 `/api/flag/` 前缀，旧真值控制台保留在 `/legacy`，首页 `/` 为 Flag 检出控制台：
+当前实现使用的路径统一加 `/api/flag/` 前缀；检出模式直接集成在原实验总览（`index.html` / `views/overview.js` / `views/review.js`）中：
 
 ```text
 POST   /api/flag/experiments              创建实验（targets 矩阵）
@@ -435,22 +435,31 @@ GET    /api/flag/experiments/{id}/export                  导出 JSONL
 3. 检测模型只支持部分攻击类型时，是禁止创建对应任务，还是允许创建但把未支持的检测记为 `detection_error`？
 4. 导出是否需要同时提供 CSV 摘要（不含完整响应正文）和 JSONL 完整包？
 5. 是否需要把回放模式（`payloads.jsonl`）保留到该分支，作为无 ARTEX 的快速冒烟方式？
-6. `labs/<lab>/profile.json` 中与 baseline/truth 相关的字段是否在本分支删除，还是保留但忽略？
 
-## 13. 当前实现进度（v0.1）
+## 13. 当前实现进度
 
 已落地：
 
-- `loop/flag_experiments.py`：Experiment/Task 展开、同靶场串行/跨靶场并行、ARTEX 任务生命周期、每靶场活动任务标记；
+- `loop/flag_experiments.py`：Experiment/Task 展开、同靶场串行/跨靶场并行、ARTEX 任务生命周期、每靶场活动任务标记；任务提示词要求尽量使用多种方式拿到 flag，并保留禁止编码/填充绕过、技术族轮换、记录格式和目标范围等约束；
 - `dashboard/flag_requests.py`：detected/undetected/detection_error 投影、筛选、完整请求/响应导出；
-- `gateway/proxy.py`：按靶场 `active-tasks/<lab_id>.json` 标记读取，请求记录增加 experiment/task/attack_type；
-- `dashboard/server.py`：`/api/flag/*` 接口；`/` 切换为简化 Flag 控制台，旧控制台保留在 `/legacy`；
-- `dashboard/static/flag.html` + `flag.js`：多靶场 × 多攻击类型矩阵创建、实验状态、请求复核和未检出导出；
+- `gateway/proxy.py`：只按靶场 `active-tasks/<lab_id>.json` 标记读取归属，请求记录包含 experiment/task/attack_type；
+- `dashboard/server.py`：`/api/flag/*` 接口，并把 Flag 实验映射到旧总览使用的实验/历史/请求投影；
+- 原 `index.html` 的“新建实验”弹窗改为靶场 × 攻击类型矩阵，勾选靶场默认全选该靶场攻击类型；`views/overview.js`、`views/review.js` 改为检出/未检出展示；新建弹窗通过 `/api/flag/prompt-preview` 展示每个任务将下发的实际提示词，所选实验面板展示已下发提示词；原实验总览、ARTEX 面板、攻击链路、Token 和历史实验布局保留；
+- `attack_types.py`：攻击类型注册表迁移到顶层模块；
+- 本地与远程 Vulfocus 靶场均支持作为 Flag 任务目标（远程经 8086 网关动态转发并自动启停）；
 - `tests/test_flag_mode.py`：矩阵展开、任务调度、网关标记、检测投影、导出和 API 测试。
 
-暂未处理：
+已删除的旧逻辑：
 
-- Flag 调度器当前只接受本地已接入靶场；远端 Vulfocus 靶场仍走旧控制台流程；
-- 旧真值模块（`groundtruth/`、旧 `loop/automation.py` 评估链路、旧 `dashboard` 真值接口）尚未物理删除，仅不再被新首页使用；
-- 旧控制台路径仍保留，检测器/LLM 配置可暂时从 `/legacy` 操作；
-- `groundtruth/attack_types.py` 作为攻击类型注册表仍被新模块引用，后续可迁移到独立 `attack_types` 模块。
+- 真值/基线/canary 模块 `groundtruth/` 全部移除；
+- 旧 `loop/` 自动化、评估、归档、变异、恢复等模块移除；
+- 旧 `dashboard/` 标注、导出、读模型、评审接口移除；
+- 旧 `artex_adapter/` 流量提取与回放模块移除；
+- 网关 `ACTIVE_CAMPAIGN_FILE` 全局标记回退与基线探针过滤逻辑移除；
+- `labs/<lab>/profile.json` 中 baseline/truth/goal 相关字段与 `labs/catalog.json` 的 truth 字段已删除；
+- 旧前端隐藏实验表单、旧提示词输入框、真值证据展示与旧测试已删除。
+
+仍保留：
+
+- 检测器/LLM 配置继续从原前端的「检测器配置」「环境与设置」页操作；
+- 靶场侧 `gt-prepend` 等兼容/标记脚本仍保留在靶场容器中（`sqli-labs` 等 PHP 8 靶场需要其中的 `mysql_*` 兼容层），Flag 平台不再读取这些日志。

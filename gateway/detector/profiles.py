@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from groundtruth.attack_types import is_known_attack_type
+from attack_types import is_known_attack_type
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_RELATIVE = Path("config") / "models.json"

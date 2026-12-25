@@ -23,6 +23,7 @@
 <link rel="stylesheet" href="/dashboard-assets/css/base.css">
 <link rel="stylesheet" href="/dashboard-assets/css/pages.css">
 <link rel="stylesheet" href="/dashboard-assets/css/review.css">
+<link rel="stylesheet" href="/dashboard-assets/css/matrix.css">
 </head>
 <body>
 <!-- 可访问性：键盘用户聚焦后可跳过侧栏导航，直接到达主内容区 #main。 -->
@@ -59,6 +60,10 @@
         <div class="pills" id="pills"></div>
       </div>
     </header>
+    <!-- 临时远程测试路由（/remote）提示条：默认隐藏，仅远程模式显示。 -->
+    <p class="remote-route-banner" id="remoteRouteBanner" hidden>
+      远程靶场测试 · ARTEX 按提示词通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关；下方实验、历史与请求复核复用同一套界面。
+    </p>
 
     <!-- ==================== 页面：实验总览（overview） ==================== -->
     <!-- 默认展示页：汇总所选实验状态、Token 用量、ARTEX 运行面板、攻击链路图、请求复核与历史实验。 -->
@@ -84,6 +89,11 @@
           <div class="panel-b">
             <!-- 实验基本信息（ID、模式、状态、目标等）由 overview.js 动态生成 dt/dd。 -->
             <dl class="kv" id="campaignKv"></dl>
+            <!-- 实际下发给 ARTEX 的提示词折叠区：按任务展示。 -->
+            <details class="prompt-panel" id="campaignPromptsPanel" hidden>
+              <summary id="campaignPromptsSummary">查看下发给 ARTEX 的提示词</summary>
+              <div class="prompt-list" id="campaignPrompts"></div>
+            </details>
             <!-- Token 用量子区：状态文本、同步按钮、统计 dl，以及按 worker/会话展开的明细。 -->
             <section class="overview-token token-section" aria-label="Token 用量">
               <div class="token-heading">
@@ -175,8 +185,8 @@
           <table class="history" aria-label="历史实验">
             <thead><tr>
               <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">攻击类型</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
-              <th scope="col" class="mono" title="网关录制的请求数 / 含 Payload 的请求数">请求 / 含 Payload</th>
-              <th scope="col" class="mono" title="服务端真值确认成功的请求数（与请求复核“成功注入”口径一致，悬浮查看去重技术组数）">成功注入</th>
+              <th scope="col" class="mono" title="网关录制的请求数 / 未检出数">请求 / 未检出</th>
+              <th scope="col" class="mono" title="检测器判定为攻击类型的请求数">已检出</th>
               <th scope="col" title="真实攻击模式使用的 LLM 模型">LLM</th>
               <th scope="col">归档文件</th><th scope="col">开始时间</th><th scope="col" title="实验结束前的耗时按当前时间实时刷新">耗时</th><th scope="col">操作</th>
             </tr></thead>
@@ -198,56 +208,51 @@
     <!-- 原生 dialog 元素：由 overview 视图调用 showModal 打开；表单字段在启动时统一整理 name/autocomplete。 -->
     <dialog class="campaign-dialog" id="campaignDialog" aria-labelledby="campaignDialogTitle">
       <div class="campaign-dialog-head">
-        <div><h2 id="campaignDialogTitle">新建对抗实验</h2><p>选择授权靶场和运行方式，再确认启动。</p></div>
+        <div><h2 id="campaignDialogTitle">新建对抗实验</h2><p id="campaignDialogSubtitle">选择授权靶场和攻击类型，再确认启动。</p></div>
         <!-- 右上角关闭按钮，同时也可通过 Esc 关闭原生对话框。 -->
         <button type="button" id="campaignDialogClose" aria-label="关闭">×</button>
       </div>
-      <!-- 表单网格：首行靶场来源/靶场/安全等级（分级靶场），其后攻击类型/运行方式、超时/提示与跨列的测试目标。 -->
-      <div class="campaign-form-grid" id="campaignFormGrid">
-        <!-- 靶场来源：本地 Docker 靶场，或读取 Vulfocus 123 管理服务的远程环境列表。 -->
-        <label for="runSource" id="runSourceField">靶场来源
-          <select id="runSource">
-            <option value="local">本地靶场</option>
-            <option value="remote">远程靶场 · Vulfocus</option>
-          </select>
-        </label>
-        <!-- 本地靶场选择：选项由 /api/state 靶场目录填充，改变选择时联动刷新等级与提示。 -->
-        <label for="runLab" id="runLabField">靶场
-          <select id="runLab"></select>
-        </label>
-        <!-- 安全等级选择：选项由所选靶场清单元数据填充，仅分级靶场显示。 -->
-        <label for="runDvwaLevel" id="runDvwaLevelField" hidden>安全等级
-          <select id="runDvwaLevel"></select>
-        </label>
-        <!-- 远程环境选择：打开弹窗时从 /api/remote-labs 读取并填充。 -->
-        <label for="runRemoteLab" id="runRemoteLabField" hidden>远程环境
-          <select id="runRemoteLab"></select>
-        </label>
-        <!-- 攻击类型选择：选项与展示名由 API 元数据及所选靶场/远程能力声明驱动。 -->
-        <label for="runAttackType" id="runAttackTypeField">攻击类型
-          <select id="runAttackType"></select>
-        </label>
-        <label for="runRemoteSearch" id="runRemoteSearchField" hidden>筛选远程环境
-          <input id="runRemoteSearch" type="search" autocomplete="off" placeholder="名称 / 编号 / 类别">
-        </label>
-        <!-- 运行方式：live 走真实 ARTEX 攻击链路，simulated 使用固定样本回放。 -->
-        <label for="runMode" id="runModeField">运行方式
-          <select id="runMode">
-            <option value="live">真实攻击 · ARTEX 自主探索</option>
-            <option value="simulated">固定样本 · 模拟回放</option>
-          </select>
-        </label>
-        <!-- 最长运行时间（分钟）：任意整数，小于等于 0 表示不限时（一直运行）。 -->
-        <label for="runTimeout" id="runTimeoutField">最长运行时间（分钟，≤0 不限时）
-          <input id="runTimeout" type="number" step="1" value="30" title="填 0 或负数表示一直运行">
-        </label>
-        <!-- 靶场配置提示（地址、说明等）由脚本更新，role=status 便于读屏播报变化。 -->
-        <div class="campaign-target-note" id="runHint" role="status"></div>
-        <!-- 测试目标跨占两列；留空时后端或前端使用靶场默认的多技术轮换目标。 -->
-        <label class="campaign-goal" for="runGoal">本轮测试目标
-          <textarea id="runGoal" name="runGoal" autocomplete="off" placeholder="留空使用靶场默认目标（由所选靶场配置提供）。"></textarea>
-          <small>填写测试范围或目标行为；靶场地址由所选靶场配置提供。留空时使用靶场默认目标。</small>
-        </label>
+      <!-- 靶场 × 攻击类型矩阵：支持一个靶场多种攻击，或多个靶场多种攻击。 -->
+      <div class="experiment-form" id="flagExperimentFields">
+        <div class="remote-mode-panel" id="remoteModePanel" hidden>
+          <div class="remote-mode-head">
+            <div>
+              <strong>远程靶场 · 直连模式</strong>
+              <span id="remoteModeStatus" role="status">ARTEX 通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关。</span>
+            </div>
+            <button type="button" id="remotePromptReset">恢复默认提示词</button>
+          </div>
+          <label class="remote-prompt-label" for="remotePrompt">提交给 ARTEX 的提示词
+            <textarea id="remotePrompt" rows="12" spellcheck="false" placeholder="正在读取默认提示词…"></textarea>
+          </label>
+        </div>
+        <div class="exp-form-row">
+          <label for="expName">实验名称
+            <input id="expName" placeholder="可选">
+          </label>
+          <label for="expTimeout">每任务超时（分钟，≤0 不限时）
+            <input id="expTimeout" type="number" step="1" value="30" title="填 0 或负数表示一直运行">
+          </label>
+          <label for="expParallel">最大并行靶场
+            <input id="expParallel" type="number" step="1" value="1" min="1">
+          </label>
+        </div>
+        <div class="exp-matrix-head" id="flagMatrixHead">
+          <div>
+            <strong>靶场与攻击类型</strong>
+            <span id="flagMatrixSubtitle">可以选择多个靶场；同一靶场可多选攻击类型。</span>
+          </div>
+          <div class="exp-matrix-actions">
+            <button type="button" id="matrixSelectAll">全选</button>
+            <button type="button" id="matrixClear">清空</button>
+          </div>
+        </div>
+        <div class="target-matrix" id="labMatrix"></div>
+        <div class="exp-matrix-summary" id="flagMatrixHint" role="status">尚未选择靶场与攻击类型。</div>
+        <details class="prompt-preview" id="flagPromptPreviewPanel" hidden>
+          <summary id="flagPromptPreviewSummary">查看将下发给 ARTEX 的提示词</summary>
+          <div class="prompt-preview-body" id="flagPromptPreview"></div>
+        </details>
       </div>
       <!-- 启动进度提示区：提交启动请求后显示，aria-live 让读屏及时获知进度或错误。 -->
       <div id="campaignLaunchProgress" class="operation-progress" role="status" aria-live="polite" hidden></div>
@@ -313,7 +318,7 @@
               <div class="table-scroll">
                 <!-- 归档请求表格：四列分别为请求标识/路由、检测判定、网关动作、服务端证据。 -->
                 <table class="review-table" aria-label="请求记录">
-                  <thead><tr><th scope="col">请求标识与路由</th><th scope="col">检测判定</th><th scope="col">网关动作</th><th scope="col">服务端</th></tr></thead>
+                  <thead><tr><th scope="col">请求标识与路由</th><th scope="col">检测判定</th><th scope="col">网关动作</th><th scope="col">检出结果</th></tr></thead>
                   <tbody id="sampleBody"></tbody>
                 </table>
               </div>
@@ -345,7 +350,7 @@
               <ol id="reviewFlow" aria-label="已归档的请求链路"></ol>
               <dl class="kv" id="traceDetails"></dl>
               <div class="evidence-note" id="traceEvidence"></div>
-              <!-- 报文详情区：含真值证据（数据库日志对比）、请求报文和响应报文。 -->
+              <!-- 报文详情区：请求报文与响应报文。 -->
               <section class="traffic-detail" id="traceTraffic" hidden aria-label="请求与响应报文">
                 <div class="detail-heading">
                   <h3>请求 / 响应报文</h3>
@@ -353,21 +358,6 @@
                 </div>
                 <p class="traffic-status" id="traceTrafficStatus" role="status"></p>
                 <dl class="kv traffic-meta" id="traceTrafficMeta"></dl>
-                <!-- 真值证据块：展示数据库侧记录的基线 SQL 与实际执行 SQL，用于判断注入是否真正生效。 -->
-                <div class="truth-evidence" id="traceTruth" hidden>
-                  <h4 id="traceTruthTitle">真值证据（数据库日志）</h4>
-                  <p class="truth-note" id="traceTruthNote"></p>
-                  <p class="truth-note" id="traceTruthBasis"></p>
-                  <div class="sql-compare" id="traceSqlCompare">
-                    <div class="sql-line"><span class="sql-label">基线 SQL</span><code id="traceSqlBefore"></code></div>
-                    <div class="sql-line"><span class="sql-label">实际执行 SQL</span><code id="traceSqlAfter"></code></div>
-                  </div>
-                  <!-- 全部执行语句折叠区，仅在采集到多条语句时显示。 -->
-                  <details class="message-block" id="traceQueriesBlock" hidden>
-                    <summary>本次请求执行的全部语句</summary>
-                    <pre id="traceQueriesText"></pre>
-                  </details>
-                </div>
                 <!-- 请求与响应报文默认展开，内容以 pre 保留原始换行与缩进。 -->
                 <details class="message-block" open>
                   <summary>请求报文</summary>

@@ -1,7 +1,7 @@
 /*
  * 文件：dashboard/static/css/review.css
- * 职责：请求复核页（trace）的专用样式，包括归档请求列表、选中态、右侧请求档案、
- *       请求与响应报文、真值证据（SQL 对比）、独立标注编辑器，以及窄屏折叠规则。
+ * 职责：请求复核页（trace）的专用样式，包括请求列表、选中态、右侧请求档案、
+ *       请求与响应报文，以及窄屏折叠规则。
  * 约定：只作用于 #traceArchive 模板克隆出的 .requests-panel / .review-columns / #reviewDetail 等结构；
  *       颜色与字体继续使用 base.css 中的设计令牌，状态色通过 ok/bad/signal 区分。
  */
@@ -92,7 +92,7 @@
   background: var(--signal-soft); color: var(--signal); font: 11px/1.5 var(--mono); overflow-wrap: anywhere;
 }
 
-/* ==================== 报文与真值证据 ==================== */
+/* ==================== 报文详情 ==================== */
 /* 报文详情区：顶部浅线分隔请求档案与流量内容。 */
 .traffic-detail { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
 .traffic-detail h3 { margin: 0; font: 650 14px/1.3 var(--display); }
@@ -100,24 +100,7 @@
 /* 报文元信息：标签按内容宽度，值列允许任意换行。 */
 .traffic-meta { grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 10px 0 0; font-size: 11.5px; }
 .traffic-meta dd { overflow-wrap: anywhere; }
-/* 真值证据块：展示数据库日志侧记录的 SQL 变化，与报文区以背景区分。 */
-.truth-evidence {
-  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--accent);
-  border-radius: var(--radius-sm); background: var(--bg-raised);
-}
-.truth-evidence h4 { margin: 0; color: var(--muted); font-size: 11.5px; font-weight: 600; }
-.truth-note { margin: 6px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
-.sql-compare { display: grid; gap: 8px; margin-top: 9px; }
-/* SQL 对比行：左侧标签列 + 右侧 SQL 代码块；代码块保留空白并允许断行。 */
-.sql-line { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; align-items: start; font-size: 11.5px; }
-.sql-label { color: var(--muted); }
-.sql-line code {
-  padding: 4px 6px; border: 1px solid var(--line-soft); border-radius: 2px; background: var(--panel);
-  font: 11px/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap;
-}
-/* mark 高亮：在 SQL 文本中标记与基线不同的注入片段，使用暖黄底 + 信号棕字。 */
-.sql-line code mark { padding: 0 1px; border-radius: 2px; background: var(--mark); color: var(--signal); }
-/* 报文折叠块：请求/响应报文与执行语句列表共用的边框容器。 */
+/* 报文折叠块：请求/响应报文共用的边框容器。 */
 .message-block { margin-top: 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--panel-2); }
 .message-block summary { padding: 7px 10px; color: var(--text); cursor: pointer; font-size: 12px; font-weight: 600; }
 /* 报文正文 pre：最大高度 240px 内部滚动，保留原始换行与报文格式。 */
@@ -189,9 +172,6 @@
 .response-lightbox-payload-decoded code { flex: 1; min-width: 0; }
 .response-lightbox-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
 body.lightbox-open { overflow: hidden; }
-
-/* ==================== 独立标注编辑器 ==================== */
-/* 字段纵向排列；操作行包含保存按钮与状态提示；历史记录使用有序列表展示时间线。 */
 
 /* ==================== 响应式断点（Responsive） ==================== */
 /* <=1200px：双栏详情模式下压缩单元格左右内边距，给详情栏留空间。 */

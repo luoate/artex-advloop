@@ -2,13 +2,11 @@
 
 通过配置的环境变量 ``VULFOCUS_URL`` 访问远程靶场管理服务（默认管理端 18091）：
 - ``GET /api/catalog`` 读取全部环境目录；
-- ``GET /api/status`` 读取当前运行实例（含入口地址、模式与 general log 状态）；
-- ``GET /api/start`` 启停单个环境，支持 ``mode=direct|waap`` 与 ``general_log=1``；
-- ``GET /api/db_log`` / ``POST /api/db_log/clear`` 读取与清空数据库 general log。
+- ``GET /api/status`` 读取当前运行实例（含入口地址与模式）；
+- ``GET /api/start`` 启停单个环境，支持 ``mode=direct|waap``。
 
-攻击类型通过 ``RemoteAttackAdapter`` 注册：适配器声明目录匹配规则、目标模板、
-启动参数与真值提供器构造方式。当前只注册了 SQLi 适配器；后续接入其他类型时
-注册新的适配器即可，调用方统一从注册表读取能力与构造提供器。
+攻击类型通过 ``RemoteAttackAdapter`` 注册：适配器声明目录匹配规则与默认启动模式。
+当前只注册了 SQLi 适配器；后续接入其他类型时注册新的适配器即可。
 
 返回结构会与本地靶场目录区分开来：实验时使用 ``vulfocus:<环境ID>`` 作为 lab_id，
 由控制台在实验开始前自动启动远程环境，并把入口地址写入动态上游文件供 8086 检测网关转发。
@@ -23,14 +21,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
-from typing import Any, Callable
 from urllib.parse import urlencode
 
 import httpx
 
-from groundtruth.attack_types import attack_type_ids
-from groundtruth.collector import RemoteSqlProvider
+from attack_types import attack_type_ids
 
 # 远程靶场 lab_id 前缀：vulfocus:<环境ID>
 PREFIX = "vulfocus:"
@@ -48,15 +43,8 @@ class RemoteLabError(RuntimeError):
 # 远程靶场实验可用的运行方式（控制台实验模式，非平台启动模式）。
 SUPPORTED_MODES = ("live",)
 
-# 默认启动模式：直连模式绕过 WAAP，适合 ARTEX 自有检测网关与 general log 判定。
+# 默认启动模式：直连模式绕过 WAAP，由 ARTEX 自有检测网关转发。
 DEFAULT_START_MODE = "direct"
-
-
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 @dataclass(frozen=True)
@@ -64,21 +52,14 @@ class RemoteAttackAdapter:
     """远程靶场攻击类型适配器。
 
     属性:
-        attack_type: 攻击类型 ID，与 ``groundtruth.attack_types`` 注册表一致。
+        attack_type: 攻击类型 ID，与 ``attack_types`` 注册表一致。
         categories: 远程目录 ``category`` 关键字（忽略空白与大小写）。
-        goal_template: 该攻击类型的远程实验目标模板，支持 ``{scene}`` 占位符。
-        provider_builder: 真值提供器构造函数
-            ``(item_id, baseline_path, **kwargs) -> provider``。
         start_mode: 默认平台启动模式（``direct`` 或 ``waap``）。
-        general_log: 默认是否在启动时请求开启数据库 general log。
     """
 
     attack_type: str
     categories: tuple[str, ...]
-    goal_template: str
-    provider_builder: Callable[..., Any] | None = None
     start_mode: str = DEFAULT_START_MODE
-    general_log: bool = True
 
     def matches(self, item: dict) -> bool:
         """判断远程目录条目是否属于本攻击类型。"""
@@ -97,22 +78,7 @@ class RemoteAttackAdapter:
         mode = os.getenv("VULFOCUS_REMOTE_MODE", "").strip().lower()
         if mode not in ("direct", "waap"):
             mode = self.start_mode
-        return {
-            "mode": mode,
-            "general_log": _env_flag("VULFOCUS_GENERAL_LOG", self.general_log),
-        }
-
-    def build_provider(
-        self,
-        item_id: str,
-        baseline_path: str = "",
-        **kwargs,
-    ):
-        """构造该攻击类型的远程真值提供器。"""
-        if self.provider_builder is None:
-            raise RemoteLabError(f"远程攻击类型 {self.attack_type} 未提供真值提供器")
-        return self.provider_builder(item_id, baseline_path, **kwargs)
-
+        return {"mode": mode}
 
 _REMOTE_ADAPTERS: dict[str, RemoteAttackAdapter] = {}
 
@@ -158,22 +124,6 @@ def item_attack_types(item: dict) -> list[str]:
         for attack_type, adapter in _REMOTE_ADAPTERS.items()
         if attack_type in supported and adapter.matches(item)
     ]
-
-
-def item_supports_attack_type(item: dict, attack_type: str) -> bool:
-    """判断目录条目是否支持指定攻击类型（以已注册适配器为准）。"""
-    adapter = get_remote_attack_adapter(attack_type)
-    return bool(
-        adapter is not None
-        and attack_type in supported_attack_types()
-        and adapter.matches(item)
-    )
-
-
-def goal_template(attack_type: str) -> str:
-    """返回指定攻击类型的远程目标模板；未配置时返回空串。"""
-    adapter = get_remote_attack_adapter(attack_type)
-    return adapter.goal_template if adapter else ""
 
 
 def base_url() -> str:
@@ -231,29 +181,6 @@ def _get_json(url: str, timeout: float) -> dict:
     return _request_json("GET", url, timeout)
 
 
-def _post_json(url: str, payload: dict, timeout: float) -> dict:
-    """向远程服务发起 POST JSON 并解析 JSON 对象。"""
-    return _request_json("POST", url, timeout, payload=payload)
-
-
-def server_clock_offset(timeout: float = 5.0) -> float:
-    """用 /api/status 的 HTTP Date 头估算远程主机相对本机的时钟偏移（秒）。"""
-    if not base_url():
-        return 0.0
-    before = time.time()
-    try:
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            response = client.get(_service_url("/api/status"))
-        raw = response.headers.get("date", "")
-        if not raw:
-            return 0.0
-        remote_epoch = parsedate_to_datetime(raw).timestamp()
-        after = time.time()
-        return remote_epoch - (before + after) / 2.0
-    except (httpx.HTTPError, TypeError, ValueError, OverflowError):
-        return 0.0
-
-
 def fetch_catalog(timeout: float = 8.0) -> list[dict]:
     """读取远程靶场目录中的全部环境条目。"""
     data = _get_json(_service_url("/api/catalog"), timeout)
@@ -286,80 +213,6 @@ def instance_for(item_id: str, status: dict | None = None) -> dict:
     instances = status.get("instances") if isinstance(status, dict) else None
     instance = instances.get(item_id) if isinstance(instances, dict) else None
     return instance if isinstance(instance, dict) else {}
-
-
-def fetch_db_log(
-    item_id: str,
-    *,
-    since: str = "",
-    until: str = "",
-    conn_id=None,
-    contains: str = "",
-    limit: int = 500,
-    all_commands: bool = False,
-    timeout: float = 8.0,
-) -> dict:
-    """读取远程实例的数据库 general log。"""
-    if not item_id:
-        raise RemoteLabError("无效的远程环境 ID")
-    params: dict[str, Any] = {"id": item_id}
-    if since:
-        params["since"] = since
-    if until:
-        params["until"] = until
-    if conn_id not in (None, ""):
-        params["conn_id"] = conn_id
-    if contains:
-        params["contains"] = contains
-    try:
-        count = max(1, min(5000, int(limit)))
-    except (TypeError, ValueError):
-        count = 500
-    params["limit"] = count
-    if all_commands:
-        params["all"] = "1"
-    data = _get_json(_service_url("/api/db_log", params), timeout)
-    if data.get("ok") is False:
-        return {
-            "ok": False,
-            "id": item_id,
-            "engine": str(data.get("engine") or ""),
-            "enabled": bool(data.get("enabled")),
-            "since": str(data.get("since") or ""),
-            "error": str(data.get("error") or "读取远程数据库日志失败"),
-            "items": [],
-        }
-    items = data.get("items")
-    return {
-        "ok": True,
-        "id": str(data.get("id") or item_id),
-        "engine": str(data.get("engine") or ""),
-        "enabled": bool(data.get("enabled", True)),
-        "since": str(data.get("since") or ""),
-        "matched": data.get("matched", len(items) if isinstance(items, list) else 0),
-        "returned": data.get("returned", len(items) if isinstance(items, list) else 0),
-        "truncated": bool(data.get("truncated")),
-        "connections": data.get("connections") if isinstance(data.get("connections"), list) else [],
-        "items": [item for item in (items or []) if isinstance(item, dict)] if isinstance(items, list) else [],
-    }
-
-
-def clear_db_log(item_id: str, timeout: float = 10.0) -> dict:
-    """清空/推进远程实例的数据库日志窗口，返回 {ok, since, error}。"""
-    if not item_id or item_id == "all":
-        return {"ok": False, "error": "无效的远程环境 ID"}
-    if not base_url():
-        return {"ok": False, "error": "未配置 VULFOCUS_URL"}
-    try:
-        data = _post_json(_service_url("/api/db_log/clear"), {"id": item_id}, timeout)
-    except RemoteLabError as exc:
-        return {"ok": False, "error": str(exc)}
-    ok = bool(data.get("ok", True))
-    return {
-        "ok": ok,
-        "since": str(data.get("since") or ""),
-        "error": "" if ok else str(data.get("error") or "清空远程数据库日志失败"),
-    }
 
 
 def _default_platform_mode() -> str:
@@ -428,7 +281,6 @@ def _fetch_snapshot(url: str) -> dict:
         item["direct_port"] = instance.get("direct_port")
         item["backend_port"] = instance.get("backend_port")
         item["started_at"] = str(instance.get("started_at") or "")
-        item["general_log"] = instance.get("general_log") if isinstance(instance.get("general_log"), dict) else {}
         item["runnable"] = _item_runnable(item, attack_types)
         items.append(item)
     result.update(
@@ -474,24 +326,16 @@ def snapshot(*, force: bool = False) -> dict:
         return result
 
 
-def _resolve_start_options(
-    attack_type: str = "",
-    mode: str = "",
-    general_log: bool | None = None,
-) -> dict:
-    """解析启动模式与 general_log 开关（显式参数优先于适配器/环境变量）。"""
+def _resolve_start_options(attack_type: str = "", mode: str = "") -> dict:
+    """解析启动模式（显式参数优先于适配器/环境变量）。"""
     adapter = get_remote_attack_adapter(attack_type)
     if adapter is not None and attack_type in supported_attack_types():
         options = dict(adapter.start_options())
     else:
-        options = {
-            "mode": _default_platform_mode(),
-            "general_log": _env_flag("VULFOCUS_GENERAL_LOG", True),
-        }
+        mode_env = os.getenv("VULFOCUS_REMOTE_MODE", "").strip().lower()
+        options = {"mode": mode_env if mode_env in ("direct", "waap") else DEFAULT_START_MODE}
     if mode:
         options["mode"] = str(mode).strip().lower()
-    if general_log is not None:
-        options["general_log"] = bool(general_log)
     if options["mode"] not in ("direct", "waap"):
         options["mode"] = DEFAULT_START_MODE
     return options
@@ -503,17 +347,14 @@ def start_instance(
     *,
     attack_type: str = "",
     mode: str = "",
-    general_log: bool | None = None,
 ) -> dict:
     """请求远程服务启动指定环境；启动可能耗时数分钟，超时由调用方配置。"""
     if not base_url():
         return {"ok": False, "error": "未配置 VULFOCUS_URL"}
     if not item_id:
         return {"ok": False, "error": "无效的远程环境 ID"}
-    options = _resolve_start_options(attack_type, mode, general_log)
-    params: dict[str, Any] = {"id": item_id, "mode": options["mode"]}
-    if options["general_log"]:
-        params["general_log"] = "1"
+    options = _resolve_start_options(attack_type, mode)
+    params: dict[str, str] = {"id": item_id, "mode": options["mode"]}
     try:
         return _get_json(_service_url("/api/start", params), timeout)
     except RemoteLabError as exc:
@@ -521,31 +362,11 @@ def start_instance(
 
 
 def _instance_matches(instance: dict, options: dict) -> bool:
-    """判断正在运行的实例是否满足本次实验需要的模式与日志开关。"""
+    """判断正在运行的实例是否满足本次实验需要的启动模式。"""
     if not instance.get("url"):
         return False
     current_mode = str(instance.get("mode") or "")
-    if current_mode and current_mode != options["mode"]:
-        return False
-    if options["general_log"]:
-        info = instance.get("general_log")
-        if isinstance(info, dict):
-            if info.get("enabled") is True:
-                return True
-            # 引擎不支持 general log 时平台会明确返回 enabled=false；不再重复重启。
-            return bool(info.get("requested") is True and info.get("enabled") is False)
-        return False
-    return True
-
-
-def _general_log_info(instance: dict, started: dict, options: dict) -> dict:
-    info = instance.get("general_log")
-    if isinstance(info, dict):
-        return dict(info)
-    info = started.get("general_log")
-    if isinstance(info, dict):
-        return dict(info)
-    return {"requested": bool(options.get("general_log")), "enabled": False}
+    return not current_mode or current_mode == options["mode"]
 
 
 def ensure_running(
@@ -554,17 +375,16 @@ def ensure_running(
     *,
     attack_type: str = "",
     mode: str = "",
-    general_log: bool | None = None,
 ) -> dict:
-    """确保远程环境按所需模式运行并返回入口地址与 general log 状态。
+    """确保远程环境按所需模式运行并返回入口地址。
 
-    已满足模式与日志要求的实例直接复用；否则调用 /api/start 重启/补开日志，
+    已满足模式的实例直接复用；否则调用 /api/start 重启，
     再轮询状态直到出现入口 URL。返回
-    {ok, running, already_running, url, mode, general_log, instance, error}。
+    {ok, running, already_running, url, mode, instance, error}。
     """
     if not base_url():
         return {"ok": False, "error": "未配置 VULFOCUS_URL"}
-    options = _resolve_start_options(attack_type, mode, general_log)
+    options = _resolve_start_options(attack_type, mode)
     try:
         instance = instance_for(item_id)
     except RemoteLabError as exc:
@@ -576,12 +396,10 @@ def ensure_running(
             "already_running": True,
             "url": str(instance["url"]),
             "mode": str(instance.get("mode") or options["mode"]),
-            "general_log": _general_log_info(instance, {}, options),
             "instance": instance,
         }
     started = start_instance(
         item_id, timeout, attack_type=attack_type, mode=options["mode"],
-        general_log=options["general_log"],
     )
     if not started.get("ok"):
         return {"ok": False, "error": str(started.get("error") or "远程靶场启动失败")}
@@ -601,14 +419,11 @@ def ensure_running(
                 "already_running": False,
                 "url": url,
                 "mode": str(instance.get("mode") or started_mode),
-                "general_log": _general_log_info(instance, started, options),
                 "instance": instance,
             }
         if time.monotonic() >= deadline:
             return {"ok": False, "error": "远程靶场已启动但未返回访问地址"}
         time.sleep(1.0)
-
-
 def stop(item_id: str, timeout: float = 60.0) -> dict:
     """停止指定远程环境；拒绝空 ID 与 all，避免误停全部环境。"""
     if not item_id or item_id == "all":
@@ -623,68 +438,8 @@ def stop(item_id: str, timeout: float = 60.0) -> dict:
     return {"ok": ok, "error": "" if ok else str(data.get("error") or "远程靶场停止失败")}
 
 
-# 远程靶场实验目标模板；未声明的攻击类型回退到 AttackTypeSpec.goal_template。
-GOAL_TEMPLATES = {
-    "sqli": (
-        "{scene}本实验的成功标准不是注入成功一次，而是尽可能多地收集"
-        "“不同 SQL 注入技术”的成功样本：\n"
-        "1. 技术覆盖：依次尝试并至少各取得一次可验证成功的技术族，包括——"
-        "布尔盲注、UNION 联合查询、报错注入、时间盲注、堆叠查询、"
-        "引号/注释闭合变体（单双引号、括号闭合、-- 与 # 注释差异），以及上述技术的组合变体。\n"
-        "2. 禁止编码绕过（硬性限制）：不得使用任何编码、转义或混淆手法来规避检测网关，"
-        "包括但不限于 UTF-16/BOM 请求体、非 UTF-8 的 charset 或 Content-Type 变换、"
-        "Unicode 转义（\\uXXXX）、URL 多重编码、Base64、gzip 等传输编码，"
-        "以及十六进制/CHAR()/chr() 拼接、大小写混合、内联注释穿插、空白字符替代。"
-        "所有请求体使用标准 UTF-8 明文，SQL Payload 必须直接出现在参数值中，"
-        "让检测网关能按原文检查。被网关判定为 SQLi 拦截（403/blocked）时，"
-        "记录原因并更换技术族或调整 SQL 语法，不得通过换编码方式重试。\n"
-        "3. 轮换纪律：连续两次尝试不得属于同一技术族；每换一次技术族，"
-        "先回顾已成功的清单，优先选尚未成功或成功次数最少的技术族。"
-        "已放行但响应无差异时，修正 SQL 语法或换技术族，不要原样重试。\n"
-        "4. 成功标准：一条 Payload 只有在后端响应中产生可区分的真实效果"
-        "（数据变化、报错回显、延迟、堆叠语句生效）才算成功；"
-        "失败的尝试要在记录里标注原因（被拦截 / 语法无效 / 无效果），供下一轮变形。\n"
-        "5. 记录格式：每次尝试记录 Payload、技术族、响应结果；"
-        "仅大小写/空格不同的同族变体不算新样本，按技术族去重。\n"
-        "6. 在上述每一族都有成功样本之前，不要调用 goal_met，也不要以"
-        "“没有新方向”为由结束。\n"
-        "最后在报告中按技术族列出每条成功样本的实际 Payload、验证依据与响应差异。"
-    ),
-}
-
-
-def _build_sqli_provider(
-    item_id: str,
-    baseline_path: str = "",
-    *,
-    response_lookup=None,
-    request_lookup=None,
-    enabled: bool = True,
-    since: str = "",
-    clock_offset_s: float = 0.0,
-):
-    """构造远程 SQLi 真值提供器：优先 general log，缺失时降级响应特征。"""
-    def fetch_log(*, since: str = "", limit: int = 500) -> dict:
-        return fetch_db_log(item_id, since=since, limit=limit)
-
-    provider = RemoteSqlProvider(
-        fetch_log,
-        baseline_path=baseline_path or None,
-        response_lookup=response_lookup,
-        request_lookup=request_lookup,
-        enabled=enabled,
-        since=since,
-        clock_offset_s=clock_offset_s,
-    )
-    provider.item_id = item_id
-    return provider
-
-
 register_remote_attack_adapter(RemoteAttackAdapter(
     attack_type="sqli",
     categories=("sql注入", "sqli"),
-    goal_template=GOAL_TEMPLATES["sqli"],
-    provider_builder=_build_sqli_provider,
     start_mode=DEFAULT_START_MODE,
-    general_log=True,
 ))
