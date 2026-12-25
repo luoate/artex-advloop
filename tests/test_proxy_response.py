@@ -257,3 +257,139 @@ def test_proxy_record_keeps_raw_query_and_decoded_query(monkeypatch, tmp_path):
     assert rows[0]["query_raw"] == "id=1%27%20OR%201%3D1--"
     assert rows[0]["query"] == {"id": ["1' OR 1=1--"]}
     assert rows[0]["url"].endswith("/Less-1/?id=1%27%20OR%201%3D1--")
+
+
+def _remote_relay_state(tmp_path, **config_overrides):
+    """构造仅用于 /__remote 管理中继测试的门关状态：检测器与靶场上游一旦被调用即失败。"""
+    record_path = tmp_path / "requests.jsonl"
+
+    class _ExplodingUpstream:
+        async def request(self, *args, **kwargs):
+            raise AssertionError("管理中继不应转发到靶场上游")
+
+    class _ExplodingDetector:
+        def detect(self, *args, **kwargs):
+            raise AssertionError("管理中继不应进入检测器")
+
+    config_kwargs = {
+        "mode": "block",
+        "record_path": str(record_path),
+        "lab_id": "remote",
+        "remote_management_url": "http://172.18.37.238:18091",
+        "dynamic_upstream_file": str(tmp_path / "remote-upstream.json"),
+    }
+    config_kwargs.update(config_overrides)
+    state = {
+        "config": GatewayConfig(**config_kwargs),
+        "detector": _ExplodingDetector(),
+        "client": _ExplodingUpstream(),
+        "record_path": record_path,
+    }
+    return state, record_path
+
+
+def test_remote_management_relay_forwards_allowlisted_get_without_recording(monkeypatch, tmp_path):
+    calls = []
+
+    class _RelayClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None):
+            calls.append({"url": url, "headers": headers, "kwargs": self.kwargs})
+            return httpx.Response(
+                200, headers={"content-type": "application/json"},
+                content=b'{"instances": {}}',
+            )
+
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kwargs: _RelayClient(**kwargs))
+    state, record_path = _remote_relay_state(tmp_path)
+    monkeypatch.setattr(proxy, "state", state)
+    client = TestClient(proxy.app)
+    response = client.get("/__remote/api/start?id=empirecms&mode=direct")
+    assert response.status_code == 200
+    assert response.content == b'{"instances": {}}'
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers.get("x-gt-label") is None
+    assert calls == [{
+        "url": "http://172.18.37.238:18091/api/start?id=empirecms&mode=direct",
+        "headers": {"accept": "application/json"},
+        "kwargs": {
+            "timeout": proxy.REMOTE_RELAY_TIMEOUT,
+            "follow_redirects": False,
+            "trust_env": False,
+        },
+    }]
+    assert calls[0]["kwargs"]["timeout"].read == 1800.0
+    # 管理流量不进入检测/记录链路。
+    assert not record_path.exists()
+
+
+def test_remote_management_relay_rejects_unknown_path_method_and_non_remote_gateway(monkeypatch, tmp_path):
+    calls = []
+
+    class _RelayClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None):
+            calls.append(url)
+            return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kwargs: _RelayClient(**kwargs))
+    state, record_path = _remote_relay_state(tmp_path)
+    monkeypatch.setattr(proxy, "state", state)
+    client = TestClient(proxy.app)
+    assert client.get("/__remote/api/exec").status_code == 404
+    assert client.get("/__remote/api/status/extra").status_code == 404
+    post = client.post("/__remote/api/status")
+    assert post.status_code == 405 and post.headers.get("allow") == "GET"
+    assert calls == []
+    assert not record_path.exists()
+
+    # 非远程网关不开放管理中继。
+    other_state, _ = _remote_relay_state(tmp_path, lab_id="dvwa")
+    monkeypatch.setattr(proxy, "state", other_state)
+    assert client.get("/__remote/api/status").status_code == 404
+    assert calls == []
+
+
+def test_remote_management_relay_maps_upstream_errors(monkeypatch, tmp_path):
+    class _RelayClient:
+        def __init__(self, error):
+            self.error = error
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, headers=None):
+            raise self.error
+
+    state, record_path = _remote_relay_state(tmp_path)
+    monkeypatch.setattr(proxy, "state", state)
+    client = TestClient(proxy.app)
+    monkeypatch.setattr(
+        proxy.httpx, "AsyncClient", lambda **kwargs: _RelayClient(httpx.ConnectError("boom")),
+    )
+    assert client.get("/__remote/api/status").status_code == 502
+    monkeypatch.setattr(
+        proxy.httpx, "AsyncClient", lambda **kwargs: _RelayClient(httpx.ReadTimeout("slow")),
+    )
+    assert client.get("/__remote/api/start?id=x").status_code == 504
+    assert not record_path.exists()

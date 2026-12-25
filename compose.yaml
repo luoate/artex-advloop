@@ -35,6 +35,8 @@ services:
       # 控制台修改或切换检测服务后无需重启本容器即可生效。
       ADVLOOP_NETWORK_MODE: compose
       GATEWAY_RECORD: dataset/raw/requests.jsonl
+      # 8086 远程网关的 /__remote/ 管理中继上游（远程靶场管理接口 18091）。
+      GATEWAY_REMOTE_MANAGEMENT_URL: ${VULFOCUS_URL:-}
     volumes:
       - ./config:/app/config:ro
       - ./.local:/app/.local

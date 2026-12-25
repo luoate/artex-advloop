@@ -30,6 +30,8 @@ let fullRequestId = 0;
 let livePending = null;
 // 实时状态成功更新计数（逻辑版本号），用于在全量请求返回时检测期间是否发生过实时更新。
 let liveRevision = 0;
+// 上一次实时响应中处于运行状态的实验 ID 集合，用于发现实验结束并触发完整状态刷新。
+let liveRunningIds = new Set();
 // 订阅者集合：app.js 注册后每次 emit() 都会收到最新 data。
 const listeners = new Set();
 
@@ -134,8 +136,10 @@ async function readState(force = false) {
             ? { ...result.campaign, ...data.campaign }
             : data.campaign;
         }
-        // running 属于高频变化字段，保留实时轮询得到的值。
+        // running / 运行中实验列表 / 并发占用元数据属于高频变化字段，保留实时轮询得到的值。
         result.running = data.running;
+        result.running_ids = data.running_ids;
+        result.running_experiments = data.running_experiments;
       }
       data = result;
       environmentError = "";
@@ -166,21 +170,48 @@ async function readLiveState() {
   // 并发去重：已有实时请求在途时复用同一 Promise。
   if (livePending) return livePending;
   livePending = (async () => {
+    let finished = [];
     try {
       const live = await api("/api/campaign-live", { signal: AbortSignal.timeout(8000) });
       // 首次实时响应前若仍无任何数据，先构造一个只有索引标记的空壳，便于后续字段合并。
       if (!data) data = { campaign: null, campaigns: [], indexOnly: true };
-      if (live.campaign?.campaign_id) {
-        const campaign = live.campaign;
-        const previous = (data.campaigns || []).find(item => item.campaign_id === campaign.campaign_id);
-        // 实时接口可能不返回 review_revision，沿用同 ID 旧记录中的值，避免复核状态倒退。
+      const liveCampaigns = Array.isArray(live.campaigns) ? live.campaigns : [];
+      const runningIds = Array.isArray(live.running_ids)
+        ? live.running_ids.filter(Boolean)
+        : (live.running && live.campaign?.campaign_id ? [live.campaign.campaign_id]
+          : liveCampaigns.map(item => item.campaign_id).filter(Boolean));
+      // 按 campaign_id 合并实时实验对象，保留同 ID 旧记录中的 review_revision。
+      const merged = new Map((data.campaigns || []).map(item => [item.campaign_id, item]));
+      for (const campaign of [...liveCampaigns, ...(live.campaign ? [live.campaign] : [])]) {
+        if (!campaign?.campaign_id) continue;
+        const previous = merged.get(campaign.campaign_id);
         if (previous?.review_revision && !campaign.review_revision) {
           campaign.review_revision = previous.review_revision;
         }
-        data.campaign = campaign;
-        // 把当前实验放在列表首位，并过滤旧列表中的同 ID 条目，保证无重复。
-        data.campaigns = [campaign, ...(data.campaigns || []).filter(item => item.campaign_id !== campaign.campaign_id)];
+        merged.set(campaign.campaign_id, campaign);
       }
+      // 顺序：运行中实验（最新启动在前）、当前实验、其余历史实验。
+      const ordered = [];
+      const seen = new Set();
+      for (const id of [...runningIds].reverse()) {
+        if (merged.has(id) && !seen.has(id)) { ordered.push(merged.get(id)); seen.add(id); }
+      }
+      if (live.campaign?.campaign_id && merged.has(live.campaign.campaign_id)
+        && !seen.has(live.campaign.campaign_id)) {
+        ordered.push(merged.get(live.campaign.campaign_id));
+        seen.add(live.campaign.campaign_id);
+      }
+      for (const [id, campaign] of merged) {
+        if (!seen.has(id)) ordered.push(campaign);
+      }
+      data.campaigns = ordered;
+      if (live.campaign?.campaign_id) data.campaign = merged.get(live.campaign.campaign_id);
+      const nextRunning = new Set(runningIds);
+      // 上一轮还在运行、本轮已不在运行列表中的实验需要刷新为最终状态。
+      finished = [...liveRunningIds].filter(id => !nextRunning.has(id));
+      liveRunningIds = nextRunning;
+      data.running_ids = runningIds;
+      if (Array.isArray(live.running_experiments)) data.running_experiments = live.running_experiments;
       data.running = Boolean(live.running);
       liveError = "";
       // 版本号递增：若 /api/state 正在途中，返回时会据此触发字段合并。
@@ -191,6 +222,10 @@ async function readLiveState() {
       liveError = cause.message || "实验状态读取失败";
     }
     emit();
+    // 有实验结束时，若当前实验不是该实验则后台拉取完整状态更新历史列表与占用信息。
+    if (finished.some(id => id !== data?.campaign?.campaign_id)) {
+      readState(true);
+    }
     return data;
   })().finally(() => { livePending = null; });
   return livePending;

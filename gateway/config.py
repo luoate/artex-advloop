@@ -85,6 +85,8 @@ class GatewayConfig:
         attack_types: 该网关实例显式启用的攻击类型（GATEWAY_ATTACK_TYPES，逗号分隔）。
             空元组表示未显式限制：无活动 campaign 时评估全部已注册类型，
             活动 campaign 存在时仅评估其声明的类型。
+        remote_management_url: 远程靶场管理接口（VULFOCUS_URL / GATEWAY_REMOTE_MANAGEMENT_URL）；
+            仅远程网关（lab_id=remote）用它提供 /__remote/ 白名单管理中继，其他网关忽略。
     """
 
     mode: str = "block"
@@ -97,6 +99,7 @@ class GatewayConfig:
     dynamic_upstream_file: str = ""
     lab_id: str = ""
     attack_types: tuple[str, ...] = ()
+    remote_management_url: str = ""
 
     def __post_init__(self) -> None:
         kinds = tuple(self.attack_types or ())
@@ -116,6 +119,7 @@ class GatewayConfig:
             - record_path: ``GATEWAY_RECORD``，未设置时默认 ``dataset/raw/requests.jsonl``。
             - dynamic_upstream_file: 仅来自 ``GATEWAY_DYNAMIC_UPSTREAM_FILE``（远程靶场网关）。
             - lab_id: 来自 ``GATEWAY_LAB_ID``（该网关对应的靶场标识）。
+            - remote_management_url: 优先 ``GATEWAY_REMOTE_MANAGEMENT_URL``，其次 ``VULFOCUS_URL``。
 
         参数：
             root: 项目根目录，用于定位 .local/detector.json；None 表示按模块位置推断。
@@ -142,6 +146,10 @@ class GatewayConfig:
             attack_types=tuple(
                 item.strip() for item in os.getenv("GATEWAY_ATTACK_TYPES", "").split(",")
                 if item.strip()
+            ),
+            remote_management_url=(
+                os.getenv("GATEWAY_REMOTE_MANAGEMENT_URL", "").strip()
+                or os.getenv("VULFOCUS_URL", "").strip()
             ),
         )
 

@@ -125,6 +125,12 @@ def _gateway_env(root: Path, settings: dict, item: tuple[int, str, str, str]) ->
     })
     if lab == REMOTE_GATEWAY_LABEL:
         env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE
+        management = (
+            os.getenv("GATEWAY_REMOTE_MANAGEMENT_URL", "").strip()
+            or os.getenv("VULFOCUS_URL", "").strip()
+        )
+        if management:
+            env["GATEWAY_REMOTE_MANAGEMENT_URL"] = management
     return env
 
 

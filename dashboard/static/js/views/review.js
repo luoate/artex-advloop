@@ -17,7 +17,7 @@
  */
 import { api } from "../core/api.js";
 import { $, badge, buttonBusy, count, el, escapeHtml, prepareFields, selectOptions, text } from "../core/dom.js";
-import { archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
+import { applyOriginTag, archiveChoice, chooseArchive, findCampaign } from "../core/campaigns.js";
 import { getState } from "../core/store.js";
 import { toast } from "../core/toast.js";
 
@@ -915,6 +915,8 @@ export function mountReview(params = null) {
   const state = getState();
   const next = archiveChoice(state);
   const campaign = findCampaign(state, next);
+  // 请求复核标题栏同步标识当前实验来源（临时远程 / 远程 / 本地）。
+  applyOriginTag($("reviewOriginTag"), campaign);
   // 缓存签名包含轮次 ID、复核版本号、结束时间与阶段：任一项变化都需要重新加载。
   const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage]);
   const changedId = next !== campaignId;

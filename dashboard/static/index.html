@@ -62,7 +62,7 @@
     </header>
     <!-- 临时远程测试路由（/remote）提示条：默认隐藏，仅远程模式显示。 -->
     <p class="remote-route-banner" id="remoteRouteBanner" hidden>
-      远程靶场测试 · ARTEX 按提示词通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关；下方实验、历史与请求复核复用同一套界面。
+      远程靶场测试 · ARTEX 按提示词经 8086 管理接口中继以直连模式启停环境，攻击请求统一发往 8086 检测网关；下方实验、历史与请求复核复用同一套界面。
     </p>
 
     <!-- ==================== 页面：实验总览（overview） ==================== -->
@@ -75,7 +75,14 @@
           <!-- 运行提示条：实验运行期间显示注意事项，默认由 hidden 隐藏。 -->
           <p class="page-sub run-notice" id="overviewRunNotice" role="status" hidden></p>
         </div>
-        <button type="button" class="primary" id="openCampaign" disabled>新建实验</button>
+        <div class="overview-actions">
+          <!-- 靶场入口切换：本地靶场（/）与远程靶场（/remote）可同时运行实验，点击切换入口页面。 -->
+          <nav class="lab-mode-switch" aria-label="靶场入口切换">
+            <a href="/" id="labModeLocal"><span>本地靶场</span><span class="lab-mode-count" id="labModeLocalCount" hidden></span></a>
+            <a href="/remote" id="labModeRemote"><span>远程靶场</span><span class="lab-mode-count" id="labModeRemoteCount" hidden></span></a>
+          </nav>
+          <button type="button" class="primary" id="openCampaign" disabled>新建实验</button>
+        </div>
       </div>
 
       <!-- 顶部两栏：左侧为所选实验与 Token 用量，右侧为 ARTEX 运行面板。 -->
@@ -83,12 +90,17 @@
         <!-- 所选实验面板：展示 campaignKv 键值对、停止按钮、Token 统计和可折叠运行日志。 -->
         <section class="panel current-campaign-panel">
           <div class="panel-h">
-            <div class="panel-title"><h3>所选实验</h3><span class="tag" id="stageTag">空闲</span></div>
+            <div class="panel-title"><h3>所选实验</h3><span class="tag origin-tag" id="originTag" hidden></span><span class="tag" id="stageTag">空闲</span></div>
             <button type="button" class="danger" id="runStop" hidden disabled>停止当前实验</button>
           </div>
           <div class="panel-b">
             <!-- 实验基本信息（ID、模式、状态、目标等）由 overview.js 动态生成 dt/dd。 -->
             <dl class="kv" id="campaignKv"></dl>
+            <!-- 自动注入的 flag 折叠区：按本地靶场展示本次实验生成的唯一 flag 与注入状态。 -->
+            <details class="prompt-panel flag-panel" id="campaignFlagsPanel" hidden>
+              <summary id="campaignFlagsSummary">查看自动注入的 flag</summary>
+              <div class="flag-list" id="campaignFlags"></div>
+            </details>
             <!-- 实际下发给 ARTEX 的提示词折叠区：按任务展示。 -->
             <details class="prompt-panel" id="campaignPromptsPanel" hidden>
               <summary id="campaignPromptsSummary">查看下发给 ARTEX 的提示词</summary>
@@ -184,13 +196,13 @@
         <div class="table-scroll">
           <table class="history" aria-label="历史实验">
             <thead><tr>
-              <th scope="col">ID</th><th scope="col">靶场</th><th scope="col">攻击类型</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
+              <th scope="col">ID</th><th scope="col" title="临时远程靶场实验 / 远程靶场实验 / 本地靶场实验">实验类型</th><th scope="col">靶场</th><th scope="col">攻击类型</th><th scope="col">模式</th><th scope="col" title="实验启动时的检测网关配置（检测器 · 模式 · 阈值）">检测网关</th><th scope="col">状态</th>
               <th scope="col" class="mono" title="网关录制的请求数 / 未检出数">请求 / 未检出</th>
               <th scope="col" class="mono" title="检测器判定为攻击类型的请求数">已检出</th>
               <th scope="col" title="真实攻击模式使用的 LLM 模型">LLM</th>
               <th scope="col">归档文件</th><th scope="col">开始时间</th><th scope="col" title="实验结束前的耗时按当前时间实时刷新">耗时</th><th scope="col">操作</th>
             </tr></thead>
-            <tbody id="historyBody"><tr><td colspan="13" class="empty">暂无记录</td></tr></tbody>
+            <tbody id="historyBody"><tr><td colspan="14" class="empty">暂无记录</td></tr></tbody>
           </table>
         </div>
         <!-- 历史分页器：按钮通过 data-history-page 属性供脚本委托处理。 -->
@@ -218,7 +230,7 @@
           <div class="remote-mode-head">
             <div>
               <strong>远程靶场 · 直连模式</strong>
-              <span id="remoteModeStatus" role="status">ARTEX 通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关。</span>
+              <span id="remoteModeStatus" role="status">ARTEX 经 8086 管理接口中继以直连模式启停环境，攻击请求统一发往 8086 检测网关。</span>
             </div>
             <button type="button" id="remotePromptReset">恢复默认提示词</button>
           </div>
@@ -290,6 +302,7 @@
         <div class="panel-h">
           <div class="panel-title">
             <h3>请求复核</h3>
+            <span class="tag origin-tag" id="reviewOriginTag" hidden></span>
             <span class="tag" id="sampleTag"></span>
             <span class="requests-live-status" id="sampleLiveStatus" role="status"></span>
           </div>

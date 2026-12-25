@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import threading
 import time
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.flag_requests import (
@@ -16,7 +19,8 @@ from gateway import proxy
 from gateway.config import GatewayConfig
 from gateway.detector import RulesDetector
 from loop.flag_experiments import (
-    FlagExperimentManager, expand_targets, load_experiment, make_experiment,
+    FlagExperimentManager, ensure_experiment_flags, expand_targets,
+    load_experiment, make_experiment,
 )  # expand_targets 仍导出供调用方复用
 
 
@@ -226,6 +230,170 @@ def test_original_overview_is_homepage():
     assert "新建对抗实验" in overview.text
 
 
+def test_manager_allows_local_and_remote_concurrently_and_blocks_conflicts(tmp_path):
+    from loop.flag_experiments import FlagExperimentManager, make_remote_prompt_experiment
+
+    release = threading.Event()
+
+    class FakeArtex:
+        def __init__(self):
+            self.next_id = 1
+
+        def create_task(self, **kwargs):
+            task_id = str(self.next_id)
+            self.next_id += 1
+            return {"id": task_id, "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            while not release.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    return {"status": "stopped_by_user"}
+                time.sleep(0.01)
+            return {"status": "done"}
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lambda lab_id: {"ok": True, "running": True},
+        lab_stop=lambda lab_id: {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    local = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}], timeout_min=1)
+    remote = make_remote_prompt_experiment("远程直连提示词", timeout_min=1)
+    manager.start(local)
+    manager.start(remote)
+    assert manager.running_ids() == [local["experiment_id"], remote["experiment_id"]]
+    assert manager.current_id() == remote["experiment_id"]
+    assert manager.lab_busy("dvwa") and manager.lab_busy("remote")
+    # 同一本地靶场或第二个远程实验都会冲突；不同靶场的本地/远程实验可并发。
+    with pytest.raises(RuntimeError, match="占用"):
+        manager.start(make_experiment([{"lab_id": "dvwa", "attack_types": ["xss"]}]))
+    with pytest.raises(RuntimeError, match="远程靶场网关"):
+        manager.start(make_remote_prompt_experiment("第二个远程实验"))
+    # 只停止本地实验，远程实验继续运行。
+    assert manager.stop(local["experiment_id"]) == {
+        "ok": True, "experiment_id": local["experiment_id"],
+    }
+    deadline = time.monotonic() + 5
+    while manager.is_running(local["experiment_id"]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not manager.is_running(local["experiment_id"])
+    assert manager.is_running(remote["experiment_id"])
+    release.set()
+    assert manager.wait_idle(5)
+    assert load_experiment(local["experiment_id"], tmp_path / "experiments")["stage"] == "stopped"
+    assert load_experiment(remote["experiment_id"], tmp_path / "experiments")["stage"] == "done"
+    assert not manager.running()
+
+
+def test_live_and_stop_api_support_concurrent_experiments(monkeypatch):
+    from dashboard import server
+    from loop.flag_experiments import make_remote_prompt_experiment
+
+    local = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}])
+    remote = make_remote_prompt_experiment("远程直连提示词")
+    local_id, remote_id = local["experiment_id"], remote["experiment_id"]
+    experiments = {local_id: local, remote_id: remote}
+
+    class FakeManager:
+        def __init__(self):
+            self.running_map = {local_id: True, remote_id: True}
+            self.stopped = []
+
+        def running(self):
+            return any(self.running_map.values())
+
+        def current_id(self):
+            return remote_id
+
+        def running_ids(self):
+            return [eid for eid, active in self.running_map.items() if active]
+
+        def is_running(self, experiment_id):
+            return bool(self.running_map.get(experiment_id))
+
+        def lab_busy(self, lab_id):
+            return False
+
+        def stop(self, experiment_id=None):
+            if not experiment_id or not self.running_map.get(experiment_id):
+                return {"ok": False, "error": "该实验未在运行"}
+            self.running_map[experiment_id] = False
+            self.stopped.append(experiment_id)
+            return {"ok": True, "experiment_id": experiment_id}
+
+        def start(self, experiment):
+            return experiment
+
+    fake = FakeManager()
+    monkeypatch.setattr(server, "flag_manager", fake)
+    monkeypatch.setattr(server, "load_flag_experiment", lambda experiment_id: experiments.get(experiment_id))
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+
+    client = TestClient(server.app)
+    live = client.get("/api/campaign-live")
+    assert live.status_code == 200, live.text
+    data = live.json()
+    assert data["running"] is True
+    assert data["running_ids"] == [local_id, remote_id]
+    assert data["campaign"]["campaign_id"] == remote_id
+    assert {item["campaign_id"] for item in data["campaigns"]} == {local_id, remote_id}
+    by_origin = {item["origin"]: item for item in data["running_experiments"]}
+    assert by_origin["remote_prompt"]["remote"] is True
+    assert by_origin["remote_prompt"]["labs"] == ["remote"]
+    assert by_origin["local"]["remote"] is False
+    assert by_origin["local"]["labs"] == ["dvwa"]
+
+    # 停止较旧的本地实验（不是 current_id）也只停止该实验，远程实验继续运行。
+    stop = client.post(f"/api/campaigns/{local_id}/stop")
+    assert stop.status_code == 200, stop.text
+    assert stop.json() == {"ok": True, "experiment_id": local_id}
+    assert fake.stopped == [local_id]
+    assert fake.running_map[remote_id] is True
+    assert client.post(f"/api/campaigns/{local_id}/stop").status_code == 409
+    assert client.delete(f"/api/campaigns/{remote_id}").status_code == 409
+
+
+def test_remote_create_experiment_not_blocked_by_local_running(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import remote_labs, server
+
+    class FakeManager:
+        def __init__(self):
+            self.started = []
+
+        def running(self):
+            return True
+
+        def current_id(self):
+            return "e-local"
+
+        def start(self, experiment):
+            self.started.append(experiment)
+            return experiment
+
+    fake = FakeManager()
+    monkeypatch.setattr(server, "flag_manager", fake)
+    monkeypatch.setattr(server, "_ensure_session", lambda: None)
+    monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=True))
+    monkeypatch.setattr(server, "_llm_state", lambda: {"configured": True, "model": "fake"})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {"ok": True})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": "http://172.22.160.1:8086")
+    monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": True, "rule": "-s 172.30.0.0/16 -d 172.18.37.238/32 -j REJECT", "error": "",
+    })
+    client = TestClient(server.app)
+    response = client.post("/api/remote/experiments", json={"name": "remote-concurrent"})
+    assert response.status_code == 200, response.text
+    assert fake.started and fake.started[-1]["kind"] == "remote_prompt"
+
+
 def test_flag_experiment_maps_to_old_overview_shape(monkeypatch):
     from dashboard import server
 
@@ -251,12 +419,28 @@ def test_flag_experiment_maps_to_old_overview_shape(monkeypatch):
     view = server._flag_experiment_view(experiment)
     assert view["campaign_id"] == experiment["experiment_id"]
     assert view["attack_type"] == "sqli, xss"
+    assert (view["origin"], view["origin_label"]) == ("local", "本地靶场实验")
     assert view["detection_summary"]["detected"] == 1
     assert view["detection_summary"]["undetected"] == 1
     review = server._flag_live_review_data(experiment, category="undetected")
     assert review["counts"] == {"all": 2, "undetected": 1, "detected": 1}
     assert [item["request_id"] for item in review["items"]] == ["r-old"]
     assert review["items"][0]["server_outcome"] == "undetected"
+
+
+def test_flag_experiment_view_marks_origin(monkeypatch):
+    from dashboard import server
+    from loop.flag_experiments import make_remote_prompt_experiment
+
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    remote = server._flag_experiment_view(make_remote_prompt_experiment("远程直连提示词"))
+    assert (remote["origin"], remote["origin_label"]) == ("remote_prompt", "临时远程靶场实验")
+    vulfocus = server._flag_experiment_view(
+        make_experiment([{"lab_id": "vulfocus:demo", "attack_types": ["xss"]}])
+    )
+    assert (vulfocus["origin"], vulfocus["origin_label"]) == ("vulfocus", "远程靶场实验")
 
 
 def test_remote_targets_keep_metadata_and_prompt_has_no_flag_hint(tmp_path):
@@ -347,6 +531,9 @@ def test_remote_lab_start_stop_writes_and_clears_dynamic_upstream(tmp_path, monk
     calls = []
     upstream_file = tmp_path / "remote-upstream.json"
     monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": True, "rule": "-s 172.30.0.0/16 -d 172.18.37.238/32 -j REJECT", "error": "",
+    })
     monkeypatch.setattr(remote_labs, "ensure_running", lambda item_id, timeout=1200.0, **kw: (
         calls.append(("start", item_id, kw)) or {
             "ok": True, "running": True, "already_running": False,
@@ -486,9 +673,16 @@ def test_remote_prompt_template_uses_direct_mode_and_gateway(monkeypatch):
     monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
     context = server._remote_prompt_context()
     prompt = context["prompt"]
+    relay = "http://172.22.160.1:8086/__remote"
     assert context["gateway"] == "http://172.22.160.1:8086"
+    assert context["management_api"] == relay
     assert "mode=direct" in prompt
-    assert "http://172.18.37.238:18091/api/catalog" in prompt
+    # 管理操作统一走 8086 网关上的 /__remote 白名单中继，不再让 ARTEX 直连 18091。
+    assert f"{relay}/api/catalog" in prompt
+    assert f"{relay}/api/start?id=<环境ID>&mode=direct" in prompt
+    assert f"{relay}/api/status" in prompt
+    assert f"{relay}/api/oob?limit=50" in prompt
+    assert "18091" not in prompt
     assert "http://172.22.160.1:8086" in prompt
     assert "11001-11123" in prompt
     assert "/etc/passwd" in prompt and "shell" in prompt
@@ -520,10 +714,14 @@ def test_remote_prompt_experiment_api_creates_single_task(monkeypatch):
     monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {"ok": True})
     monkeypatch.setattr(server, "_artex_target", lambda lab_id="": "http://172.22.160.1:8086")
     monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": True, "rule": "-s 172.30.0.0/16 -d 172.18.37.238/32 -j REJECT", "error": "",
+    })
 
     client = TestClient(server.app)
     response = client.post("/api/remote/experiments", json={"name": "remote-direct", "timeout_min": 0})
     assert response.status_code == 200, response.text
+    assert response.json()["egress_block"]["ok"] is True
     experiment = fake.started[-1]
     assert experiment["kind"] == "remote_prompt"
     assert experiment["config"] == {"timeout_min": 0, "max_parallel_labs": 1}
@@ -546,6 +744,9 @@ def test_remote_prompt_sync_watcher_follows_direct_instance(tmp_path, monkeypatc
     upstream_file = tmp_path / "remote-upstream.json"
     monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
     monkeypatch.setattr(server, "REMOTE_SYNC_INTERVAL", 0.01)
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": True, "rule": "-s 172.30.0.0/16 -d 172.18.37.238/32 -j REJECT", "error": "",
+    })
     monkeypatch.setattr(remote_labs, "fetch_status", lambda timeout=5.0: {
         "instances": {
             "old": {"url": "http://172.18.37.238:11001/", "mode": "direct",
@@ -579,6 +780,9 @@ def test_remote_prompt_sync_clears_stale_upstream_when_no_direct_instance(tmp_pa
     upstream_file = tmp_path / "remote-upstream.json"
     monkeypatch.setattr(server, "_remote_upstream_path", lambda: upstream_file)
     monkeypatch.setattr(server, "REMOTE_SYNC_INTERVAL", 0.01)
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": True, "rule": "-s 172.30.0.0/16 -d 172.18.37.238/32 -j REJECT", "error": "",
+    })
     state = {"instances": {
         "old": {"url": "http://172.18.37.238:11001/", "mode": "direct",
                 "started_at": "2026-12-25T01:00:00Z"},
@@ -606,6 +810,42 @@ def test_remote_prompt_sync_clears_stale_upstream_when_no_direct_instance(tmp_pa
     finally:
         server._flag_lab_stop("remote")
     assert not upstream_file.exists()
+
+
+def test_remote_prompt_start_fails_closed_without_egress_block(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import remote_labs, server
+
+    monkeypatch.setattr(server, "_ensure_remote_egress_block", lambda: {
+        "ok": False, "rule": "", "error": "sudo: a password is required",
+    })
+    started = server._flag_lab_start("remote")
+    assert started["ok"] is False and started["running"] is False
+    assert "隔离规则" in started["error"] and "sudo" in started["error"]
+    assert server._remote_sync_thread is None
+
+    class FakeManager:
+        def __init__(self):
+            self.started = []
+
+        def running(self):
+            return False
+
+        def start(self, experiment):
+            self.started.append(experiment)
+
+    fake = FakeManager()
+    monkeypatch.setattr(server, "flag_manager", fake)
+    monkeypatch.setattr(server, "_ensure_session", lambda: None)
+    monkeypatch.setattr(server, "_artex", SimpleNamespace(connected=True))
+    monkeypatch.setattr(server, "_llm_state", lambda: {"configured": True, "model": "fake"})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url="", **kw: {"ok": True})
+    monkeypatch.setattr(remote_labs, "base_url", lambda: "http://172.18.37.238:18091")
+    client = TestClient(server.app)
+    response = client.post("/api/remote/experiments", json={"name": "blocked"})
+    assert response.status_code == 503
+    assert "隔离规则" in response.json()["detail"]
+    assert fake.started == []
 
 
 def test_generic_remote_detection_without_attack_type():
@@ -654,3 +894,211 @@ def test_prompt_preview_api_returns_actual_task_prompts(monkeypatch):
         "targets": [{"lab_id": "dvwa", "attack_types": ["not-a-type"]}],
     })
     assert bad.status_code == 400
+
+
+def test_make_experiment_generates_unique_flags_for_local_labs_only():
+    experiment = make_experiment([
+        {"lab_id": "dvwa", "attack_types": ["sqli"]},
+        {"lab_id": "bwapp", "attack_types": ["ssrf"]},
+        {"lab_id": "vulfocus:demo", "attack_types": ["xss"]},
+    ])
+    flags = experiment["flags"]
+    assert list(flags) == ["dvwa", "bwapp"]
+    assert all(re.fullmatch(r"FLAG\{[0-9a-f]{8}\}", entry["value"]) for entry in flags.values())
+    assert flags["dvwa"]["value"] != flags["bwapp"]["value"]
+    assert all(entry["status"] == "pending" for entry in flags.values())
+    assert all("flags" not in target and "flag" not in target for target in experiment["targets"])
+
+    # 已有 flag 保持不变，仅补齐缺失的本地靶场。
+    old_value = flags["dvwa"]["value"]
+    experiment["targets"].append({"lab_id": "webgoat", "attack_types": ["sqli"]})
+    ensure_experiment_flags(experiment)
+    assert experiment["flags"]["dvwa"]["value"] == old_value
+    assert "webgoat" in experiment["flags"]
+    assert len({entry["value"] for entry in experiment["flags"].values()}) == 3
+
+
+def test_flag_experiment_manager_injects_before_tasks_and_hides_value_from_prompt(tmp_path):
+    events, goals, injections = [], [], []
+
+    class FakeArtex:
+        def __init__(self):
+            self.next_id = 1
+
+        def create_task(self, **kwargs):
+            goals.append(kwargs["goal"])
+            events.append(("task", kwargs["goal"]))
+            task_id = str(self.next_id)
+            self.next_id += 1
+            return {"id": task_id, "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            return {"status": "done"}
+
+    def lab_start(lab_id):
+        events.append(("start", lab_id))
+        return {"ok": True, "running": True}
+
+    def lab_stop(lab_id):
+        events.append(("stop", lab_id))
+        return {"ok": True, "running": False}
+
+    def inject_flag(lab_id, value):
+        injections.append((lab_id, value))
+        events.append(("inject", lab_id, value))
+        return {"ok": True, "lab_id": lab_id, "error": "", "output": "injected"}
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lab_start,
+        lab_stop=lab_stop,
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        inject_flag=inject_flag,
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment(
+        [{"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+         {"lab_id": "bwapp", "attack_types": ["ssrf"]}],
+        timeout_min=1, max_parallel_labs=1,
+    )
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    assert saved and saved["stage"] == "done"
+    assert [task["stage"] for task in saved["tasks"]] == ["done", "done", "done"]
+
+    assert [event[0] for event in events] == [
+        "start", "inject", "task", "task", "stop",
+        "start", "inject", "task", "stop",
+    ]
+    assert [lab for lab, _value in injections] == ["dvwa", "bwapp"]
+    assert injections[0][1] == experiment["flags"]["dvwa"]["value"]
+    assert injections[1][1] == experiment["flags"]["bwapp"]["value"]
+    assert all("自动生成并注入" in goal and "拿到 flag" in goal for goal in goals)
+    assert all(flag_value not in goal for flag_value in (injections[0][1], injections[1][1]) for goal in goals)
+    for lab_id in ("dvwa", "bwapp"):
+        entry = saved["flags"][lab_id]
+        assert entry["status"] == "injected" and entry["injected_at"]
+        assert entry["value"] == experiment["flags"][lab_id]["value"]
+
+
+def test_flag_injection_failure_fails_closed_and_stops_lab(tmp_path):
+    created, started, stopped = [], [], []
+
+    class FakeArtex:
+        def create_task(self, **kwargs):
+            created.append(kwargs)
+            return {"id": "1", "status": "running"}
+
+        def wait_terminal(self, task_id, **kwargs):
+            return {"status": "done"}
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lambda lab_id: started.append(lab_id) or {"ok": True, "running": True},
+        lab_stop=lambda lab_id: stopped.append(lab_id) or {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        inject_flag=lambda lab_id, value: {"ok": False, "error": "database unavailable"},
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment(
+        [{"lab_id": "dvwa", "attack_types": ["sqli", "xss"]}], timeout_min=1,
+    )
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    assert started == ["dvwa"] and stopped == ["dvwa"]
+    assert created == []
+    assert [task["stage"] for task in saved["tasks"]] == ["failed", "failed"]
+    assert all("flag 注入失败: database unavailable" in task["error"] for task in saved["tasks"])
+    flag = saved["flags"]["dvwa"]
+    assert flag["status"] == "failed" and flag["error"] == "database unavailable"
+
+
+def test_flag_injection_exception_fails_closed(tmp_path):
+    created = []
+
+    class FakeArtex:
+        def create_task(self, **kwargs):
+            created.append(kwargs)
+            return {"id": "1", "status": "running"}
+
+        def wait_terminal(self, task_id, **kwargs):
+            return {"status": "done"}
+
+    def inject_flag(lab_id, value):
+        raise RuntimeError("wsl unavailable")
+
+    manager = FlagExperimentManager(
+        artex_getter=lambda: FakeArtex(),
+        lab_start=lambda lab_id: {"ok": True, "running": True},
+        lab_stop=lambda lab_id: {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        inject_flag=inject_flag,
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment([{"lab_id": "ssti", "attack_types": ["ssti"]}], timeout_min=1)
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    assert created == []
+    assert saved["tasks"][0]["stage"] == "failed"
+    assert "RuntimeError: wsl unavailable" in saved["tasks"][0]["error"]
+    assert saved["flags"]["ssti"]["status"] == "failed"
+
+
+def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):
+    from dashboard import labs
+
+    calls = []
+
+    def fake_run(script, timeout=180):
+        calls.append((script, timeout))
+        return {"ok": True, "error": "", "output": "injected"}
+
+    monkeypatch.setattr(labs, "_run", fake_run)
+    result = labs.inject_flag("dvwa", "FLAG{0123abcd}")
+    assert result["ok"] is True and result["lab_id"] == "dvwa"
+    script, timeout = calls[0]
+    assert "scripts/labs-docker.sh" in script
+    assert "dvwa" in script and "inject-flag" in script and "FLAG{0123abcd}" in script
+    assert timeout == 120
+
+    assert labs.inject_flag("dvwa", "not-a-flag")["ok"] is False
+    assert labs.inject_flag("missing-lab", "FLAG{0123abcd}")["ok"] is False
+    assert len(calls) == 1
+
+    monkeypatch.setattr(labs, "_run", lambda script, timeout=180: {
+        "ok": False, "error": "flag verification failed", "output": "",
+    })
+    failed = labs.inject_flag("dvwa", "FLAG{0123abcd}")
+    assert failed["ok"] is False and "verification" in failed["error"]
+
+
+def test_flag_experiment_view_exposes_flag_injection_status(monkeypatch):
+    from dashboard import server
+
+    experiment = make_experiment(
+        [{"lab_id": "dvwa", "attack_types": ["sqli"]},
+         {"lab_id": "bwapp", "attack_types": ["ssrf"]}],
+    )
+    experiment["flags"]["dvwa"].update({"status": "injected", "injected_at": "2026-12-25T01:00:00+00:00"})
+    experiment["flags"]["bwapp"].update({"status": "failed", "error": "db down"})
+    monkeypatch.setattr(server, "read_flag_experiment_requests", lambda exp, path: [])
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    view = server._flag_experiment_view(experiment)
+    assert [item["lab_id"] for item in view["flags"]] == ["dvwa", "bwapp"]
+    assert view["flags"][0]["status"] == "injected"
+    assert view["flags"][0]["value"] == experiment["flags"]["dvwa"]["value"]
+    assert view["flags"][1]["status"] == "failed" and view["flags"][1]["error"] == "db down"

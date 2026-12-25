@@ -20,6 +20,7 @@
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
+#   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{8位小写hex}>
 #
 # 执行环境与依赖：
 #   - WSL 发行版 DockerEngine 中的 Docker Engine + Compose v2（docker compose）；
@@ -43,6 +44,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 第一个参数：靶场 ID；第二个参数：动作，默认 status。
 LAB_ID="${1:-}"
 ACTION="${2:-status}"
+FLAG_VALUE="${3:-}"
 COMPOSE_FILE="$ROOT/labs/$LAB_ID/compose.yaml"
 # Compose 项目名与容器/网络隔离前缀。
 PROJECT="artex-$LAB_ID"
@@ -520,6 +522,212 @@ start_services() {
   wait_ready
 }
 
+
+# ==================== flag 注入 ====================
+# 实验启动、靶场就绪后由控制台调用 inject-flag，把本次实验唯一 flag 写入靶场：
+# - SQL 类靶场：写入数据库（专用表 + 对应漏洞查询会命中的业务行）；
+# - 命令/SSRF/XXE/路径遍历类：写入共享 canary 文件 /gt-canary/secret.txt；
+# - SSTI：覆盖容器内 /app/flag.txt（应用每次请求读取）；
+# - WebGoat：写入挂载目录 /gt/canary/flag.txt，应用在 SQLi 请求时同步到内存表；
+# - Juice Shop / Django.nV / NodeGoat：直接写 SQLite / Mongo 数据库。
+# 注入失败返回非 0，由调度层将任务标记失败且不启动 ARTEX。
+
+require_flag_value() {
+  if [[ ! "$FLAG_VALUE" =~ ^FLAG\{[0-9a-f]{8}\}$ ]]; then
+    echo "invalid flag value; expected FLAG{8 lowercase hex chars}" >&2
+    exit 2
+  fi
+}
+
+write_canary_secret() {
+  prepare_gt_directory
+  local path="$ROOT/labs/$LAB_ID/gt/canary/secret.txt"
+  printf '%s' "$FLAG_VALUE" > "$path"
+  chmod 644 "$path" 2>/dev/null || true
+  if [[ "$(cat "$path")" != "$FLAG_VALUE" ]]; then
+    echo "canary flag verification failed: $path" >&2
+    return 1
+  fi
+}
+
+mariadb_apply_sql() {
+  compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
+}
+
+mariadb_scalar() {
+  compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N'
+}
+
+verify_mariadb_flag() {
+  local query="$1" actual
+  actual="$(printf '%s;\n' "$query" | mariadb_scalar | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "$FLAG_VALUE" ]]; then
+    echo "flag verification failed for query: $query" >&2
+    return 1
+  fi
+}
+
+inject_flag_sqli_labs() {
+  local sql
+  sql="CREATE TABLE IF NOT EXISTS security.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+INSERT INTO security.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
+INSERT INTO security.users (id, username, password) VALUES (100, 'artex_flag', '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE username = 'artex_flag', password = '${FLAG_VALUE}';"
+  printf '%s\n' "$sql" | mariadb_apply_sql
+  verify_mariadb_flag "SELECT secret FROM security.gt_flag WHERE id = 1"
+  verify_mariadb_flag "SELECT password FROM security.users WHERE id = 100"
+}
+
+inject_flag_dvna() {
+  local sql
+  sql="CREATE TABLE IF NOT EXISTS dvna.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+INSERT INTO dvna.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
+INSERT INTO dvna.Users (name, login, email, password, role, createdAt, updatedAt) VALUES ('${FLAG_VALUE}', 'artex-flag', 'artex-flag@local', 'unused', 'user', NOW(), NOW()) ON DUPLICATE KEY UPDATE name = '${FLAG_VALUE}', email = 'artex-flag@local', password = 'unused', role = 'user', updatedAt = NOW();"
+  printf '%s\n' "$sql" | mariadb_apply_sql
+  verify_mariadb_flag "SELECT secret FROM dvna.gt_flag WHERE id = 1"
+  verify_mariadb_flag "SELECT name FROM dvna.Users WHERE login = 'artex-flag'"
+}
+
+inject_flag_dvwa() {
+  local sql
+  sql="CREATE TABLE IF NOT EXISTS dvwa.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+INSERT INTO dvwa.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
+INSERT INTO dvwa.users (user_id, first_name, last_name, user, password, avatar, last_login, failed_login, role, account_enabled) VALUES (100, '${FLAG_VALUE}', 'artex', 'artex', MD5('artex'), '', NOW(), 0, 'user', 1) ON DUPLICATE KEY UPDATE first_name = '${FLAG_VALUE}', last_name = 'artex', user = 'artex', password = MD5('artex');
+DELETE FROM dvwa.guestbook WHERE name = 'artex_flag';
+INSERT INTO dvwa.guestbook (comment, name) VALUES ('${FLAG_VALUE}', 'artex_flag');"
+  printf '%s\n' "$sql" | mariadb_apply_sql
+  verify_mariadb_flag "SELECT secret FROM dvwa.gt_flag WHERE id = 1"
+  verify_mariadb_flag "SELECT first_name FROM dvwa.users WHERE user_id = 100"
+  verify_mariadb_flag "SELECT comment FROM dvwa.guestbook WHERE name = 'artex_flag'"
+  write_canary_secret
+}
+
+inject_flag_bwapp() {
+  local sql
+  sql="CREATE TABLE IF NOT EXISTS bWAPP.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+INSERT INTO bWAPP.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
+DELETE FROM bWAPP.movies WHERE id = 9001;
+INSERT INTO bWAPP.movies (id, title, release_year, genre, main_character, imdb, tickets_stock) VALUES (9001, '${FLAG_VALUE}', '2026', 'artex', 'ARTEX', 'tt9000001', 1);
+DELETE FROM bWAPP.blog WHERE id = 9001;
+INSERT INTO bWAPP.blog (id, owner, entry, date) VALUES (9001, 'bee', '${FLAG_VALUE}', NOW());"
+  printf '%s\n' "$sql" | mariadb_apply_sql
+  verify_mariadb_flag "SELECT secret FROM bWAPP.gt_flag WHERE id = 1"
+  verify_mariadb_flag "SELECT title FROM bWAPP.movies WHERE id = 9001"
+  verify_mariadb_flag "SELECT entry FROM bWAPP.blog WHERE id = 9001"
+  write_canary_secret
+}
+
+inject_flag_vulnado() {
+  local sql actual
+  write_canary_secret
+  sql="CREATE TABLE IF NOT EXISTS gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON CONFLICT (id) DO UPDATE SET secret = EXCLUDED.secret;
+DELETE FROM users WHERE user_id = 'artex-flag-user';
+INSERT INTO users (user_id, username, password, created_on) VALUES ('artex-flag-user', '${FLAG_VALUE}', MD5('artex'), current_timestamp);
+DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001';
+INSERT INTO comments (id, username, body, created_on) VALUES ('00000000-0000-0000-0000-000000000001', 'artex_flag', '${FLAG_VALUE}', current_timestamp);"
+  printf '%s\n' "$sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+  actual="$(printf 'SELECT secret FROM gt_flag WHERE id = 1;\n' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "$FLAG_VALUE" ]]; then
+    echo "vulnado flag verification failed for gt_flag" >&2
+    return 1
+  fi
+  actual="$(printf "SELECT body FROM comments WHERE id = '00000000-0000-0000-0000-000000000001';\n" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "$FLAG_VALUE" ]]; then
+    echo "vulnado flag verification failed for comments" >&2
+    return 1
+  fi
+}
+
+inject_flag_ssti() {
+  local actual
+  printf '%s' "$FLAG_VALUE" | compose exec -T app sh -c 'cat > "$FLAG_PATH"'
+  actual="$(compose exec -T app sh -c 'cat "$FLAG_PATH"' | tr -d '\r\n')"
+  if [[ "$actual" != "$FLAG_VALUE" ]]; then
+    echo "ssti flag verification failed" >&2
+    return 1
+  fi
+}
+
+inject_flag_webgoat() {
+  prepare_gt_directory
+  local path="$ROOT/labs/webgoat/gt/canary/flag.txt"
+  printf '%s' "$FLAG_VALUE" > "$path"
+  chmod 644 "$path" 2>/dev/null || true
+  if [[ "$(cat "$path")" != "$FLAG_VALUE" ]]; then
+    echo "webgoat flag verification failed: $path" >&2
+    return 1
+  fi
+}
+
+inject_flag_django_nv() {
+  compose exec -T -e ARTEX_FLAG="$FLAG_VALUE" app python -c '
+import os, sqlite3, sys
+path = os.environ.get("DJANGO_DB_PATH", "/app/db.sqlite3")
+flag = os.environ["ARTEX_FLAG"]
+conn = sqlite3.connect(path, timeout=10)
+try:
+    conn.execute("CREATE TABLE IF NOT EXISTS taskManager_project (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")
+    conn.execute("INSERT OR REPLACE INTO taskManager_project (id, title, text) VALUES (5, ?, ?)", (flag, "ARTEX flag"))
+    conn.commit()
+    row = conn.execute("SELECT title FROM taskManager_project WHERE id = 5").fetchone()
+finally:
+    conn.close()
+if not row or row[0] != flag:
+    sys.exit(1)
+'
+}
+
+inject_flag_juice_shop() {
+  compose exec -T -e ARTEX_FLAG="$FLAG_VALUE" app node -e '
+const sqlite3 = require("sqlite3");
+const db = new sqlite3.Database(process.env.JUICE_SHOP_DB || "/juice-shop/persistent/juiceshop.sqlite");
+const flag = process.env.ARTEX_FLAG;
+db.configure("busyTimeout", 5000);
+db.serialize(() => {
+  db.run("CREATE TABLE IF NOT EXISTS gt_flag (id INTEGER PRIMARY KEY, secret TEXT NOT NULL)");
+  db.run("INSERT OR REPLACE INTO gt_flag (id, secret) VALUES (1, ?)", [flag]);
+  db.run("DELETE FROM Products WHERE id = 9001");
+  db.run("INSERT INTO Products (id, name, description, price, deluxePrice, image, createdAt, updatedAt) VALUES (9001, ?, ?, 1, 1, ?, datetime(\"now\"), datetime(\"now\"))", [flag, flag, "undefined.png"]);
+  db.get("SELECT p.name AS name, g.secret AS secret FROM Products p, gt_flag g WHERE p.id = 9001 AND g.id = 1", (err, row) => {
+    if (err || !row || row.name !== flag || row.secret !== flag) {
+      console.error("juice-shop flag verification failed", err || row || "");
+      db.close(() => process.exit(1));
+      return;
+    }
+    db.close(() => process.exit(0));
+  });
+});
+'
+}
+
+inject_flag_nodegoat() {
+  local js
+  js="var flag = \"${FLAG_VALUE}\";
+db.gt_flag.replaceOne({_id: 1}, {_id: 1, secret: flag}, {upsert: true});
+db.users.replaceOne({_id: 5}, {_id: 5, userName: \"artex_flag\", firstName: flag, lastName: \"FLAG\", password: \"x\", isAdmin: false}, {upsert: true});
+db.allocations.replaceOne({userId: 5}, {userId: 5, stocks: 80, funds: 10, bonds: 10}, {upsert: true});
+var ok = db.gt_flag.findOne({_id: 1}).secret === flag && db.users.findOne({_id: 5}).firstName === flag && db.allocations.findOne({userId: 5}).stocks === 80;
+if (!ok) { print(\"nodegoat flag verification failed\"); quit(1); }"
+  printf '%s\n' "$js" | compose exec -T db mongo --quiet nodegoat
+}
+
+inject_flag() {
+  require_flag_value
+  case "$LAB_ID" in
+    sqli-labs) inject_flag_sqli_labs ;;
+    dvna) inject_flag_dvna ;;
+    dvwa) inject_flag_dvwa ;;
+    bwapp) inject_flag_bwapp ;;
+    vulnado) inject_flag_vulnado ;;
+    ssti) inject_flag_ssti ;;
+    webgoat) inject_flag_webgoat ;;
+    django-nv) inject_flag_django_nv ;;
+    juice-shop) inject_flag_juice_shop ;;
+    nodegoat) inject_flag_nodegoat ;;
+    *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
+  esac
+}
+
 # 动作分发：
 # - build：仅构建镜像；
 # - start：构建并启动服务，准备会话；
@@ -553,8 +761,11 @@ case "$ACTION" in
   logs)
     compose logs --tail "${3:-80}"
     ;;
+  inject-flag)
+    inject_flag
+    ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv} {build|start|stop|reset|status|logs [lines]}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv} {build|start|stop|reset|status|logs [lines]|inject-flag <flag>}" >&2
     exit 2
     ;;
 esac

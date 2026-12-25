@@ -84,7 +84,10 @@ def test_new_experiment_bidirectional_lab_attack_type_and_history_column():
     assert "labCheck.dataset.lab" in overview
     assert "typeCheck.dataset.labType" in overview
     assert 'class="target-matrix"' in html and 'id="labMatrix"' in html
-    # 历史实验表格：保留攻击类型列。
+    # 历史实验表格：保留攻击类型列，并增加实验类型（临时远程 / 本地）显著标识列。
     assert '<th scope="col">攻击类型</th>' in html
-    assert 'colspan="13"' in html
+    assert '<th scope="col" title="临时远程靶场实验 / 远程靶场实验 / 本地靶场实验">实验类型</th>' in html
+    assert 'colspan="14"' in html
     assert 'history-attack-type' in overview and 'attackTypeLabel(c)' in overview
+    assert 'history-origin' in overview and 'campaignOrigin(c)' in overview
+    assert 'id="originTag"' in html and 'id="reviewOriginTag"' in html

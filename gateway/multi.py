@@ -47,6 +47,12 @@ def build_child_env(base_env: dict[str, str], definition: tuple[int, str, str, s
     })
     if lab == REMOTE_GATEWAY_LABEL:
         env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] = REMOTE_DYNAMIC_UPSTREAM_FILE
+        management = (
+            str(env.get("GATEWAY_REMOTE_MANAGEMENT_URL") or "").strip()
+            or str(env.get("VULFOCUS_URL") or "").strip()
+        )
+        if management:
+            env["GATEWAY_REMOTE_MANAGEMENT_URL"] = management
     return env
 
 

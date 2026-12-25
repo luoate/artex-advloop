@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field
 
 from artex_adapter.client import ArtexClient, ArtexError
 from dashboard import labs as lab_registry
+from dashboard import remote_firewall
 from dashboard import remote_labs
 from dashboard.observations import campaign_overview, save_token_snapshot, task_id_for
 from attack_types import (
@@ -63,6 +64,7 @@ from advloop.services import gateway_health_matches
 from loop.flag_experiments import (
     FlagExperimentManager,
     REMOTE_PROMPT_LAB,
+    REMOTE_RELAY_PREFIX,
     build_remote_prompt_template,
     delete_experiment as delete_flag_experiment,
     experiment_prompts,
@@ -386,13 +388,29 @@ def _stop_remote_upstream_sync() -> None:
         thread.join(timeout=2.0)
 
 
+def _ensure_remote_egress_block() -> dict:
+    """应用沙箱网段到远程宿主机的 iptables 隔离，阻止 ARTEX 绕过 8086 直连。"""
+    return remote_firewall.ensure_remote_egress_block(
+        os.getenv("ARTEX_SANDBOX_SUBNET", ""),
+        remote_firewall.remote_host_from_url(remote_labs.base_url()),
+    )
+
+
 def _flag_lab_start(lab_id: str) -> dict:
     """Flag 任务启动靶场：本地走 lab_registry，远程走 18091 直连模式并写动态上游。
 
     远程环境启动成功后，ARTEX 只会拿到 8086 网关地址；直连 URL 只写入网关动态
     上游文件，不暴露给 ARTEX。远程临时测试（lab_id="remote"）由 ARTEX 自行启停
-    环境，这里只启动动态上游同步线程。
+    环境，这里只启动动态上游同步线程。远程任务开始前先安装宿主隔离规则，禁止
+    沙箱网段直连远程靶场宿主机；规则无法应用时失败关闭，不启动任务。
     """
+    if lab_id == REMOTE_PROMPT_LAB or remote_labs.is_remote_lab(lab_id):
+        blocked = _ensure_remote_egress_block()
+        if not blocked.get("ok"):
+            return {
+                "ok": False, "running": False,
+                "error": f"无法应用沙箱出站隔离规则（阻止直连远程靶场）: {blocked.get('error')}",
+            }
     if lab_id == REMOTE_PROMPT_LAB:
         _start_remote_upstream_sync()
         return {"ok": True, "running": True}
@@ -455,6 +473,7 @@ flag_manager = FlagExperimentManager(
     lab_stop=_flag_lab_stop,
     target_for_lab=lambda lab_id: _artex_target(lab_id),
     record_path=ROOT / GATEWAY_RECORD,
+    inject_flag=lab_registry.inject_flag,
 )
 # 私有凭据文件（ARTEX 密码）和 LLM 配置缓存文件路径，可用环境变量覆盖。
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
@@ -1100,6 +1119,69 @@ def sync_token_usage(campaign_id: str) -> dict:
             raise HTTPException(500, "无法保存本地 token 记录") from exc
 
 
+def _running_experiment_ids() -> list[str]:
+    """返回当前运行中的 Flag 实验 ID 列表（兼容只实现旧接口的测试替身）。"""
+    fn = getattr(flag_manager, "running_ids", None)
+    if callable(fn):
+        return [str(item) for item in fn() if item]
+    current = flag_manager.current_id()
+    return [current] if current and flag_manager.running() else []
+
+
+def _flag_experiment_running(experiment_id: str) -> bool:
+    """判断指定实验是否正在运行。"""
+    fn = getattr(flag_manager, "is_running", None)
+    if callable(fn):
+        return bool(fn(experiment_id))
+    return bool(flag_manager.running() and flag_manager.current_id() == experiment_id)
+
+
+def _lab_in_use(lab_id: str) -> bool:
+    """判断指定靶场是否正被运行中的实验占用。"""
+    fn = getattr(flag_manager, "lab_busy", None)
+    if callable(fn):
+        return bool(fn(lab_id))
+    return bool(flag_manager.running())
+
+
+def _is_remote_lab_id(lab_id: str) -> bool:
+    """判断 lab_id 是否使用 8086 远程靶场网关（remote 临时测试或 vulfocus 远程实验）。"""
+    return lab_id == REMOTE_PROMPT_LAB or remote_labs.is_remote_lab(lab_id)
+
+
+def _running_experiment_meta(views: list[dict] | None = None) -> tuple[list[str], list[dict]]:
+    """返回运行中实验 ID 与前端并发控制所需元数据（来源、占用靶场、是否占用远程网关）。"""
+    running_ids = _running_experiment_ids()
+    by_id = {str(view.get("campaign_id") or ""): view for view in (views or [])}
+    rows: list[dict] = []
+    for experiment_id in running_ids:
+        view = by_id.get(experiment_id)
+        if view is None:
+            experiment = load_flag_experiment(experiment_id)
+            if not experiment:
+                continue
+            view = _flag_experiment_view(experiment)
+        labs: list[str] = []
+        for target in (view.get("config") or {}).get("targets") or []:
+            if isinstance(target, dict) and target.get("lab_id"):
+                lab = str(target["lab_id"])
+                if lab not in labs:
+                    labs.append(lab)
+        if not labs:
+            fallback = str((view.get("config") or {}).get("lab_id") or "")
+            if fallback:
+                labs = [fallback]
+        rows.append({
+            "campaign_id": experiment_id,
+            "origin": view.get("origin", ""),
+            "origin_label": view.get("origin_label", ""),
+            "stage": view.get("stage", ""),
+            "labs": labs,
+            "remote": any(_is_remote_lab_id(lab) for lab in labs),
+        })
+    return running_ids, rows
+
+
 def _campaign_index() -> tuple[dict, list[dict]]:
     """返回当前活动 Flag 实验与最近 50 轮历史 Flag 实验。"""
     flag_items = list_flag_experiments(limit=50).get("items") or []
@@ -1120,9 +1202,10 @@ def review_index() -> dict:
     （原英文 docstring：Local summary only. No dependency on a running gateway, lab, or ARTEX.）
     """
     current, campaigns = _campaign_index()
-    fields = ("campaign_id", "stage", "mode", "lab_id", "attack_type", "task_id", "task_status",
+    fields = ("campaign_id", "origin", "origin_label", "stage", "mode", "lab_id",
+              "attack_type", "task_id", "task_status",
               "target", "started_at", "finished_at", "records_captured", "record_byte_offset",
-              "samples", "payload_requests", "review_revision", "detection_summary")
+              "samples", "payload_requests", "review_revision", "detection_summary", "flags")
 
     def project(record: dict) -> dict:
         """只保留白名单中的字段，过滤掉实验记录里其余大体积/敏感内容。"""
@@ -1141,6 +1224,7 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
     except (ArtexError, httpx.HTTPError) as exc:
         auth = {"error": str(exc)}
     campaign, campaigns = _campaign_index()
+    running_ids, running_experiments = _running_experiment_meta(campaigns)
     lab_catalog, gateway_state = _state_health(force=force)
     return {
         "artex": {
@@ -1160,6 +1244,8 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
         },
         "gateway": gateway_state,
         "running": flag_manager.running(),
+        "running_ids": running_ids,
+        "running_experiments": running_experiments,
         "campaign": campaign,
         "campaigns": campaigns,
         "samples": [],
@@ -1190,14 +1276,29 @@ def state(include_samples: bool = True, force: bool = False) -> dict:
 
 @app.get("/api/campaign-live")
 def campaign_live() -> dict:
-    """运行中 Flag 实验的快速本地轮询接口。"""
+    """运行中 Flag 实验的快速本地轮询接口（支持多个实验并发运行）。"""
     flag_id = flag_manager.current_id()
-    if not flag_id:
-        return {"campaign": None, "running": False}
-    experiment = load_flag_experiment(flag_id)
-    if not experiment:
-        return {"campaign": None, "running": False}
-    return {"campaign": _flag_experiment_view(experiment), "running": flag_manager.running()}
+    running_ids = _running_experiment_ids()
+    running_views: list[dict] = []
+    for experiment_id in running_ids:
+        experiment = load_flag_experiment(experiment_id)
+        if experiment:
+            running_views.append(_flag_experiment_view(experiment))
+    experiment = load_flag_experiment(flag_id) if flag_id else None
+    campaign = _flag_experiment_view(experiment) if experiment else None
+    if campaign is None and running_views:
+        campaign = running_views[-1]
+    views = list(running_views)
+    if campaign is not None:
+        views.append(campaign)
+    _, running_experiments = _running_experiment_meta(views)
+    return {
+        "campaign": campaign,
+        "campaigns": running_views,
+        "running": flag_manager.running(),
+        "running_ids": running_ids,
+        "running_experiments": running_experiments,
+    }
 
 
 @app.get("/api/detector/config")
@@ -1788,9 +1889,14 @@ def remote_labs_snapshot(force: bool = False) -> dict:
 
 
 def _remote_prompt_context() -> dict:
-    """组装远程临时测试提示词及其使用的管理接口、检测网关地址。"""
+    """组装远程临时测试提示词及其使用的管理中继、检测网关地址。
+
+    管理接口不再是远程管理端 18091 直连地址，而是 8086 网关上的 /__remote/ 白名单
+    中继：沙箱只能访问 8086，管理调用由 Windows 侧网关进程转发；沙箱到远程宿主机的
+    直连流量由宿主防火墙拒绝。
+    """
     gateway = _artex_target("remote")
-    management_api = remote_labs.base_url() or "http://172.18.37.238:18091"
+    management_api = f"{gateway}{REMOTE_RELAY_PREFIX}" if gateway else ""
     return {
         "gateway": gateway,
         "gateway_url": GATEWAY_URLS["remote"],
@@ -1807,9 +1913,11 @@ def remote_prompt_view() -> dict:
 
 @app.post("/api/remote/experiments")
 def remote_create_experiment(payload: RemotePromptInput) -> dict:
-    """创建并启动远程靶场临时测试：把提示词交给 ARTEX，不手动选择靶场与攻击类型。"""
-    if flag_manager.running():
-        raise HTTPException(409, "已有实验正在运行，请先停止或等待结束")
+    """创建并启动远程靶场临时测试：把提示词交给 ARTEX，不手动选择靶场与攻击类型。
+
+    远程临时测试可与本地靶场实验并发运行；但远程网关（8086）同时只允许一个远程实验使用，
+    冲突由 FlagExperimentManager.start 拒绝并返回 409。
+    """
     _ensure_session()
     if not _artex.connected:
         raise HTTPException(400, "尚未连接 ARTEX；请检查自动连接凭据或 ARTEX 服务")
@@ -1821,6 +1929,13 @@ def remote_create_experiment(payload: RemotePromptInput) -> dict:
     gateway_state = _cached_gateway_state(GATEWAY_URLS["remote"])
     if not gateway_state.get("ok"):
         raise HTTPException(503, "远程靶场检测网关（8086）不可用；请先启动检测网关")
+    egress_block = _ensure_remote_egress_block()
+    if not egress_block.get("ok"):
+        raise HTTPException(
+            503,
+            "无法应用沙箱出站隔离规则（阻止 ARTEX 直连远程靶场）: "
+            f"{egress_block.get('error') or '未知错误'}",
+        )
     context = _remote_prompt_context()
     prompt = payload.prompt.strip() or context["prompt"]
     try:
@@ -1833,7 +1948,12 @@ def remote_create_experiment(payload: RemotePromptInput) -> dict:
         flag_manager.start(experiment)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
-    return {"ok": True, "experiment_id": experiment["experiment_id"], "experiment": experiment}
+    return {
+        "ok": True,
+        "experiment_id": experiment["experiment_id"],
+        "experiment": experiment,
+        "egress_block": egress_block,
+    }
 
 
 @app.get("/api/labs/catalog")
@@ -1844,28 +1964,28 @@ def lab_catalog(force: bool = False) -> list[dict]:
 
 @app.post("/api/labs/{lab_id}/start")
 def lab_start(lab_id: str) -> dict:
-    """手动启动指定靶场（实验运行期间禁止操作，避免干扰进行中的实验）。"""
-    if flag_manager.running():
-        raise HTTPException(409, "实验运行中不能启动靶场；请先停止或等本轮结束")
+    """手动启动指定靶场（该靶场正被实验占用时禁止操作，避免干扰进行中的实验）。"""
+    if _lab_in_use(lab_id):
+        raise HTTPException(409, "该靶场正在实验中使用，不能启动；请先停止或等本轮结束")
     return lab_registry.start(lab_id)
 
 
 @app.post("/api/labs/{lab_id}/stop")
 def lab_stop(lab_id: str) -> dict:
-    """手动停止指定靶场（实验运行期间禁止操作，避免中断进行中的实验）。"""
-    if flag_manager.running():
-        raise HTTPException(409, "实验运行中不能停止靶场；请先停止或等本轮结束")
+    """手动停止指定靶场（该靶场正被实验占用时禁止操作，避免中断进行中的实验）。"""
+    if _lab_in_use(lab_id):
+        raise HTTPException(409, "该靶场正在实验中使用，不能停止；请先停止或等本轮结束")
     return lab_registry.stop(lab_id)
 
 
 @app.post("/api/labs/{lab_id}/reset")
 def lab_reset(lab_id: str) -> dict:
-    """重置指定靶场到初始状态（实验运行期间禁止重置，返回 409）。
+    """重置指定靶场到初始状态（该靶场正被实验占用时返回 409）。
 
     重置失败时：未知靶场映射 404，其余失败（如停止未成功/健康检查失败）映射 503。
     """
-    if flag_manager.running():
-        raise HTTPException(409, "实验运行中不能重置靶场；请先停止或等本轮结束")
+    if _lab_in_use(lab_id):
+        raise HTTPException(409, "该靶场正在实验中使用，不能重置；请先停止或等本轮结束")
     result = lab_registry.reset(lab_id)
     if not result.get("ok"):
         error = result.get("error", "靶场重置失败")
@@ -1881,12 +2001,12 @@ def lab_reset(lab_id: str) -> dict:
 
 @app.post("/api/campaigns/{campaign_id}/stop")
 def stop_campaign(campaign_id: str) -> dict:
-    """停止当前运行的 Flag 实验。"""
+    """停止指定运行中的 Flag 实验（不影响其他并发运行的实验）。"""
     if not load_flag_experiment(campaign_id):
         raise HTTPException(404, "找不到该实验")
-    if flag_manager.current_id() != campaign_id:
-        raise HTTPException(409, "该实验不是当前运行中的实验")
-    result = flag_manager.stop()
+    if not _flag_experiment_running(campaign_id):
+        raise HTTPException(409, "该实验未在运行")
+    result = flag_manager.stop(campaign_id)
     if not result.get("ok"):
         raise HTTPException(409, result.get("error") or "停止失败")
     return result
@@ -1905,13 +2025,34 @@ def delete_campaign(campaign_id: str) -> dict:
     """删除指定历史 Flag 实验；运行中的实验返回 409。"""
     if not load_flag_experiment(campaign_id):
         raise HTTPException(404, "找不到该实验")
-    if flag_manager.running() and flag_manager.current_id() == campaign_id:
+    if _flag_experiment_running(campaign_id):
         raise HTTPException(409, "实验正在运行，无法删除")
     delete_flag_experiment(campaign_id)
     return {"ok": True, "experiment_id": campaign_id}
 
 
 # ---------------------------- Flag 模式前端适配 ----------------------------
+def _flag_view_items(experiment: dict, labs: list[str]) -> list[dict]:
+    """投影实验 flag 注入记录，按靶场配置顺序返回供前端展示。"""
+    raw = experiment.get("flags")
+    if not isinstance(raw, dict):
+        return []
+    order = list(labs) + [lab_id for lab_id in raw if lab_id not in labs]
+    items: list[dict] = []
+    for lab_id in order:
+        entry = raw.get(lab_id)
+        if not isinstance(entry, dict) or not entry.get("value"):
+            continue
+        items.append({
+            "lab_id": str(entry.get("lab_id") or lab_id),
+            "value": str(entry.get("value") or ""),
+            "status": str(entry.get("status") or "pending"),
+            "injected_at": str(entry.get("injected_at") or ""),
+            "error": str(entry.get("error") or ""),
+        })
+    return items
+
+
 def _flag_experiment_view(experiment: dict) -> dict:
     """把 Flag 实验映射成旧实验总览使用的 campaign 形状（仅用于旧前端展示）。"""
     experiment_id = str(experiment.get("experiment_id") or "")
@@ -1954,6 +2095,18 @@ def _flag_experiment_view(experiment: dict) -> dict:
          if isinstance(target, dict) and isinstance(target.get("remote"), dict)),
         None,
     )
+    # 实验来源：临时远程直连（提示词驱动）、Vulfocus 远程与本地靶场，供前端显著标识。
+    task_labs = {
+        str(task.get("lab_id") or "") for task in tasks
+        if isinstance(task, dict) and task.get("lab_id")
+    }
+    all_labs = set(labs) | task_labs
+    if str(experiment.get("kind") or "") == "remote_prompt" or "remote" in all_labs:
+        origin, origin_label = "remote_prompt", "临时远程靶场实验"
+    elif any(lab.startswith("vulfocus:") for lab in all_labs):
+        origin, origin_label = "vulfocus", "远程靶场实验"
+    else:
+        origin, origin_label = "local", "本地靶场实验"
     detected = int(summary.get("detected") or 0)
     undetected = int(summary.get("undetected") or 0)
     requests = int(summary.get("requests") or 0)
@@ -1972,6 +2125,8 @@ def _flag_experiment_view(experiment: dict) -> dict:
     }
     return {
         "campaign_id": experiment_id,
+        "origin": origin,
+        "origin_label": origin_label,
         "mode": "live",
         "lab_id": config["lab_id"],
         "attack_type": config["attack_type"],
@@ -1985,6 +2140,7 @@ def _flag_experiment_view(experiment: dict) -> dict:
         "payload_requests": undetected,
         "samples": detected,
         "config": config,
+        "flags": _flag_view_items(experiment, labs),
         "prompts": experiment_prompts(experiment, _artex_target),
         "log": list(experiment.get("logs") or []),
         "owner_pid": int(experiment.get("owner_pid") or 0),
@@ -2169,6 +2325,7 @@ def flag_meta() -> dict:
         "attack_types": list_attack_types(),
         "gateway": gateway_state,
         "running": flag_manager.running(),
+        "running_ids": _running_experiment_ids(),
         "current_experiment": flag_manager.current_id(),
         "gateway_urls": GATEWAY_URLS,
     }
@@ -2193,9 +2350,7 @@ def flag_prompt_preview(payload: FlagExperimentInput) -> dict:
 
 @app.post("/api/flag/experiments")
 def flag_create_experiment(payload: FlagExperimentInput) -> dict:
-    """创建并启动一次多靶场 × 多攻击类型的 flag 检出实验。"""
-    if flag_manager.running():
-        raise HTTPException(409, "已有 flag 实验正在运行，请先停止或等待结束")
+    """创建并启动一次多靶场 × 多攻击类型的 flag 检出实验（可与占用其他靶场的实验并发运行）。"""
     _ensure_session()
     if not _artex.connected:
         raise HTTPException(400, "尚未连接 ARTEX；请检查自动连接凭据或 ARTEX 服务")
@@ -2288,16 +2443,16 @@ def flag_get_experiment(experiment_id: str) -> dict:
         "experiment": experiment,
         "summary": summarize_flag_experiment(experiment, pairs),
         "task_stats": _flag_task_stats(experiment, pairs),
-        "running": flag_manager.running() and flag_manager.current_id() == experiment_id,
+        "running": _flag_experiment_running(experiment_id),
     }
 
 
 @app.post("/api/flag/experiments/{experiment_id}/stop")
 def flag_stop_experiment(experiment_id: str) -> dict:
     _flag_experiment_or_404(experiment_id)
-    if flag_manager.current_id() != experiment_id:
-        raise HTTPException(409, "该实验不是当前运行中的实验")
-    result = flag_manager.stop()
+    if not _flag_experiment_running(experiment_id):
+        raise HTTPException(409, "该实验未在运行")
+    result = flag_manager.stop(experiment_id)
     if not result.get("ok"):
         raise HTTPException(409, result.get("error") or "停止失败")
     return result
@@ -2306,7 +2461,7 @@ def flag_stop_experiment(experiment_id: str) -> dict:
 @app.delete("/api/flag/experiments/{experiment_id}")
 def flag_delete_experiment(experiment_id: str) -> dict:
     _flag_experiment_or_404(experiment_id)
-    if flag_manager.running() and flag_manager.current_id() == experiment_id:
+    if _flag_experiment_running(experiment_id):
         raise HTTPException(409, "实验正在运行，无法删除")
     delete_flag_experiment(experiment_id)
     return {"ok": True, "experiment_id": experiment_id}

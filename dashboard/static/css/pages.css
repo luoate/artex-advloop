@@ -201,8 +201,10 @@
 .history-tools label { display: flex; align-items: center; gap: 7px; margin: 0; white-space: nowrap; }
 .history-tools select { width: auto; min-width: 68px; min-height: 28px; padding: 3px 22px 3px 7px; background: var(--panel); font-family: var(--mono); font-size: 12px; }
 /* 历史表格横向最小宽度 1160px，保证多列不挤压换行；单元格默认不换行。 */
-.history { min-width: 1080px; }
+.history { min-width: 1180px; }
 .history td, .history th { white-space: nowrap; }
+/* 实验类型列：来源徽标不参与截断，保留完整文案。 */
+.history .history-origin { padding-right: 6px; }
 /* 首列实验 ID：最大宽度 190px，单行省略；内部链接同样截断，完整 ID 可通过 title 查看。 */
 .history td:first-child { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
 .history td:first-child .table-link { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -383,18 +385,18 @@
 .candidate-lab .lab-name .muted { font-weight: 400; font-size: 11px; }
 
 /* ==================== 页面级响应式断点（Responsive） ==================== */
-/* <=1200px：历史实验表格隐藏 LLM 列，并收紧最小宽度，优先保留关键状态信息。 */
+/* <=1200px：历史实验表格隐藏 LLM 列（第 10 列），并收紧最小宽度，优先保留关键状态信息。 */
 @media (max-width: 1200px) {
-  .history { min-width: 920px; }
-  .history th:nth-child(8), .history td:nth-child(8) { display: none; }
-}
-/* <=760px：继续隐藏模式、检测网关、归档与开始时间列，仅保留 ID、靶场、状态、请求/含 Payload、成功注入与耗时。 */
-@media (max-width: 760px) {
-  .history { min-width: 640px; }
-  .history th:nth-child(3), .history td:nth-child(3),
-  .history th:nth-child(4), .history td:nth-child(4),
-  .history th:nth-child(9), .history td:nth-child(9),
+  .history { min-width: 1000px; }
   .history th:nth-child(10), .history td:nth-child(10) { display: none; }
+}
+/* <=760px：继续隐藏模式、检测网关、归档与开始时间列，仅保留 ID、实验类型、靶场、攻击类型、状态、请求/含 Payload、已检出与耗时。 */
+@media (max-width: 760px) {
+  .history { min-width: 720px; }
+  .history th:nth-child(5), .history td:nth-child(5),
+  .history th:nth-child(6), .history td:nth-child(6),
+  .history th:nth-child(11), .history td:nth-child(11),
+  .history th:nth-child(12), .history td:nth-child(12) { display: none; }
 }
 /* <=1080px：总览两栏、检测器两栏、设置两栏全部折叠为单列；网关状态卡片改为两列。 */
 @media (max-width: 1080px) {

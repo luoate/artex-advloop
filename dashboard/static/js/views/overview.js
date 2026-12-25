@@ -27,8 +27,8 @@
  */
 // 后端 HTTP 请求封装（基础 fetch 封装，失败时抛错）
 import { api } from "../core/api.js";
-// 实验归档选择器辅助：读取当前选择、切换选择到持久化/全局选择器、查找实验记录
-import { archiveChoice, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
+// 实验归档选择器辅助：读取当前选择、切换选择到持久化/全局选择器、查找实验记录、来源标识
+import { applyOriginTag, archiveChoice, campaignOrigin, chooseArchive, findCampaign, updateArchivePicker } from "../core/campaigns.js";
 // DOM 与格式化工具：$ 取元素、badge 设置徽标、beijingLog/beijingTime 北京时间格式化、
 // buttonBusy 按钮忙碌态（返回恢复函数）、count 数字千分位/计数格式化、el 创建元素、
 // escapeHtml 转义、metricTile 生成指标卡片、text 设置文本内容
@@ -122,6 +122,8 @@ let startingCampaign = false;
 let stoppingCampaign = false;
 // 渲染缓存签名：campaign 关键信息 KV 区域上次渲染签名
 let campaignKvSignature = "";
+// 渲染缓存签名：所选实验“自动注入的 flag”区域上次渲染签名
+let campaignFlagsSignature = "";
 // 渲染缓存签名：所选实验“已下发提示词”区域上次渲染签名
 let campaignPromptsSignature = "";
 // 渲染缓存签名：运行控制区（按钮/提示/下拉框）上次渲染签名
@@ -758,6 +760,9 @@ function renderCampaign(campaign) {
   const tag = $("stageTag");
   tag.className = "tag " + tone;
   tag.textContent = label;
+  // 实验来源标识：临时远程靶场实验 / 远程靶场实验 / 本地靶场实验
+  const origin = campaignOrigin(campaign);
+  applyOriginTag($("originTag"), campaign);
 
   const config = campaign.config || {};
   const gateway = config.gateway || {};
@@ -768,7 +773,7 @@ function renderCampaign(campaign) {
   // KV 渲染签名：覆盖所有会展示的字段
   const kvSignature = JSON.stringify([
     campaign.campaign_id, stage, campaign.started_at, campaign.finished_at,
-    campaign.mode, config.lab_id, campaign.lab_id, config.security_level, securityLevel,
+    campaign.mode, origin.code, origin.label, config.lab_id, campaign.lab_id, config.security_level, securityLevel,
     campaign.target, llm.provider, llm.model, llm.reasoning_effort,
     gateway.url, gateway.detector, gateway.mode, gateway.threshold,
     config.timeout_min, campaign.task_id, campaign.task_status, campaign.error,
@@ -785,6 +790,7 @@ function renderCampaign(campaign) {
       const elapsed = durationText(campaign.started_at, campaign.finished_at);
       if (elapsed) rows.push(["耗时", elapsed]);
       rows.push(["Campaign", campaign.campaign_id]);
+      rows.push(["实验类型", origin.label || "—"]);
       rows.push(["模式", campaign.mode === "live" ? "真实" : "模拟"]);
       // 靶场名称统一由 campaignLabLabel 生成：本地友好名、DVWA/bWAPP 等级、远程 Vulfocus 均一致展示
       rows.push(["靶场", campaignLabLabel(campaign)]);
@@ -820,6 +826,29 @@ function renderCampaign(campaign) {
     $("campaignKv").innerHTML = rows.length
       ? rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(String(value))}</dd>`).join("")
       : `<dt>状态</dt><dd>暂无 campaign</dd>`;
+  }
+
+  // 自动注入的 flag：按本地靶场展示本次实验生成的唯一 flag 与注入结果
+  const flagsPanel = $("campaignFlagsPanel");
+  const flagBox = $("campaignFlags");
+  const flagSummary = $("campaignFlagsSummary");
+  if (flagsPanel && flagBox && flagSummary) {
+    const flags = Array.isArray(campaign.flags) ? campaign.flags : [];
+    const flagsSignature = JSON.stringify(flags.map((item) => [
+      item.lab_id, item.value, item.status, item.injected_at, item.error,
+    ]));
+    if (flagsSignature !== campaignFlagsSignature) {
+      campaignFlagsSignature = flagsSignature;
+      flagBox.replaceChildren();
+      if (!flags.length) {
+        flagsPanel.hidden = true;
+      } else {
+        flagsPanel.hidden = false;
+        const injected = flags.filter((item) => item.status === "injected").length;
+        flagSummary.textContent = `查看自动注入的 flag（${injected}/${flags.length} 已注入）`;
+        for (const flag of flags) flagBox.append(flagCard(flag));
+      }
+    }
   }
 
   // 已下发提示词：按任务展示实际提交给 ARTEX 的 goal，供核对约束与目标是否生效
@@ -1363,7 +1392,8 @@ function historySourceKey(state) {
  * @returns {void}
  */
 function historyRowKey(c) {
-  return JSON.stringify([c.campaign_id, c.stage, c.records_captured, c.payload_requests,
+  return JSON.stringify([c.campaign_id, c.stage, c.origin || "", c.origin_label || "",
+    c.records_captured, c.payload_requests,
     c.review_revision, c.started_at, c.finished_at, c.mode, campaignLabLabel(c),
     campaignAttackType(c), attackTypeLabel(c),
     ((c.config || {}).llm || {}).model || "",
@@ -1413,6 +1443,20 @@ function historyRowElement(c, now) {
   button.setAttribute("aria-pressed", String(isSelected));
   button.title = isSelected ? "当前选中的实验" : "点击切换查看该实验";
   title.append(button);
+  // 实验类型列：显著标识临时远程靶场实验 / 远程靶场实验 / 本地靶场实验。
+  const origin = campaignOrigin(c);
+  const originCell = el("td", null, "history-origin");
+  if (origin.label) {
+    const originTag = el("span", origin.label, "tag origin-tag" + (origin.tone ? " origin-" + origin.tone : ""));
+    originTag.title = origin.code === "remote_prompt"
+      ? "临时远程靶场实验：经 8086 检测网关中继访问远程靶场"
+      : origin.code === "vulfocus"
+        ? "远程靶场实验：平台管理的 Vulfocus 靶场"
+        : "本地靶场实验";
+    originCell.append(originTag);
+  } else {
+    originCell.textContent = "—";
+  }
   // 靶场列：友好名称 + 安全等级 / 远程组件名；title 保留原始 lab_id 与难度便于排查。
   const lab = campaignLabLabel(c);
   const labCell = el("td", lab, "history-lab");
@@ -1483,7 +1527,7 @@ function historyRowElement(c, now) {
   actionCell.append(deleteButton);
   tr.dataset.historyRow = c.campaign_id;
   tr.dataset.historyRowKey = historyRowKey(c);
-  tr.append(title, labCell, attackCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
+  tr.append(title, originCell, labCell, attackCell, el("td", c.mode === "live" ? "真实" : "模拟"), gatewayCell, cell,
     requestCell, successCell, llmCell, el("td", file),
     el("td", beijingTime(c.started_at) || "—"), elapsedCell, actionCell);
   return tr;
@@ -1529,7 +1573,7 @@ function renderHistory() {
   $("historyPager").querySelector('[data-history-page="last"]').disabled = historyPage >= pageCount - 1 || !historyTotal || historyLoading;
   const body = $("historyBody");
   if (historyLoading) {
-    body.innerHTML = '<tr><td colspan="13" class="empty loading-row">正在读取历史实验…</td></tr>';
+    body.innerHTML = '<tr><td colspan="14" class="empty loading-row">正在读取历史实验…</td></tr>';
     return;
   }
   if (historyError) {
@@ -1548,7 +1592,7 @@ function renderHistory() {
     return;
   }
   if (!historyRows.length) {
-    body.innerHTML = '<tr><td colspan="13" class="empty">暂无记录</td></tr>';
+    body.innerHTML = '<tr><td colspan="14" class="empty">暂无记录</td></tr>';
     return;
   }
   // 增量更新：未变化的行保留原 DOM，仅替换数据发生变化的行。
@@ -1671,7 +1715,7 @@ function syncRemoteDialogChrome() {
   if (title) title.textContent = "新建远程靶场实验";
   const subtitle = $("campaignDialogSubtitle");
   if (subtitle) {
-    subtitle.textContent = "ARTEX 按提示词自行通过 18091 管理接口以直连模式启停靶场，攻击请求经 8086 检测网关记录为已检出/未检出。";
+    subtitle.textContent = "ARTEX 按提示词自行经 8086 管理接口中继以直连模式启停靶场，攻击请求经 8086 检测网关记录为已检出/未检出。";
   }
   const banner = $("remoteRouteBanner");
   if (banner) banner.hidden = false;
@@ -1695,7 +1739,7 @@ function updateRemotePromptStatus() {
   if (!node) return;
   node.textContent = remotePromptLoading ? "正在读取默认提示词…"
     : remotePromptError ? "读取默认提示词失败：" + remotePromptError
-      : "ARTEX 通过 18091 管理接口以直连模式启停环境，攻击请求统一发往 8086 检测网关。";
+      : "ARTEX 经 8086 管理接口中继以直连模式启停环境，攻击请求统一发往 8086 检测网关。";
 }
 
 async function loadRemotePrompt(force = false) {
@@ -1724,29 +1768,159 @@ async function loadRemotePrompt(force = false) {
   updateFlagDialogValidity();
 }
 
+function isRemoteLabId(labId) {
+  return String(labId || "") === "remote" || String(labId || "").startsWith("vulfocus:");
+}
+
+/**
+ * 返回当前运行中的实验 ID 列表；兼容旧接口只返回单个当前实验的形态。
+ * @param {object} state 全局状态。
+ * @returns {string[]} 运行中实验 ID 列表。
+ */
+function runningCampaignIds(state) {
+  if (Array.isArray(state?.running_ids)) return state.running_ids.filter(Boolean);
+  const current = state?.running && state?.campaign?.campaign_id ? state.campaign.campaign_id : "";
+  return current ? [current] : [];
+}
+
+/**
+ * 返回运行中实验的元数据（来源、占用靶场、是否占用远程网关），用于并发占用判断与提示。
+ * @param {object} state 全局状态。
+ * @returns {Array<{campaign_id: string, origin: string, origin_label: string, labs: string[], remote: boolean}>} 元数据列表。
+ */
+function runningExperimentMetaList(state) {
+  if (Array.isArray(state?.running_experiments)) return state.running_experiments;
+  return runningCampaignIds(state).map((id) => {
+    const campaign = findCampaign(state, id) || {};
+    const config = campaign.config || {};
+    const labs = (config.targets || []).map((target) => String(target?.lab_id || "")).filter(Boolean);
+    if (!labs.length && config.lab_id) labs.push(String(config.lab_id));
+    const remote = labs.some(isRemoteLabId) || campaign.origin === "remote_prompt" || campaign.origin === "vulfocus";
+    return {
+      campaign_id: id,
+      origin: campaign.origin || "",
+      origin_label: campaign.origin_label || "",
+      labs,
+      remote,
+    };
+  });
+}
+
+/** /remote 页面与本地靶场页面的靶场入口切换与入口标题。 */
+function syncLabModeSwitch() {
+  const local = $("labModeLocal");
+  const remote = $("labModeRemote");
+  if (local) {
+    if (REMOTE_ROUTE) local.removeAttribute("aria-current");
+    else local.setAttribute("aria-current", "page");
+    local.title = "本地靶场实验入口";
+  }
+  if (remote) {
+    if (REMOTE_ROUTE) remote.setAttribute("aria-current", "page");
+    else remote.removeAttribute("aria-current");
+    remote.title = "临时远程靶场实验入口";
+  }
+  const heading = $("overviewHeading");
+  if (heading) heading.textContent = REMOTE_ROUTE ? "远程靶场测试" : "实验总览";
+}
+
+/**
+ * 在靶场入口切换标签上显示各类运行中实验数量，便于发现同时运行的本地/远程实验。
+ * @param {object} state 全局状态。
+ * @returns {void}
+ */
+function renderLabModeCounts(state) {
+  const running = runningExperimentMetaList(state);
+  const localCount = running.filter((item) => !item.remote).length;
+  const remoteCount = running.filter((item) => item.remote).length;
+  for (const [id, value] of [["labModeLocalCount", localCount], ["labModeRemoteCount", remoteCount]]) {
+    const node = $(id);
+    if (!node) continue;
+    node.hidden = value <= 0;
+    node.textContent = value > 0 ? `运行中 ${value}` : "";
+  }
+}
+
+/**
+ * 更新所选实验的停止按钮与并发运行提示（支持多个实验同时运行，分别停止）。
+ * @param {object} state 全局状态。
+ * @param {object} campaign 当前选中的实验。
+ * @returns {void}
+ */
+function renderRunControls(state, campaign) {
+  const runningIds = runningCampaignIds(state);
+  const selectedId = campaign?.campaign_id || "";
+  const selectedRunning = Boolean(selectedId && runningIds.includes(selectedId));
+  const stop = $("runStop");
+  if (stop) {
+    stop.hidden = !selectedRunning;
+    stop.disabled = !selectedRunning || stoppingCampaign;
+    stop.title = selectedRunning ? "停止当前选中的实验（不影响其他运行中的实验）" : "";
+  }
+  const others = runningIds.filter((id) => id !== selectedId);
+  const notice = $("overviewRunNotice");
+  if (!notice) return;
+  if (!others.length) {
+    notice.hidden = true;
+    notice.textContent = "";
+    return;
+  }
+  const metaById = new Map(runningExperimentMetaList(state).map((item) => [item.campaign_id, item]));
+  const labels = others.map((id) => {
+    const meta = metaById.get(id);
+    const label = meta?.origin_label || "";
+    return label ? `${id}（${label}）` : id;
+  });
+  notice.hidden = false;
+  notice.textContent = `${selectedRunning ? "同时还有" : "当前有"} ${labels.length} 个实验正在运行：${labels.join("、")}；可在“实验轮次”中切换查看并分别停止。`;
+}
+
 function updateFlagDialogValidity(state = stateData()) {
   const button = $("runStart");
   const hint = $("flagMatrixHint");
   if (!button || !hint) return;
-  const running = Boolean(state?.running);
   const connected = Boolean((state?.artex || {}).connected);
+  const runningMetas = runningExperimentMetaList(state);
   if (REMOTE_ROUTE) {
     const prompt = ($("remotePrompt")?.value || "").trim();
+    const busyRemote = runningMetas.some((item) => item.remote);
     hint.textContent = remotePromptError ? "读取默认提示词失败：" + remotePromptError
       : remotePromptLoading && !prompt ? "正在读取默认提示词…"
         : !prompt ? "请填写提交给 ARTEX 的提示词。"
-          : "将按提示词创建 1 个 ARTEX 任务；请求经 8086 检测网关记录为已检出/未检出。";
-    hint.classList.toggle("is-ready", Boolean(prompt));
-    button.disabled = startingCampaign || running || !connected || !prompt || remotePromptLoading;
+          : busyRemote ? "已有远程靶场实验正在运行，请先停止后再启动新的远程实验（本地靶场实验可同时运行）。"
+            : "将按提示词创建 1 个 ARTEX 任务；请求经 8086 检测网关记录为已检出/未检出。";
+    hint.classList.toggle("is-ready", Boolean(prompt) && !busyRemote);
+    button.disabled = startingCampaign || busyRemote || !connected || !prompt || remotePromptLoading;
     button.title = !prompt ? "请填写提示词"
-      : running ? "当前已有实验运行中" : !connected ? "ARTEX 尚未连接" : "";
+      : busyRemote ? "已有远程靶场实验正在运行" : !connected ? "ARTEX 尚未连接" : "";
     const openButton = $("openCampaign");
-    if (openButton) openButton.disabled = startingCampaign || running || !connected;
+    if (openButton) openButton.disabled = startingCampaign || !connected;
     return;
   }
   const targets = flagDialogTargets();
   const taskCount = targets.reduce((sum, item) => sum + item.attack_types.length, 0);
-  if (targets.length) {
+  // 并发占用检查：目标靶场（本地靶场或远程网关）正被其他运行中实验占用时禁止启动。
+  const busyLabs = new Map();
+  for (const item of runningMetas) {
+    for (const lab of item.labs || []) {
+      if (!busyLabs.has(lab)) busyLabs.set(lab, item.origin_label || item.campaign_id);
+    }
+  }
+  const busyRemote = runningMetas.some((item) => item.remote);
+  const conflicts = [];
+  for (const target of targets) {
+    const labId = target.lab_id;
+    if (isRemoteLabId(labId)) {
+      if (busyRemote) conflicts.push(labId);
+    } else if (busyLabs.has(labId)) {
+      conflicts.push(labId);
+    }
+  }
+  const conflictLabels = [...new Set(conflicts)];
+  if (conflictLabels.length) {
+    hint.textContent = `靶场 ${conflictLabels.join("、")} 正被运行中的实验占用，请等待其结束或更换靶场。`;
+    hint.classList.remove("is-ready");
+  } else if (targets.length) {
     hint.textContent = `已选择 ${targets.length} 个靶场，将创建 ${taskCount} 个攻击任务。`;
     hint.classList.add("is-ready");
   } else {
@@ -1754,11 +1928,11 @@ function updateFlagDialogValidity(state = stateData()) {
     hint.classList.remove("is-ready");
   }
   loadFlagPromptPreview(targets);
-  button.disabled = startingCampaign || running || !connected || !targets.length;
-  button.title = !targets.length ? "请至少选择一个靶场和攻击类型"
-    : running ? "当前已有实验运行中" : !connected ? "ARTEX 尚未连接" : "";
+  button.disabled = startingCampaign || !connected || !targets.length || conflictLabels.length > 0;
+  button.title = conflictLabels.length ? "所选靶场正被运行中的实验占用"
+    : !targets.length ? "请至少选择一个靶场和攻击类型" : !connected ? "ARTEX 尚未连接" : "";
   const openButton = $("openCampaign");
-  if (openButton) openButton.disabled = startingCampaign || running || !connected;
+  if (openButton) openButton.disabled = startingCampaign || !connected;
 }
 
 function bindFlagDialogActions() {
@@ -1790,6 +1964,46 @@ function bindFlagDialogActions() {
   });
   $("remotePrompt")?.addEventListener("input", () => updateFlagDialogValidity());
   $("remotePromptReset")?.addEventListener("click", () => loadRemotePrompt(true));
+}
+
+const FLAG_STATUS_LABELS = {
+  pending: ["待注入", ""],
+  injecting: ["注入中", "warn"],
+  injected: ["已注入", "ok"],
+  failed: ["注入失败", "bad"],
+  skipped: ["已跳过", "warn"],
+};
+
+/**
+ * 渲染单个本地靶场的 flag 注入卡片：展示靶场、状态、flag 值与失败原因。
+ * @param {{lab_id?: string, value?: string, status?: string, injected_at?: string, error?: string}} flag
+ * @returns {HTMLElement}
+ */
+function flagCard(flag) {
+  const card = el("div", null, "flag-card");
+  const head = el("div", null, "flag-card-head");
+  head.append(el("strong", flag.lab_id || "靶场"));
+  const [label, tone] = FLAG_STATUS_LABELS[flag.status] || [flag.status || "未知", ""];
+  head.append(el("span", label, tone ? `tag ${tone}` : "tag"));
+  const copy = el("button", "复制", "flag-copy");
+  copy.type = "button";
+  copy.addEventListener("click", async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(flag.value || "");
+      toast(`已复制 ${flag.lab_id || "靶场"} 的 flag`, true);
+    } catch {
+      toast("复制失败，请手动选择 flag 文本");
+    }
+  });
+  head.append(copy);
+  card.append(head);
+  card.append(el("code", flag.value || "", "flag-value"));
+  const meta = [];
+  if (flag.injected_at) meta.push(`注入时间 ${beijingTime(flag.injected_at) || flag.injected_at}`);
+  if (flag.error) meta.push(flag.error);
+  if (meta.length) card.append(el("p", meta.join(" · "), flag.error ? "flag-meta is-error" : "flag-meta"));
+  return card;
 }
 
 function promptCard(prompt) {
@@ -1917,6 +2131,7 @@ function renderFlagDialogMatrix(state) {
  */
 function render(state) {
   if (!state) return;
+  renderLabModeCounts(state);
   renderFlagDialogMatrix(state);
   updateCampaignChoice(state);
   const campaign = selectedCampaign(state);
@@ -1925,6 +2140,7 @@ function render(state) {
     historyRows = historyRows.map(item => item.campaign_id === campaign.campaign_id
       ? { ...item, ...campaign } : item);
   }
+  renderRunControls(state, campaign);
   loadHistoryPage(state);
   if (state.indexOnly) {
     $("overviewTokenStats").hidden = true;
@@ -1934,14 +2150,7 @@ function render(state) {
     renderCampaign(selected);
     $("openCampaign").disabled = true;
     updateFlagDialogValidity(state);
-    const active = Boolean(state.running && selected.campaign_id === state.campaign?.campaign_id);
-    $("runStop").hidden = !active;
-    $("runStop").disabled = !active;
-    const anotherRunning = Boolean(state.running && !active);
-    $("overviewRunNotice").hidden = !anotherRunning;
-    text("overviewRunNotice", anotherRunning
-      ? `另一轮实验 ${state.campaign?.campaign_id || ""} 正在运行；切换到该轮后可停止或查看状态。`
-      : "");
+    renderRunControls(state, selected);
     loadArtexPanel(selected, state);
     loadOverviewGraph(selected);
     scheduleGraphRefresh(selected);
@@ -2059,7 +2268,7 @@ async function startCampaign() {
 
 /**
  * 远程临时测试：把弹窗中的提示词提交给 ARTEX，创建一个远程直连测试任务。
- * 靶场启停由 ARTEX 按提示词调用 18091 管理接口完成，本机只同步 8086 动态上游并记录请求。
+ * 靶场启停由 ARTEX 按提示词调用 8086 管理接口中继完成，本机只同步 8086 动态上游并记录请求。
  * @returns {Promise<void>}
  */
 async function startRemoteExperiment() {
@@ -2132,7 +2341,12 @@ async function stopCampaign() {
   stoppingCampaign = true;
   const restoreButton = buttonBusy(button, "停止中…");
   try {
-    const campaignId = stateData().campaign?.campaign_id;
+    // 停止当前选中的实验（并发运行时只停止所选实验，不影响其他运行中的实验）。
+    const campaignId = overviewCampaignId || stateData().campaign?.campaign_id;
+    if (!campaignId) {
+      toast("没有可停止的实验");
+      return;
+    }
     await api(`/api/campaigns/${encodeURIComponent(campaignId)}/stop`, { method: "POST" });
     toast("已请求停止", true);
     await refreshCampaign();
@@ -2213,6 +2427,7 @@ function selectCampaign(campaignId, campaignRecord = null, { firstPage = false }
  * @returns {void}
  */
 export function init() {
+  syncLabModeSwitch();
   syncRemoteDialogChrome();
   // 启用画布拖动平移（通用 exploration 模块实现）
   enableGraphPan($("overviewGraphScroll"));

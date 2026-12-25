@@ -587,6 +587,30 @@ def stop_for_experiment(lab_id: str) -> dict:
     return result
 
 
+def inject_flag(lab_id: str, flag: str) -> dict:
+    """把实验唯一 flag 注入已启动的本地靶场，失败返回 ok=False。
+
+    实际注入逻辑位于 ``scripts/labs-docker.sh inject-flag``：数据库类靶场写入
+    SQL 表/业务行，文件类漏洞写入共享 canary 文件，SSTI/WebGoat 等写应用读取位置。
+    注入命令会校验写入结果，避免命令成功但 flag 未落盘时继续启动任务。
+    """
+    spec = CATALOG.get(lab_id)
+    if spec is None:
+        return {"ok": False, "error": "未知靶场", "lab_id": lab_id}
+    if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
+        return {"ok": False, "error": "该靶场尚未接入自动启停流程，无法注入 flag", "lab_id": lab_id}
+    value = str(flag or "").strip()
+    if not re.fullmatch(r"FLAG\{[0-9a-f]{8}\}", value):
+        return {"ok": False, "error": "flag 格式非法", "lab_id": lab_id}
+    script = (
+        f"bash {_quote(_wsl_root() + '/scripts/labs-docker.sh')} "
+        f"{_quote(lab_id)} inject-flag {_quote(value)}"
+    )
+    result = _run(script, timeout=120)
+    result.update({"lab_id": lab_id, "ok": bool(result.get("ok"))})
+    return result
+
+
 def reset(lab_id: str) -> dict:
     """把靶场恢复到初始化（种子）状态，并保持服务继续运行。
 

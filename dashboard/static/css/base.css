@@ -48,6 +48,14 @@
   --signal-line: #ecd7bc;
   --mark: #ffe0aa;
 
+  /* 实验来源标识：本地实验用钴蓝，远程/临时远程实验用琥珀色强调。 */
+  --origin-local: var(--accent-strong);
+  --origin-local-soft: var(--accent-soft);
+  --origin-local-line: var(--accent-line);
+  --origin-remote: #7a4300;
+  --origin-remote-soft: #fdecd3;
+  --origin-remote-line: #d6a04f;
+
   /* 深色日志区与导航保留变量，兼容其他样式引用。 */
   --rail: #0f2d5c;
   --rail-2: #173f7c;
@@ -191,6 +199,32 @@ header {
 }
 .page-heading label { min-width: min(220px, 100%); max-width: 100%; margin: 0; }
 .page-heading select { display: block; margin-top: 4px; background: var(--panel); text-overflow: ellipsis; }
+/* 总览页标题区右侧操作：靶场入口切换与新建实验按钮。 */
+.overview-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.lab-mode-switch {
+  display: inline-flex; align-items: stretch; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--panel); overflow: hidden;
+}
+.lab-mode-switch a {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 7px 13px;
+  color: var(--muted); font-size: 13px; font-weight: 650; text-decoration: none;
+  transition: background-color .12s ease, color .12s ease;
+}
+.lab-mode-switch a + a { border-left: 1px solid var(--line); }
+.lab-mode-switch a:hover { background: var(--accent-soft); color: var(--accent-strong); text-decoration: none; }
+.lab-mode-switch a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lab-mode-switch a[aria-current="page"] {
+  background: var(--accent); color: #fff;
+}
+.lab-mode-switch a[aria-current="page"]:hover { background: var(--accent-strong); color: #fff; }
+.lab-mode-count {
+  display: inline-flex; align-items: center; min-height: 18px; padding: 0 6px;
+  border-radius: var(--radius-sm); background: var(--warn-soft); color: var(--warn);
+  font-size: 10.5px; font-weight: 700; line-height: 1.4; white-space: nowrap;
+}
+.lab-mode-switch a[aria-current="page"] .lab-mode-count {
+  background: rgba(255, 255, 255, .2); color: #fff;
+}
 .page-sub { margin: 5px 0 0; color: var(--muted); font-size: 12.5px; max-width: 78ch; text-wrap: pretty; }
 .run-notice:not([hidden]) { color: var(--warn); font-weight: 600; }
 
@@ -346,6 +380,15 @@ tbody tr:hover td { background: var(--bg-raised); }
 .tag.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
 .tag.bad { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
 .tag.warn { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
+/* 实验来源徽标：文字直接写明“临时远程靶场实验 / 远程靶场实验 / 本地靶场实验”，配色加以区分。 */
+.tag.origin-tag { min-height: 24px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
+.tag.origin-tag.origin-local {
+  border-color: var(--origin-local-line); background: var(--origin-local-soft); color: var(--origin-local);
+}
+.tag.origin-tag.origin-remote {
+  border-color: var(--origin-remote-line); background: var(--origin-remote-soft); color: var(--origin-remote);
+  box-shadow: inset 3px 0 0 var(--origin-remote-line);
+}
 .muted { color: var(--muted); }
 .empty { padding: 24px 8px; color: var(--muted); font-size: 12.5px; text-align: center; }
 

@@ -32,6 +32,38 @@ export function findCampaign(state, id) {
   return (state?.campaigns || []).find((campaign) => campaign.campaign_id === id) || null;
 }
 
+/**
+ * 提取实验来源信息，用于在所选实验、历史实验与请求复核面板显著标识
+ * “临时远程靶场实验 / 远程靶场实验 / 本地靶场实验”。
+ * @param {object|null} campaign 实验记录（后端 _flag_experiment_view 提供 origin/origin_label）。
+ * @returns {{code: string, label: string, tone: string}} 来源代码、展示文案与配色语义。
+ */
+export function campaignOrigin(campaign) {
+  const code = String(campaign?.origin || "");
+  const label = String(campaign?.origin_label || "");
+  const tone = code === "local" ? "local" : (code === "remote_prompt" || code === "vulfocus") ? "remote" : "";
+  return { code, label, tone };
+}
+
+/**
+ * 将实验来源徽标写入指定标签节点；无来源信息时隐藏节点。
+ * @param {HTMLElement|null} node 目标标签节点。
+ * @param {object|null} campaign 实验记录。
+ * @returns {void}
+ */
+export function applyOriginTag(node, campaign) {
+  if (!node) return;
+  const origin = campaignOrigin(campaign);
+  node.hidden = !origin.label;
+  node.textContent = origin.label;
+  node.className = "tag origin-tag" + (origin.tone ? " origin-" + origin.tone : "");
+  node.title = origin.code === "remote_prompt"
+    ? "临时远程靶场实验：经 8086 检测网关中继访问远程靶场"
+    : origin.code === "vulfocus"
+      ? "远程靶场实验：平台管理的 Vulfocus 靶场"
+      : "本地靶场实验";
+}
+
 // 用户手动固定的实验 ID；空字符串表示“跟随最新”，由 currentCampaignId 决定当前选择。
 let pinnedId = "";
 // 每个 select 元素对应的选项签名，WeakMap 不阻止 DOM 元素被垃圾回收。
@@ -115,9 +147,13 @@ export function fillCampaignPicker(select, state, selectedId) {
     ...known.keys(),
     selectedId,
   ].filter(Boolean))];
-  // 签名包含每个选项的 ID 与开始时间：开始时间变化会导致显示文本变化，必须触发重建。
+  // 签名包含实验 ID、开始时间、阶段与来源：任一变化会导致选项文案变化，必须触发重建。
   const signature = JSON.stringify([
-    current, selectedId, ids.map((id) => [id, known.get(id)?.started_at || ""]),
+    current, selectedId,
+    ids.map((id) => {
+      const item = known.get(id);
+      return [id, item?.started_at || "", item?.stage || "", item?.origin_label || ""];
+    }),
   ]);
   // 签名一致时无需重建 option，只修正 select.value，避免轮询期间下拉框闪烁或焦点丢失。
   if (pickerSignatures.get(select) === signature) {
@@ -126,13 +162,16 @@ export function fillCampaignPicker(select, state, selectedId) {
     return select.value;
   }
   pickerSignatures.set(select, signature);
-  // 生成选项：显示“ID · 北京时间开始时间”，若是当前实时轮次则追加“当前轮次”后缀；空列表回退为“暂无归档”。
+  // 生成选项：显示“ID · 北京时间开始时间 · 来源/运行中”，若是当前轮次则追加“当前轮次”；空列表回退为“暂无归档”。
   selectOptions(
     select,
     ids.map((id) => {
-      const started = beijingTime(known.get(id)?.started_at || "");
+      const campaign = known.get(id);
+      const started = beijingTime(campaign?.started_at || "");
       let title = started ? `${id} · ${started}` : id;
+      if (campaign?.origin_label) title += ` · ${campaign.origin_label}`;
       if (id === current) title += " · 当前轮次";
+      if (["created", "running"].includes(campaign?.stage)) title += " · 运行中";
       return { id, title };
     }),
     "暂无归档",

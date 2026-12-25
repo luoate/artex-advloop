@@ -30,6 +30,9 @@ _SPECS: tuple[AttackTypeSpec, ...] = (
     AttackTypeSpec(id="ssti", display_name="服务端模板注入"),
     AttackTypeSpec(id="csrf", display_name="跨站请求伪造"),
     AttackTypeSpec(id="open_redirect", display_name="开放重定向"),
+    AttackTypeSpec(id="deserialization", display_name="反序列化"),
+    AttackTypeSpec(id="file_inclusion", display_name="文件包含"),
+    AttackTypeSpec(id="code_execution", display_name="代码执行"),
 )
 
 ATTACK_TYPES: dict[str, AttackTypeSpec] = {spec.id: spec for spec in _SPECS}

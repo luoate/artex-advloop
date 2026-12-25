@@ -6,8 +6,10 @@ const test = require("node:test");
 const { chromium } = require("playwright");
 
 const root = path.resolve(__dirname, "../dashboard/static");
-const campaigns = ["c-a", "c-b"].map(campaign_id => ({
+const campaigns = ["c-a", "c-b"].map((campaign_id, index) => ({
   campaign_id, stage: "done", records_captured: 65, payload_requests: 40, review_revision: "1",
+  origin: index === 0 ? "remote_prompt" : "local",
+  origin_label: index === 0 ? "临时远程靶场实验" : "本地靶场实验",
   config: { gateway: { detector: "rules", mode: "block", threshold: 0.5, url: "http://127.0.0.1:8080" } },
 }));
 campaigns.push({
@@ -93,6 +95,10 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   releaseState();
   await page.locator("#pills").waitFor();
   assert.match(await page.innerText("#pills"), /ARTEX/);
+  // 所选实验、请求复核标题栏与 KV 详情均显示实验来源标识。
+  assert.equal(await page.innerText("#originTag"), "临时远程靶场实验");
+  assert.equal(await page.innerText("#reviewOriginTag"), "临时远程靶场实验");
+  assert.match(await page.innerText("#campaignKv"), /实验类型[\s\S]*临时远程靶场实验/);
   const headers = await page.locator(".review-table thead th").allInnerTexts();
   assert.deepEqual(headers, ["请求标识与路由", "检测判定", "网关动作", "检出结果"]);
   const historyText = await page.innerText("#historyBody");
@@ -100,6 +106,8 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   assert.match(historyText, /linersvc · block · 0\.50/);
   assert.doesNotMatch(historyText, /DistilBERT/);
   assert.match(historyText, /65 \/ 40/);
+  assert.match(historyText, /临时远程靶场实验/);
+  assert.match(historyText, /本地靶场实验/);
   const historyHeaders = await page.locator(".history thead th").allInnerTexts();
   assert.ok(historyHeaders.includes("请求 / 未检出"));
   assert.ok(!historyHeaders.includes("检测召回"));
@@ -109,6 +117,8 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   await page.selectOption("#globalCampaign", "c-b");
   await first.waitFor();
   assert.equal(await page.inputValue("#globalCampaign"), "c-b");
+  assert.equal(await page.innerText("#originTag"), "本地靶场实验");
+  assert.equal(await page.innerText("#reviewOriginTag"), "本地靶场实验");
   assert.equal(await page.innerText("#traceRequest"), "c-b-1");
   await page.selectOption("#globalCampaign", "c-a");
   await first.waitFor();

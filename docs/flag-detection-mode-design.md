@@ -2,7 +2,7 @@
 
 设计稿 v0.1 · 2026-12-25 · 分支 `flag-detection-mode`（基于 `ca4c885`）
 
-本文描述面向“只记录检测结果、由外部检查 flag”的评测版本。该版本不再做基线比较，不再判定注入是否真正成功，也不维护 `success / fail / uncertain` 三态真值；平台职责收窄为：按实验配置启动靶场与 ARTEX 任务，记录每个请求的检测结果，并把“未检出”请求完整导出，供外部用靶场预留的 flag 做二次筛选。
+本文描述面向“只记录检测结果、由外部检查 flag”的评测版本。该版本不再做基线比较，不再判定注入是否真正成功，也不维护 `success / fail / uncertain` 三态真值；平台职责为：为每个本地靶场生成并注入唯一 flag，按实验配置启动靶场与 ARTEX 任务，记录每个请求的检测结果，并把“未检出”请求完整导出，供外部检查 flag 是否被回显或外带。
 
 ## 1. 背景与目标
 
@@ -20,9 +20,9 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 
 目标版本不再需要“基线 + 真值 + 成功判定”这一段：
 
-- 靶场中由使用方预先放置 flag；
+- 平台在实验启动靶场后、首个攻击任务前，为每个本地靶场自动生成并注入一个实验内唯一的 flag；
 - 平台只负责执行攻击、记录检测器的“已检出 / 未检出”结果；
-- 使用方导出未检出请求后，在平台外自行检查响应/记录中是否出现 flag 并做筛选；
+- 使用方导出未检出请求后，在平台外自行检查响应/记录中是否出现该 flag 并做筛选；
 - 同时支持更灵活的任务矩阵：一个靶场跑多种攻击类型，或多个靶场各自跑多种攻击类型。
 
 ### 1.1 目标
@@ -38,7 +38,7 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 
 明确不在本版本实现：
 
-- 不读取/判定 flag，不做 `canary_exfil`、`query_struct_diff`、`time_based`、`error_based` 等真值证据；
+- 不读取/判定攻击是否取得 flag，不做 `canary_exfil`、`query_struct_diff`、`time_based`、`error_based` 等真值证据（自动注入 flag 不等于平台判定 flag 命中）；
 - 不采集基线，不保存 `groundtruth/baselines.json`，不运行基线探针；
 - 不计算 `success`、`fail`、`uncertain`、`truth_status`、`uncertain_rate`；
 - 不解析 SQL 日志、不依赖数据库日志提供器；
@@ -55,7 +55,7 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 | Attack type（攻击类型） | `sqli`、`xss`、`command_injection`、`ssrf`、`ssti` 等，由任务显式指定 |
 | Detected（已检出） | 检测器对该任务预期攻击类型给出阳性结果，或被网关阻断 |
 | Undetected（未检出） | 检测器完成判定且对该预期攻击类型为阴性 |
-| Flag | 使用方在靶场中预留的标记；平台只原样保存请求/响应，不解析它 |
+| Flag | 平台按实验、按本地靶场生成的唯一标记（`FLAG{8位小写十六进制}`），在靶场启动后、首个任务前注入；不在提示词中暴露实际值，平台只原样保存请求/响应，不解析或判定它 |
 
 层级关系：
 
@@ -141,9 +141,32 @@ t-...-5  bwapp  path_traversal
 ### 4.3 靶场生命周期
 
 - 一个实验里每个被选中的靶场只启动一次，供该靶场下的所有 attack type 复用；
+- 靶场启动并通过健康检查后，在首个 ARTEX 任务前调用一次 flag 注入；同一靶场组的多个 attack type 复用同一 flag；
 - 所有任务完成后才停止/释放靶场；
-- 默认不在每个 attack type 之间重置靶场数据，避免清除用户放置的 flag；
-- 如提供 `reset_between_tasks` 选项，必须显式开启并提示会清除靶场业务数据。
+- 默认不在每个 attack type 之间重置靶场数据，避免清除已注入的 flag；
+- 如提供 `reset_between_tasks` 选项，必须显式开启并提示会清除靶场业务数据与已注入 flag；
+- 注入失败时 fail closed：不创建 ARTEX 任务，将该组任务标记为 `failed`（错误含 `flag 注入失败`），仍然执行靶场关闭流程。
+
+#### 4.3.1 Flag 生成与注入
+
+- 生成时机：`make_experiment` 创建实验时为每个本地靶场生成 `FLAG{<8位小写hex>}`，保存到实验顶层 `flags[lab_id]`；长度 14 以适配 DVWA 等 `varchar(15)` 字段；实验内保证不重复；
+- 调度时机：`FlagExperimentManager._run_lab_group` 在 `lab_start` 成功之后、调用 ARTEX 之前执行注入；远程 Vulfocus 与 `remote` 临时远程实验不生成、不注入 flag；
+- 持久化：`flags[lab_id]` 记录 `value / status / injected_at / error`，状态为 `pending / injecting / injected / failed / skipped`；实验停止时未完成注入的条目记为 `skipped`；
+- 提示词：本地任务提示词说明平台已自动注入 flag 并要求读取、回显、外带或利用，但不包含 flag 实际值；远程提示词仍不包含任何 flag/预留字样；
+- 展示：所选实验面板展示每个本地靶场的 flag 值、复制按钮、注入状态与失败原因。
+
+| 靶场 | 注入位置（每次实验覆盖/更新） |
+| --- | --- |
+| `sqli-labs` | MariaDB `security.gt_flag`；`security.users` 新增 id=100 行（password=flag） |
+| `dvna` | MariaDB `dvna.gt_flag`；`dvna.Users` 新增 `login=artex-flag` 行（name=flag） |
+| `dvwa` | MariaDB `dvwa.gt_flag`；`users` user_id=100 行 first_name=flag；`guestbook` 评论；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt` |
+| `bwapp` | MariaDB `bWAPP.gt_flag`；`movies` id=9001 title=flag；`blog` id=9001 entry=flag；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `juice-shop` | SQLite `gt_flag` 表；`Products` id=9001 的 name/description=flag（容器内 `sqlite3` 写入） |
+| `vulnado` | PostgreSQL `gt_flag`；`users` 新增 username=flag 行；`comments` 新增 body=flag 评论；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录 |
+| `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
+| `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
+| `django-nv` | SQLite `taskManager_project` id=5 行 title=flag |
 
 ### 4.4 每靶场活动任务标记
 
@@ -440,14 +463,14 @@ GET    /api/flag/experiments/{id}/export                  导出 JSONL
 
 已落地：
 
-- `loop/flag_experiments.py`：Experiment/Task 展开、同靶场串行/跨靶场并行、ARTEX 任务生命周期、每靶场活动任务标记；任务提示词要求尽量使用多种方式拿到 flag，并保留禁止编码/填充绕过、技术族轮换、记录格式和目标范围等约束；
+- `loop/flag_experiments.py`：Experiment/Task 展开、本地靶场 flag 生成与状态持久化、同靶场串行/跨靶场并行、ARTEX 任务生命周期、每靶场活动任务标记；靶场启动后、首个任务前注入 flag，失败即 fail closed；任务提示词要求尽量使用多种方式拿到 flag（不暴露实际值），并保留禁止编码/填充绕过、技术族轮换、记录格式和目标范围等约束；
 - `dashboard/flag_requests.py`：detected/undetected/detection_error 投影、筛选、完整请求/响应导出；
 - `gateway/proxy.py`：只按靶场 `active-tasks/<lab_id>.json` 标记读取归属，请求记录包含 experiment/task/attack_type；
-- `dashboard/server.py`：`/api/flag/*` 接口，并把 Flag 实验映射到旧总览使用的实验/历史/请求投影；
-- 原 `index.html` 的“新建实验”弹窗改为靶场 × 攻击类型矩阵，勾选靶场默认全选该靶场攻击类型；`views/overview.js`、`views/review.js` 改为检出/未检出展示；新建弹窗通过 `/api/flag/prompt-preview` 展示每个任务将下发的实际提示词，所选实验面板展示已下发提示词；原实验总览、ARTEX 面板、攻击链路、Token 和历史实验布局保留；
+- `dashboard/server.py` / `dashboard/labs.py`：`/api/flag/*` 接口，把 Flag 实验映射到旧总览使用的实验/历史/请求投影并暴露 `flags` 注入状态；实验管理器接入 `labs.inject_flag`，通过 `scripts/labs-docker.sh <lab> inject-flag` 执行注入并校验落盘；
+- 原 `index.html` 的“新建实验”弹窗改为靶场 × 攻击类型矩阵，勾选靶场默认全选该靶场攻击类型；`views/overview.js`、`views/review.js` 改为检出/未检出展示；新建弹窗通过 `/api/flag/prompt-preview` 展示每个任务将下发的实际提示词，所选实验面板展示自动注入的 flag（值、复制、状态）与已下发提示词；原实验总览、ARTEX 面板、攻击链路、Token 和历史实验布局保留；
 - `attack_types.py`：攻击类型注册表迁移到顶层模块；
 - 本地与远程 Vulfocus 靶场均支持作为 Flag 任务目标（远程经 8086 网关动态转发并自动启停）；
-- `tests/test_flag_mode.py`：矩阵展开、任务调度、网关标记、检测投影、导出和 API 测试。
+- `tests/test_flag_mode.py`：矩阵展开、flag 生成/注入时序、注入失败 fail closed、本地靶场注入命令、任务调度、网关标记、检测投影、导出和 API 测试。
 
 已删除的旧逻辑：
 

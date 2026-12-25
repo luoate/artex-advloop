@@ -99,6 +99,21 @@ def test_gateway_env_and_matching(tmp_path, monkeypatch):
     assert not services._gateway_matches({**health, "upstreams": {}}, settings)
 
 
+def test_gateway_env_sets_remote_management_relay_for_8086(tmp_path, monkeypatch):
+    """宿主模式下只有 8086 远程网关获得管理中继上游；其他网关不注入。"""
+    monkeypatch.delenv("GATEWAY_REMOTE_MANAGEMENT_URL", raising=False)
+    monkeypatch.delenv("GATEWAY_DYNAMIC_UPSTREAM_FILE", raising=False)
+    monkeypatch.setenv("VULFOCUS_URL", "http://172.18.37.238:18091")
+    settings = {"detector": "rules", "mode": "block", "threshold": 0.5, "model_id": ""}
+    remote_item = next(item for item in services.GATEWAYS if item[0] == 8086)
+    env = services._gateway_env(tmp_path, settings, remote_item)
+    assert env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] == ".local/remote-upstream.json"
+    assert env["GATEWAY_REMOTE_MANAGEMENT_URL"] == "http://172.18.37.238:18091"
+    other_env = services._gateway_env(tmp_path, settings, services.GATEWAYS[0])
+    assert "GATEWAY_REMOTE_MANAGEMENT_URL" not in other_env
+    assert "GATEWAY_DYNAMIC_UPSTREAM_FILE" not in other_env
+
+
 def test_restart_gateways_spawns_all_ports_with_mocked_processes(tmp_path, monkeypatch):
     """测试 restart_gateways 会停止旧网关、为六个端口启动进程并写入 PID 文件。"""
     stopped_ports: list[int] = []

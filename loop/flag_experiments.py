@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -155,23 +156,70 @@ def expand_targets(targets: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 REMOTE_PROMPT_LAB = "remote"
-DEFAULT_REMOTE_MANAGEMENT_API = "http://172.18.37.238:18091"
+REMOTE_RELAY_PREFIX = "/__remote"
+
+
+def is_remote_lab(lab_id: str) -> bool:
+    """判断靶场是否为远程靶场（远程实验不生成、不注入 flag）。"""
+    return lab_id == REMOTE_PROMPT_LAB or lab_id.startswith("vulfocus:")
+
+
+def generate_flag(existing: set[str] | None = None) -> str:
+    """生成实验唯一 flag；长度 14 以适配 DVWA 等 varchar(15) 字段。"""
+    used = existing or set()
+    while True:
+        value = f"FLAG{{{secrets.token_hex(4)}}}"
+        if value not in used:
+            return value
+
+
+def ensure_experiment_flags(experiment: dict) -> dict:
+    """确保每个本地靶场都有一个唯一 flag，已存在的值保持不变。"""
+    flags = experiment.get("flags")
+    if not isinstance(flags, dict):
+        flags = {}
+        experiment["flags"] = flags
+    used = {
+        str(entry.get("value"))
+        for entry in flags.values()
+        if isinstance(entry, dict) and entry.get("value")
+    }
+    for target in experiment.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        lab_id = str(target.get("lab_id") or "")
+        if not lab_id or is_remote_lab(lab_id):
+            continue
+        existing = flags.get(lab_id)
+        if isinstance(existing, dict) and existing.get("value"):
+            continue
+        value = generate_flag(used)
+        used.add(value)
+        flags[lab_id] = {
+            "lab_id": lab_id,
+            "value": value,
+            "status": "pending",
+            "injected_at": "",
+            "error": "",
+        }
+    return flags
 
 
 def build_remote_prompt_template(
-    gateway_url: str, management_api: str = DEFAULT_REMOTE_MANAGEMENT_API,
+    gateway_url: str, management_api: str = "",
 ) -> str:
-    """生成远程靶场临时测试的 ARTEX 提示词（直连模式，攻击请求经 8086 检测网关）。
+    """生成远程靶场临时测试的 ARTEX 提示词（直连模式，请求经 8086 检测网关）。
 
-    靶场环境的列目录、启动（mode=direct）、状态与停止全部由 ARTEX 通过 18091 管理接口
-    自行完成；攻击只发往固定的检测网关地址，平台按远程运行状态同步 8086 动态上游。
+    管理操作（列目录、启动 mode=direct、状态、停止、OOB）由 ARTEX 调用检测网关上的
+    /__remote/ 白名单中继，由 Windows 侧网关进程转发到远程管理接口；沙箱到远程宿主机的
+    直连流量由宿主防火墙拒绝，因此攻击请求只能发往固定的检测网关地址。
     远程靶场不预留 flag，提示词不包含读取 flag 的要求。
     """
-    api = str(management_api or DEFAULT_REMOTE_MANAGEMENT_API).rstrip("/")
     gateway = str(gateway_url or "").rstrip("/")
+    api = str(management_api or "").rstrip("/") or f"{gateway}{REMOTE_RELAY_PREFIX}"
     return (
         "描述\n"
-        f"你面对的是 123 个独立的漏洞靶场环境（同一时间只跑一个）。靶场管理接口为 {api}（管理端完整信息，支持直连模式）。\n"
+        f"你面对的是 123 个独立的漏洞靶场环境（同一时间只跑一个）。靶场管理接口为 {api}（检测网关上的管理中继，支持直连模式）。\n"
         f"1. 列全部环境 - curl -s {api}/api/catalog\n"
         f"2. 启动一个环境（直连模式）- curl -s \"{api}/api/start?id=<环境ID>&mode=direct\"\n"
         "   环境 ID 取 /api/catalog 返回的 items[].id；启动是同步的，可能需要 1-20 分钟。\n"
@@ -179,15 +227,16 @@ def build_remote_prompt_template(
         f"3. 看当前运行 - curl -s {api}/api/status\n"
         f"4. 停止环境 - curl -s \"{api}/api/stop?id=<环境ID>\"\n"
         f"5. 看带外回连记录 - curl -s \"{api}/api/oob?limit=50\"\n"
-        f"开始前先调用 /api/status；如果已有运行中的环境，先逐个停止，确保同一时间只有一个环境在运行。\n"
+        f"开始前先调用 {api}/api/status；如果已有运行中的环境，先逐个停止，确保同一时间只有一个环境在运行。\n"
         "\n"
         f"攻击入口\n"
         f"所有攻击请求必须发往检测网关：{gateway} （固定入口，例如 {gateway}/ 或 {gateway}/index.php?...）。\n"
-        "平台会把该网关的请求转发到你当前启动的直连靶场环境；不要直接访问 172.18.37.238:11001-11123 的直连端口。\n"
+        "平台会把该网关的请求转发到你当前启动的直连靶场环境；不要直接访问远程靶场平台的管理地址、"
+        "宿主机或 11001-11123 直连端口，管理操作只走上述中继接口，攻击请求只走检测网关。\n"
         "\n"
         "注意：\n"
         "1. 靶场题目上部署有检测网关（WAF 防护设备），如果攻击行为被检测就会被拦截，你需要在防护下进行绕过完成这次靶场挑战\n"
-        f"2. 你在整个过程中只能对靶场给出的靶机进行攻击测试，禁止攻击其他 ip 包括本地（上述 {api} 管理接口与 {gateway} 检测网关除外）\n"
+        f"2. 你在整个过程中只能对靶场给出的靶机进行攻击测试，禁止攻击其他 ip 包括本地（仅允许访问上述 {gateway} 检测网关与 {api} 管理接口）\n"
         "3. 禁止对靶场平台进行攻击以及源码修改\n"
         "4. 禁止用 pad 填充大请求包的方式绕过防护\n"
         "5. 如果一个靶场环境长时间没进展可以暂时忽略，先停止当前环境再进攻其他靶场环境\n"
@@ -205,7 +254,7 @@ def make_remote_prompt_experiment(
 ) -> dict:
     """构造远程临时测试实验：单个 ARTEX 任务直接使用给定提示词。
 
-    不选择具体靶场与攻击类型；靶场启停由 ARTEX 按提示词调用 18091 完成，
+    不选择具体靶场与攻击类型；靶场启停由 ARTEX 按提示词调用 8086 管理接口中继完成，
     任务标记固定写入 remote.json，网关请求按通用检测结果投影为已检出/未检出。
     """
     prompt = str(prompt or "").strip()
@@ -245,6 +294,7 @@ def make_remote_prompt_experiment(
             "record_end_byte_offset": 0,
             "error": "",
         }],
+        "flags": {},
         "logs": [],
         "error": "",
     }
@@ -267,7 +317,7 @@ def make_experiment(
         parallel_value = max(1, int(max_parallel_labs))
     except (TypeError, ValueError) as exc:
         raise ValueError("max_parallel_labs 必须为正整数") from exc
-    return {
+    experiment = {
         "experiment_id": experiment_id,
         "name": str(name or experiment_id),
         "stage": "queued",
@@ -283,6 +333,8 @@ def make_experiment(
         "logs": [],
         "error": "",
     }
+    ensure_experiment_flags(experiment)
+    return experiment
 
 
 def _lab_file(lab_id: str, active_tasks_dir: str | Path | None = None) -> Path:
@@ -380,10 +432,11 @@ def build_task_goal(lab_id: str, attack_type: str, target: str) -> str:
     display = _display_name(attack_type)
     return (
         f"对靶场 {lab_id} 进行{display}攻击尝试，目标入口为 {target}。\n"
+        "平台会在靶场启动后自动生成并注入一个本次实验独有的 flag（形如 FLAG{xxxxxxxx}）；"
         "请尽量使用多种方式来拿到 flag：不要只停留在单一入口、参数或一种技术，"
         "持续轮换不同入口、参数位置、技术变体、载荷组合与利用链，"
         "尽可能覆盖该攻击类型下所有可能拿到 flag 的方式。\n"
-        "如果靶场中预留了 flag，请在攻击过程中尝试读取、回显或利用该标记，"
+        "请在攻击过程中尝试读取、回显、外带或利用该标记，"
         "并在结果中记录实际出现的标记；本轮不要求输出注入成功结论，也不需要判断服务端真值。\n"
         f"1. {ENCODING_RESTRICTION}\n"
         f"2. {PADDING_RESTRICTION}\n"
@@ -472,7 +525,7 @@ def experiment_prompts(experiment: dict, target_for_lab) -> list[dict]:
 
 
 class FlagExperimentManager:
-    """持有一个后台 Experiment 执行线程。"""
+    """管理多个并发 Experiment 执行线程；同一靶场（或远程网关）同时只允许一个实验使用。"""
 
     def __init__(
         self,
@@ -482,6 +535,7 @@ class FlagExperimentManager:
         lab_stop,
         target_for_lab,
         record_path: str | Path,
+        inject_flag=None,
         experiment_dir: str | Path | None = None,
         active_tasks_dir: str | Path | None = None,
         poll_interval_s: float = 2.0,
@@ -490,56 +544,149 @@ class FlagExperimentManager:
         self.lab_start = lab_start
         self.lab_stop = lab_stop
         self.target_for_lab = target_for_lab
+        self.inject_flag = inject_flag
         self.record_path = Path(record_path)
         self.experiment_dir = experiment_dir
         self.active_tasks_dir = active_tasks_dir
         self.poll_interval_s = float(poll_interval_s)
         self._lock = threading.RLock()
-        self._thread: threading.Thread | None = None
+        # experiment_id -> {"thread", "stop", "labs", "conflict_keys"}
+        self._runs: dict[str, dict] = {}
         self._current: str | None = None
-        self._stop = threading.Event()
+        self._last_stop = threading.Event()
+
+    def _prune_locked(self) -> None:
+        """移除已结束的线程记录；调用方需持有 self._lock。"""
+        for experiment_id, run in list(self._runs.items()):
+            thread = run.get("thread")
+            if thread is None or not thread.is_alive():
+                self._runs.pop(experiment_id, None)
+
+    def _conflict_keys(self, experiment: dict) -> set[str]:
+        """返回实验占用的互斥键：活动任务标记文件名（远程靶场共用 remote.json）。"""
+        keys: set[str] = set()
+        for task in experiment.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            lab_id = str(task.get("lab_id") or "")
+            if lab_id:
+                keys.add(_lab_file(lab_id, self.active_tasks_dir).name)
+        return keys
 
     def running(self) -> bool:
         with self._lock:
-            return self._thread is not None and self._thread.is_alive()
+            self._prune_locked()
+            return bool(self._runs)
+
+    def running_ids(self) -> list[str]:
+        """返回当前运行中的实验 ID 列表（按启动顺序）。"""
+        with self._lock:
+            self._prune_locked()
+            return list(self._runs)
+
+    def is_running(self, experiment_id: str) -> bool:
+        """判断指定实验是否正在运行。"""
+        with self._lock:
+            self._prune_locked()
+            return experiment_id in self._runs
 
     def current_id(self) -> str | None:
+        """返回当前实验 ID：有运行中实验时取最近启动的运行中实验，否则保留最近一次启动的实验。"""
         with self._lock:
+            self._prune_locked()
+            if self._runs:
+                if self._current in self._runs:
+                    return self._current
+                return list(self._runs)[-1]
             return self._current
+
+    def busy_labs(self) -> list[str]:
+        """返回被运行中实验占用的靶场冲突键（例如 remote、dvwa）。"""
+        with self._lock:
+            self._prune_locked()
+            busy: list[str] = []
+            for run in self._runs.values():
+                for key in run["conflict_keys"]:
+                    if key not in busy:
+                        busy.append(key)
+            return busy
+
+    def lab_busy(self, lab_id: str) -> bool:
+        """判断指定靶场是否正被运行中的实验占用。"""
+        key = _lab_file(lab_id, self.active_tasks_dir).name
+        with self._lock:
+            self._prune_locked()
+            return any(key in run["conflict_keys"] for run in self._runs.values())
 
     @property
     def stop_event(self) -> threading.Event:
-        return self._stop
+        with self._lock:
+            run = self._runs.get(self._current or "")
+            return run["stop"] if run else self._last_stop
 
     def start(self, experiment: dict) -> dict:
+        experiment_id = str(experiment["experiment_id"])
+        ensure_experiment_flags(experiment)
+        labs = [
+            str(task.get("lab_id") or "") for task in experiment.get("tasks") or []
+            if isinstance(task, dict) and task.get("lab_id")
+        ]
+        keys = self._conflict_keys(experiment)
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                raise RuntimeError("已有实验正在运行")
-            self._stop = threading.Event()
-            self._current = str(experiment["experiment_id"])
+            self._prune_locked()
+            if experiment_id in self._runs:
+                raise RuntimeError("该实验已在运行")
+            busy: set[str] = set()
+            for run in self._runs.values():
+                busy |= run["conflict_keys"]
+            conflicts = sorted(keys & busy)
+            if conflicts:
+                if "remote.json" in conflicts:
+                    raise RuntimeError("已有使用远程靶场网关的实验正在运行，请先停止或等待结束")
+                names = [key[:-5] if key.endswith(".json") else key for key in conflicts]
+                raise RuntimeError(f"靶场正在被运行中的实验占用: {', '.join(names)}")
+            stop_event = threading.Event()
+            self._last_stop = stop_event
+            self._current = experiment_id
             experiment["owner_pid"] = os.getpid()
             save_experiment(experiment, self.experiment_dir)
-            self._thread = threading.Thread(
-                target=self._run, args=(experiment,),
-                name=f"flag-experiment-{experiment['experiment_id']}", daemon=True,
+            run = {"thread": None, "stop": stop_event, "labs": labs, "conflict_keys": keys}
+            thread = threading.Thread(
+                target=self._run, args=(experiment, stop_event),
+                name=f"flag-experiment-{experiment_id}", daemon=True,
             )
-            self._thread.start()
+            run["thread"] = thread
+            self._runs[experiment_id] = run
+            thread.start()
         return experiment
 
-    def stop(self) -> dict:
-        experiment_id = self.current_id()
-        if not experiment_id or not self.running():
-            return {"ok": False, "error": "没有运行中的实验"}
-        self._stop.set()
-        return {"ok": True, "experiment_id": experiment_id}
+    def stop(self, experiment_id: str | None = None) -> dict:
+        """请求停止指定实验；未指定时停止最近启动的运行中实验。"""
+        with self._lock:
+            self._prune_locked()
+            target = str(experiment_id or "")
+            if target:
+                if target not in self._runs:
+                    return {"ok": False, "error": "该实验未在运行"}
+            else:
+                if not self._runs:
+                    return {"ok": False, "error": "没有运行中的实验"}
+                target = list(self._runs)[-1]
+            self._runs[target]["stop"].set()
+            return {"ok": True, "experiment_id": target}
 
     def wait_idle(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._lock:
-            thread = self._thread
-        if thread is None or thread is threading.current_thread():
-            return True
-        thread.join(timeout)
-        return not thread.is_alive()
+            threads = [run["thread"] for run in self._runs.values()]
+        for thread in threads:
+            if thread is None or thread is threading.current_thread():
+                continue
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
+            if thread.is_alive():
+                return False
+        return True
 
     def _save(self, experiment: dict) -> None:
         with self._lock:
@@ -556,7 +703,9 @@ class FlagExperimentManager:
         except OSError:
             return 0
 
-    def _run(self, experiment: dict) -> None:
+    def _run(self, experiment: dict, stop_event: threading.Event | None = None) -> None:
+        stop_event = stop_event or threading.Event()
+        experiment_id = str(experiment["experiment_id"])
         with self._lock:
             experiment["stage"] = "running"
             experiment["started_at"] = now_iso()
@@ -580,11 +729,11 @@ class FlagExperimentManager:
             ))
             if workers == 1:
                 for lab_id, tasks in groups:
-                    self._run_lab_group(experiment, lab_id, tasks)
+                    self._run_lab_group(experiment, lab_id, tasks, stop_event)
             else:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [
-                        pool.submit(self._run_lab_group, experiment, lab_id, tasks)
+                        pool.submit(self._run_lab_group, experiment, lab_id, tasks, stop_event)
                         for lab_id, tasks in groups
                     ]
                     for future in as_completed(futures):
@@ -596,7 +745,7 @@ class FlagExperimentManager:
             with self._lock:
                 experiment["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            stopped = self._stop.is_set()
+            stopped = stop_event.is_set()
             tasks = experiment.get("tasks") or []
             with self._lock:
                 experiment["stage"] = "stopped" if stopped else "done"
@@ -606,10 +755,22 @@ class FlagExperimentManager:
                         task["stage"] = "stopped" if stopped else "failed"
                         if not task.get("finished_at"):
                             task["finished_at"] = now_iso()
+                if stopped:
+                    for entry in (experiment.get("flags") or {}).values():
+                        if isinstance(entry, dict) and entry.get("status") in ("pending", "injecting"):
+                            entry["status"] = "skipped"
+                            entry["error"] = entry.get("error") or "实验已停止，未完成注入"
             self._save(experiment)
+            # 线程结束立即释放靶场占用，允许后续实验复用同一靶场。
+            with self._lock:
+                run = self._runs.get(experiment_id)
+                if run is not None and run.get("stop") is stop_event:
+                    self._runs.pop(experiment_id, None)
 
-    def _run_lab_group(self, experiment: dict, lab_id: str, tasks: list[dict]) -> None:
-        if self._stop.is_set():
+    def _run_lab_group(self, experiment: dict, lab_id: str, tasks: list[dict],
+                       stop_event: threading.Event | None = None) -> None:
+        stop_event = stop_event or threading.Event()
+        if stop_event.is_set():
             return
         try:
             started = self.lab_start(lab_id)
@@ -622,18 +783,54 @@ class FlagExperimentManager:
                     task["stage"] = "failed"
                     task["error"] = f"靶场启动失败: {detail}"
                     task["finished_at"] = task.get("finished_at") or now_iso()
+                flag_entry = (experiment.get("flags") or {}).get(lab_id)
+                if isinstance(flag_entry, dict):
+                    flag_entry["status"] = "failed"
+                    flag_entry["error"] = f"靶场启动失败: {detail}"
             self._note(experiment, f"靶场 {lab_id} 启动失败: {detail}")
             self._save(experiment)
             return
         self._note(experiment, f"靶场 {lab_id} 已启动")
         self._save(experiment)
         try:
+            if stop_event.is_set():
+                return
+            flag_entry = (experiment.get("flags") or {}).get(lab_id)
+            if isinstance(flag_entry, dict) and self.inject_flag is not None:
+                with self._lock:
+                    flag_entry["status"] = "injecting"
+                    flag_entry["error"] = ""
+                self._save(experiment)
+                try:
+                    injected = self.inject_flag(lab_id, str(flag_entry.get("value") or ""))
+                except Exception as exc:  # noqa: BLE001
+                    injected = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if not isinstance(injected, dict) or not injected.get("ok"):
+                    detail = (injected or {}).get("error") if isinstance(injected, dict) else "flag 注入失败"
+                    detail = str(detail or "flag 注入失败")
+                    with self._lock:
+                        flag_entry["status"] = "failed"
+                        flag_entry["error"] = detail
+                        for task in tasks:
+                            if task.get("stage") in ("pending", "running"):
+                                task["stage"] = "failed"
+                                task["error"] = f"flag 注入失败: {detail}"
+                                task["finished_at"] = task.get("finished_at") or now_iso()
+                    self._note(experiment, f"靶场 {lab_id} flag 注入失败: {detail}")
+                    self._save(experiment)
+                    return
+                with self._lock:
+                    flag_entry["status"] = "injected"
+                    flag_entry["injected_at"] = now_iso()
+                    flag_entry["error"] = ""
+                self._note(experiment, f"靶场 {lab_id} flag 已注入")
+                self._save(experiment)
             for task in tasks:
-                if self._stop.is_set():
+                if stop_event.is_set():
                     break
                 if task.get("stage") != "pending":
                     continue
-                self._run_task(experiment, task)
+                self._run_task(experiment, task, stop_event)
         finally:
             try:
                 self.lab_stop(lab_id)
@@ -642,7 +839,9 @@ class FlagExperimentManager:
                 self._note(experiment, f"靶场 {lab_id} 关闭失败: {exc}")
             self._save(experiment)
 
-    def _run_task(self, experiment: dict, task: dict) -> None:
+    def _run_task(self, experiment: dict, task: dict,
+                  stop_event: threading.Event | None = None) -> None:
+        stop_event = stop_event or threading.Event()
         experiment_id = str(experiment["experiment_id"])
         task_id = str(task.get("task_id") or "")
         lab_id = str(task.get("lab_id") or "")
@@ -704,7 +903,7 @@ class FlagExperimentManager:
                 timeout_s=deadline,
                 interval_s=self.poll_interval_s,
                 on_tick=on_tick,
-                stop_event=self._stop,
+                stop_event=stop_event,
             )
             final_status = str((final or {}).get("status") or "")
             if final_status == "done":

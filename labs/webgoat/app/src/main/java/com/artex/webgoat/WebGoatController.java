@@ -21,10 +21,12 @@ import org.springframework.web.bind.annotation.RestController;
 public class WebGoatController {
 
     private final GtSql gtSql;
+    private final WebGoatFlag flagStore;
     private final Map<String, String> sessions = new ConcurrentHashMap<>();
 
-    public WebGoatController(GtSql gtSql) {
+    public WebGoatController(GtSql gtSql, WebGoatFlag flagStore) {
         this.gtSql = gtSql;
+        this.flagStore = flagStore;
     }
 
     @GetMapping("/health")
@@ -68,6 +70,7 @@ public class WebGoatController {
         if (!authorized(session)) {
             return unauthorized();
         }
+        flagStore.sync();
         // INTENTIONALLY VULNERABLE: classic WebGoat SQL injection string concatenation.
         String sql = "SELECT userid, first_name, last_name, cc_number FROM user_data WHERE last_name = '" + account + "'";
         try {
@@ -98,6 +101,7 @@ public class WebGoatController {
         if (!authorized(session)) {
             return unauthorized();
         }
+        flagStore.sync();
         try {
             List<Map<String, Object>> rows = gtSql.query(requestId, query);
             return ResponseEntity.ok(html("<h1>WebGoat SQL Injection (raw query)</h1><pre>"

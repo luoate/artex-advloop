@@ -122,6 +122,16 @@ def test_multi_build_child_env_sets_upstreams():
     assert env["OTHER"] == "1"
 
 
+def test_multi_build_child_env_passes_remote_management_relay():
+    """compose 模式下只有 8086 远程网关子进程获得 /__remote 管理中继上游。"""
+    remote_def = next(item for item in COMPOSE_GATEWAYS if item[1] == "remote")
+    env = multi.build_child_env({"VULFOCUS_URL": "http://172.18.37.238:18091"}, remote_def)
+    assert env["GATEWAY_DYNAMIC_UPSTREAM_FILE"] == ".local/remote-upstream.json"
+    assert env["GATEWAY_REMOTE_MANAGEMENT_URL"] == "http://172.18.37.238:18091"
+    other = multi.build_child_env({"VULFOCUS_URL": "http://172.18.37.238:18091"}, COMPOSE_GATEWAYS[0])
+    assert "GATEWAY_REMOTE_MANAGEMENT_URL" not in other
+
+
 def test_docker_runner_ensure_network_creates_only_when_missing():
     """ensure_network 在网络已存在时不创建，不存在时执行 network create。"""
     runner = DockerRunner("native", docker="docker")

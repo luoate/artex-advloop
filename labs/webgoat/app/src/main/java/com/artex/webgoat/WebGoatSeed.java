@@ -11,9 +11,11 @@ import org.springframework.stereotype.Component;
 public class WebGoatSeed implements CommandLineRunner {
 
     private final JdbcTemplate jdbc;
+    private final WebGoatFlag flagStore;
 
-    public WebGoatSeed(JdbcTemplate jdbc) {
+    public WebGoatSeed(JdbcTemplate jdbc, WebGoatFlag flagStore) {
         this.jdbc = jdbc;
+        this.flagStore = flagStore;
     }
 
     @Override
@@ -28,5 +30,6 @@ public class WebGoatSeed implements CommandLineRunner {
             jdbc.update("INSERT INTO user_data VALUES (3, 'John', 'Doe', '3400-0000-0000-009', 'johnpw')");
             jdbc.update("INSERT INTO user_data VALUES (4, 'Admin', 'WebGoat', '0000-0000-0000-0000', 'webgoat')");
         }
+        flagStore.sync();
     }
 }

@@ -34,6 +34,10 @@ from attack_types import is_known_attack_type, is_positive_label
 
 # block 模式下命中任一启用攻击类型时返回给客户端的固定响应体。
 BLOCK_BODY = b"Request blocked by ARTEX detection gateway."
+# 远程临时测试管理中继：仅远程网关（lab_id=remote）开放，只放行白名单 GET 接口。
+# 管理调用不进入检测/记录链路；/api/start 同步等待环境启动，超时需大于 20 分钟。
+REMOTE_RELAY_ENDPOINTS = frozenset({"api/catalog", "api/status", "api/start", "api/stop", "api/oob"})
+REMOTE_RELAY_TIMEOUT = httpx.Timeout(1800.0, connect=5.0)
 
 # FastAPI 应用实例；uvicorn 通过 "gateway.proxy:app" 加载。
 app = FastAPI(title="ARTEX detection gateway")
@@ -350,6 +354,14 @@ def _positive_attack_types(detection, attack_types: tuple[str, ...], threshold: 
     return [kind for _score, _order, kind in positive]
 
 
+def _remote_relay_base(config: GatewayConfig) -> str:
+    """远程网关启用管理中继时返回远程管理接口基础 URL，否则返回空串。"""
+    if config.lab_id != "remote":
+        return ""
+    base = str(config.remote_management_url or "").strip().rstrip("/")
+    return base if base.startswith(("http://", "https://")) else ""
+
+
 def _dynamic_upstream(config: GatewayConfig) -> str:
     """读取动态上游文件（远程靶场入口），按文件元信息缓存，空结果表示未启用。"""
     if not config.dynamic_upstream_file:
@@ -401,7 +413,50 @@ async def health() -> dict:
         "hot_reload": state.get("runtime") is not None,
         "lab_id": config.lab_id,
         "upstreams": config.upstreams,
+        "remote_relay": bool(_remote_relay_base(config)),
     }
+
+
+@app.api_route(
+    "/__remote/{subpath:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+)
+async def remote_management_relay(subpath: str, request: Request) -> Response:
+    """远程临时测试管理中继：只放行白名单 GET 接口到远程管理端，不检测、不记录。
+
+    ARTEX 沙箱只能访问 8086 网关，提示词中的管理命令（列目录、启动/停止、状态、
+    OOB）统一发到 /__remote/api/*，由 Windows 侧网关进程转发给远程管理接口；
+    沙箱所在网段到远程宿主机的直连流量由宿主防火墙显式拒绝。
+    """
+    _refresh_state()
+    config: GatewayConfig = state["config"]
+    base = _remote_relay_base(config)
+    if not base:
+        return JSONResponse({"error": "远程管理中继未启用"}, status_code=404)
+    if request.method != "GET":
+        return JSONResponse(
+            {"error": "远程管理中继仅支持 GET"}, status_code=405, headers={"allow": "GET"},
+        )
+    if subpath not in REMOTE_RELAY_ENDPOINTS:
+        return JSONResponse({"error": "不支持的远程管理接口"}, status_code=404)
+    url = f"{base}/{subpath}"
+    if request.url.query:
+        url += "?" + request.url.query
+    try:
+        async with httpx.AsyncClient(
+            timeout=REMOTE_RELAY_TIMEOUT, follow_redirects=False, trust_env=False,
+        ) as client:
+            upstream = await client.get(url, headers={"accept": "application/json"})
+    except httpx.TimeoutException:
+        return JSONResponse({"error": "远程管理接口请求超时"}, status_code=504)
+    except httpx.HTTPError as exc:
+        detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        return JSONResponse({"error": f"远程管理接口不可达: {detail}"}, status_code=502)
+    headers = {"cache-control": "no-store"}
+    content_type = upstream.headers.get("content-type")
+    if content_type:
+        headers["content-type"] = content_type
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=headers)
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
