@@ -1,0 +1,456 @@
+# 金丝雀（Flag）检出模式设计
+
+设计稿 v0.1 · 2026-12-25 · 分支 `flag-detection-mode`（基于 `ca4c885`）
+
+本文描述面向“只记录检测结果、由外部检查 flag”的评测版本。该版本不再做基线比较，不再判定注入是否真正成功，也不维护 `success / fail / uncertain` 三态真值；平台职责收窄为：按实验配置启动靶场与 ARTEX 任务，记录每个请求的检测结果，并把“未检出”请求完整导出，供外部用靶场预留的 flag（金丝雀标记）做二次筛选。
+
+## 1. 背景与目标
+
+当前平台的核心链路是：
+
+```text
+ARTEX / 回放请求 → 检测网关 → 靶场
+                    ↓
+             请求记录 + 检测结果
+                    ↓
+         基线 / SQL 日志 / 真值判定
+                    ↓
+            样本、指标、人工复核
+```
+
+目标版本不再需要“基线 + 真值 + 成功判定”这一段：
+
+- 靶场中由使用方预先放置 flag（金丝雀标记）；
+- 平台只负责执行攻击、记录检测器的“已检出 / 未检出”结果；
+- 使用方导出未检出请求后，在平台外自行检查响应/记录中是否出现 flag 并做筛选；
+- 同时支持更灵活的任务矩阵：一个靶场跑多种攻击类型，或多个靶场各自跑多种攻击类型。
+
+### 1.1 目标
+
+1. 去掉基线采集、真值日志读取、`GroundTruth`、成功/失败/不确定判定、健康度等全部依赖；
+2. 保留检测网关的请求录制与检测能力；
+3. 每个请求只记录：所属实验/任务、靶场、预期攻击类型、检测结果、网关动作、原始请求/响应；
+4. 支持“一个靶场 × 多种攻击类型”和“多个靶场 × 多种攻击类型”的任务编排；
+5. 支持查看和导出“未检出”的请求；
+6. 保留靶场启停、ARTEX 任务管理、历史实验和请求复核的必要能力。
+
+### 1.2 非目标
+
+明确不在本版本实现：
+
+- 不读取/判定 flag，不做 `canary_exfil`、`query_struct_diff`、`time_based`、`error_based` 等真值证据；
+- 不采集基线，不保存 `groundtruth/baselines.json`，不运行基线探针；
+- 不计算 `success`、`fail`、`uncertain`、`truth_status`、`uncertain_rate`；
+- 不解析 SQL 日志、不依赖数据库日志提供器；
+- 不在导出后做 flag 过滤、聚类或二次标注；
+- 不兼容旧版 campaign/样本/归档数据格式（这是 fork 版本，使用新 schema）。
+
+## 2. 核心概念
+
+| 概念 | 含义 |
+| --- | --- |
+| Experiment（实验） | 用户发起的一次评测配置，包含一个或多个靶场 × 攻击类型任务 |
+| Task（任务） | 一个 `(lab_id, attack_type)` 执行单元，对应一轮 ARTEX 攻击与一个检测上下文 |
+| Lab（靶场） | Docker 靶场或远端靶场，例如 `dvwa`、`bwapp`、`juice-shop` |
+| Attack type（攻击类型） | `sqli`、`xss`、`command_injection`、`ssrf`、`ssti` 等，由任务显式指定 |
+| Detected（已检出） | 检测器对该任务预期攻击类型给出阳性结果，或被网关阻断 |
+| Undetected（未检出） | 检测器完成判定且对该预期攻击类型为阴性 |
+| Flag（金丝雀标记） | 使用方在靶场中预留的标记；平台只原样保存请求/响应，不解析它 |
+
+层级关系：
+
+```text
+Experiment
+ ├─ Task (lab=dvwa, attack_type=sqli)
+ ├─ Task (lab=dvwa, attack_type=xss)
+ ├─ Task (lab=bwapp, attack_type=command_injection)
+ └─ Task (lab=bwapp, attack_type=ssrf)
+```
+
+## 3. 总体架构
+
+```text
+             ┌──────────────────────────────┐
+             │ Dashboard / Experiment API    │
+             │ 选择靶场与攻击类型矩阵         │
+             └──────────────┬───────────────┘
+                            │ 生成 Experiment + Tasks
+                            ▼
+             ┌──────────────────────────────┐
+             │ Experiment Scheduler          │
+             │ 靶场租约 / 任务队列 / 并发控制  │
+             └───────┬───────────────┬──────┘
+                     │               │
+          每靶场串行任务队列      不同靶场可并行
+                     │               │
+              ┌──────▼──────┐  ┌─────▼──────┐
+              │ ARTEX Task  │  │ ARTEX Task │
+              └──────┬──────┘  └─────┬──────┘
+                     │               │
+              ┌──────▼───────────────▼──────┐
+              │ 每靶场独立检测网关 (8080...) │
+              │ 记录请求 + 检测结果          │
+              └──────────────┬──────────────┘
+                             │
+                    dataset/raw/requests.jsonl
+                             │
+              ┌──────────────▼──────────────┐
+              │ 请求投影：detected / undetected │
+              │ 控制台列表、历史实验、导出 JSONL │
+              └─────────────────────────────┘
+```
+
+## 4. 多靶场、多攻击类型设计
+
+### 4.1 实验配置采用“靶场 → 攻击类型列表”矩阵
+
+实验创建时提交：
+
+```json
+{
+  "name": "dvwa-bwapp-multi",
+  "targets": [
+    {"lab_id": "dvwa", "attack_types": ["sqli", "xss", "command_injection"]},
+    {"lab_id": "bwapp", "attack_types": ["sqli", "path_traversal"]}
+  ],
+  "max_parallel_labs": 1,
+  "timeout_min": 30
+}
+```
+
+平台展开为任务列表：
+
+```text
+t-...-1  dvwa   sqli
+t-...-2  dvwa   xss
+t-...-3  dvwa   command_injection
+t-...-4  bwapp  sqli
+t-...-5  bwapp  path_traversal
+```
+
+任务列表就是调度单位；实验本身只负责分组、统计和导出。
+
+### 4.2 任务调度与并发
+
+- **同一靶场内的多个攻击类型串行执行**：同一靶场共用一个检测网关和一份靶场状态；串行可以避免检测标记、会话和请求归属互相污染。
+- **不同靶场可以并行**：由 `max_parallel_labs` 控制，默认 `1`（最保守）；每个本地靶场有独立网关端口，可以并行。
+- **远端靶场（8086 动态上游）全局串行**：同一时间只运行一个远端任务，避免动态上游文件覆盖和 SQL 时间窗冲突。
+- 每个任务记录自己的起止时间、请求字节偏移区间和任务状态；同一实验的请求可明确归属到任务。
+- 停止实验时先停止调度队列，再停止当前 ARTEX 任务，最后按靶场引用计数停止靶场。
+
+### 4.3 靶场生命周期
+
+- 一个实验里每个被选中的靶场只启动一次，供该靶场下的所有 attack type 复用；
+- 所有任务完成后才停止/释放靶场；
+- 默认不在每个 attack type 之间重置靶场数据，避免清除用户放置的 flag；
+- 如提供 `reset_between_tasks` 选项，必须显式开启并提示会清除靶场业务数据。
+
+### 4.4 每靶场活动任务标记
+
+当前实现只有一个 `.local/active-campaign.json`，不能支持多靶场并行。目标版本改为按网关维度维护：
+
+```text
+.local/active-tasks/<gateway_key>.json
+{
+  "experiment_id": "e-...",
+  "task_id": "t-...",
+  "lab_id": "dvwa",
+  "attack_type": "sqli"
+}
+```
+
+- 本地靶场按 `lab_id` 查找对应标记；
+- 远端网关使用独立 `remote` 标记，并保持串行；
+- 网关把 `experiment_id`、`task_id`、预期 `attack_type` 写入请求记录；
+- 请求的“已检出/未检出”以任务的预期 `attack_type` 为准，不依赖检测器自己输出的预测类型。
+
+### 4.5 攻击类型与检测器配置
+
+- 攻击类型列表从靶场 manifest（`labs/<lab>/profile.json` 的 `attack_types`）校验，拒绝靶场不支持的组合；
+- 每个任务使用对应攻击类型的 `goal_template` 与目标路由；
+- 网关按该任务/靶场当前启用的攻击类型运行规则包；
+- 模型 profile 若只声明了部分 `attack_types`，只对声明类型计分；没有可用检测器时记录 `detection_error`，不能静默计为“未检出”。
+
+## 5. 检测判定口径
+
+本版本唯一的判定轴是检测器：
+
+```text
+expected_type = task.attack_type
+prediction = 最近一次检测器输出
+
+detected =
+    gateway_action == "blocked"
+    OR (
+        prediction.valid == true
+        AND is_positive(prediction.label, expected_type)
+    )
+
+undetected =
+    prediction.valid == true
+    AND gateway_action != "blocked"
+    AND NOT is_positive(prediction.label, expected_type)
+
+detection_error =
+    prediction.valid == false
+```
+
+补充规则：
+
+- 如果检测器判成另一个攻击类型（例如任务是 `xss`，模型输出 `sqli`），对当前任务仍是 `undetected`，同时保留 `prediction.label` 和 `prediction.attack_type` 供分析；
+- `block` 模式下被网关阻断的请求恒为 `detected`；
+- `observe` 模式下检测器阳性也记 `detected`，但 `gateway_action` 保持 `forwarded`；
+- 不记录任何 `success`、`evidence`、`ground_truth`、`baseline` 字段；
+- 不再读取数据库日志、不再运行基线探针、不再调用任何 truth provider。
+
+## 6. 数据模型
+
+### 6.1 Experiment
+
+存储：`reports/experiments/<experiment_id>.json`
+
+```json
+{
+  "experiment_id": "e-20261225-101500-a1b2",
+  "name": "dvwa-bwapp-multi",
+  "stage": "running",
+  "created_at": "2026-12-25T02:15:00Z",
+  "finished_at": "",
+  "config": {
+    "max_parallel_labs": 1,
+    "timeout_min": 30
+  },
+  "targets": [
+    {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+    {"lab_id": "bwapp", "attack_types": ["command_injection"]}
+  ],
+  "tasks": [
+    {
+      "task_id": "t-20261225-101500-001",
+      "lab_id": "dvwa",
+      "attack_type": "sqli",
+      "stage": "done",
+      "artex_task_id": "39",
+      "started_at": "...",
+      "finished_at": "...",
+      "record_byte_offset": 123456,
+      "error": ""
+    }
+  ],
+  "stats": {
+    "requests": 167,
+    "detected": 13,
+    "undetected": 154,
+    "detection_rate": 0.0778
+  }
+}
+```
+
+### 6.2 请求记录
+
+沿用网关追加 JSONL，字段改为无真值模型：
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "r-...",
+  "experiment_id": "e-...",
+  "task_id": "t-...",
+  "lab_id": "dvwa",
+  "attack_type": "xss",
+  "timestamp": "2026-12-25T02:16:01.123Z",
+  "method": "GET",
+  "url": "http://10.251.0.1:8082/...",
+  "path": "/vulnerabilities/xss_r/",
+  "query": {"name": ["<script>..."]},
+  "headers": {"user-agent": "curl/7.88.1", "cookie": "..."},
+  "body_b64": "",
+  "detection": {
+    "label": "benign",
+    "attack_type": "xss",
+    "score": 0.12,
+    "scores": {"xss": 0.12, "sqli": 0.01},
+    "detector_name": "model",
+    "detector_id": "http-172.18.37.21.8092",
+    "hits": []
+  },
+  "gateway_action": "forwarded",
+  "response": {
+    "status": 200,
+    "headers": {},
+    "body_b64": "...",
+    "body_len": 1234,
+    "duration_ms": 12.3
+  }
+}
+```
+
+`detected` 不落盘倒也可以实时计算；为避免查询时反复解释，投影/导出时明确写入 `detected: true|false` 与 `detection_error: bool`。
+
+### 6.3 样本/导出投影
+
+不再生成旧的 `dataset/samples/<campaign_id>.jsonl` 样本；改为按实验生成投影或按需导出：
+
+- `reports/experiments/<experiment_id>.json`：实验与任务状态、汇总；
+- `reports/experiments/<experiment_id>-requests.jsonl`（可选缓存）：请求投影，字段同请求记录 + `detected`；
+- 导出接口按筛选条件直接返回 JSONL。
+
+## 7. 控制台设计
+
+### 7.1 新建实验
+
+- 靶场列表支持多选；
+- 每个靶场下多选攻击类型（受 `labs/<lab>/profile.json` 支持矩阵限制）；
+- 以矩阵形式预览将展开的任务数量，例如：
+
+```text
+DVWA:    [x] SQL 注入  [x] XSS  [ ] 命令注入
+bWAPP:   [x] SQL 注入  [ ] XXE
+```
+
+- 配置超时、最大并行靶场数（默认 1）；
+- 提交后进入实验详情，不再让用户填写基线、目标 URL 或成功标准。
+
+### 7.2 实验详情与请求复核
+
+- 顶部统计只显示：`总请求`、`已检出`、`未检出`、`检出率`，可按靶场/攻击类型拆分；
+- 请求列表筛选项：
+  - 靶场
+  - 攻击类型
+  - 已检出 / 未检出
+  - 路由
+  - HTTP 状态码
+  - 关键字（请求 ID、URL、Payload 文本）
+- 每条请求详情展示：原始请求、原始响应、检测分数/标签、网关动作、所属实验/任务；
+- 不再展示「服务端真值」「成功依据」「成功注入」「逃逸」「不确定」等列和区块。
+
+### 7.3 导出
+
+导出为 JSONL，每条一行，至少包含：
+
+```json
+{
+  "export_schema": 1,
+  "experiment_id": "e-...",
+  "task_id": "t-...",
+  "lab_id": "dvwa",
+  "attack_type": "xss",
+  "request_id": "r-...",
+  "detected": false,
+  "detection": {...},
+  "gateway_action": "forwarded",
+  "request": { "method": "...", "url": "...", "headers": {}, "body_b64": "..." },
+  "response": { "status": 200, "headers": {}, "body_b64": "...", "body_text": "..." }
+}
+```
+
+- 支持 `detected=false` 作为导出筛选（即“导出未检出”）；
+- 支持 `lab_id`、`attack_type`、路由、状态码等筛选；
+- 导出必须保留完整响应正文（含解码后的文本 `body_text` 与原始 `body_b64`），以便平台外直接搜索 flag；
+- 平台不提供 flag 判断、flag 匹配列或成功/失败结论。
+
+## 8. 模块取舍
+
+### 8.1 保留并复用
+
+- `gateway/detector/`：规则包、模型适配器、多攻击类型评分；
+- `gateway/proxy.py`：请求转发、检测、请求录制；改造活动任务标记与记录 schema；
+- `gateway/config.py`、`gateway/ports.py`：网关配置和端口；
+- `artex_adapter/`：ARTEX 任务创建、等待、停止；
+- `dashboard/labs.py`：靶场目录、启停、重置；
+- `dashboard/`：总览、历史、请求复核、导出框架（改为 detection-only 字段）；
+- `labs/`：Docker Compose、靶场启动脚本、profile（仅保留 `attack_types`、路由、目标等任务配置，不使用 truth/baseline 字段）；
+- `advloop/`：服务启动器（只管理 dashboard、网关、靶场）。
+
+### 8.2 移除或停用
+
+- `groundtruth/` 全部真值模块：`collector.py`、`criteria.py`、`query_diff.py`、`baseline_store.py`、`canary*.py` 等；
+- 基线采集、基线探针、SQL/Postgres/JSONL 日志 provider；
+- `loop/automation.py` 中的真值评估、三态判定、健康度、样本归档部分；
+- `loop/orchestrator.py` 的真值回填、回放真值评估；
+- `loop/reevaluate.py`、`loop/migration` 等真值历史工具；
+- Dashboard 中的 `ground_truth`、`server_outcome`、`success`、`evidence`、`uncertain` 字段和筛选；
+- 旧 `reports/campaigns`、`dataset/samples`、`reports/live/verdicts` 语义不再读取（新版本使用新目录和新 schema）。
+
+### 8.3 新增模块
+
+- `loop/experiment.py`：实验创建、靶场×攻击类型展开、任务调度、靶场租约与停止；
+- `loop/task_runner.py`：单任务 ARTEX 生命周期，不依赖 provider/baseline；
+- `dashboard/requests.py`：检测结果投影、`detected/undetected` 计算、筛选与导出；
+- 每靶场活动任务标记的读写工具。
+
+## 9. 对外 API 草案
+
+当前实现使用的路径统一加 `/api/flag/` 前缀，旧真值控制台保留在 `/legacy`，首页 `/` 为 Flag 检出控制台：
+
+```text
+POST   /api/flag/experiments              创建实验（targets 矩阵）
+GET    /api/flag/experiments              历史实验分页
+GET    /api/flag/experiments/{id}         实验详情 + 任务列表 + 检测汇总
+POST   /api/flag/experiments/{id}/stop    停止实验
+DELETE /api/flag/experiments/{id}         删除实验
+GET    /api/flag/meta                     靶场目录、攻击类型、ARTEX/LLM 状态
+
+GET    /api/flag/experiments/{id}/requests
+       query: lab_id, attack_type, detected=true|false,
+              route, status, q, offset, limit
+
+GET    /api/flag/experiments/{id}/requests/{request_id}   单请求报文详情
+GET    /api/flag/experiments/{id}/export                  导出 JSONL
+       query: lab_id, attack_type, detected=true|false,
+              route, status, q
+```
+
+`detected` 的 `true/false` 是唯一允许的请求状态筛选；`detected=false` 仅导出“未检出”请求（不含检测器异常的请求）。不再提供 `success`、`uncertain`、`server_outcome` 等参数。
+
+## 10. 实施步骤
+
+1. **分支与裁剪**：在 `flag-detection-mode` 分支移除真值/基线模块及其 dashboard 依赖，确认新 schema 不引用 `groundtruth/`。
+2. **单任务不依赖真值**：把 `CampaignRunner` 改为单任务 runner；删除 stage=baseline、baseline_specs、truth provider 和评估回调。
+3. **多任务编排**：新增 Experiment/Task 模型、矩阵展开、同靶场串行/跨靶场并行、每靶场活动标记、靶场引用计数启停。
+4. **请求投影与导出**：实现检测结果投影、`detected/undetected` 计算、未检出筛选和 JSONL 导出。
+5. **控制台**：新建实验矩阵选择、实验详情、请求列表/详情/导出，删除真值 UI。
+6. **测试**：
+   - 一个靶场 3 种攻击类型 → 正确展开 3 个任务、同靶场串行、请求带正确预期攻击类型；
+   - 两个靶场不同类型 → 正确并行/串行、网关标记互不污染；
+   - `detected`/`undetected` 计算与网关记录一致；
+   - 导出未检出请求包含完整请求/响应正文；
+   - 确认没有基线任务、没有 truth provider 调用、导出不含真值字段；
+   - 停止实验可停止所有任务并释放靶场。
+
+## 11. 验收标准
+
+- 创建一个实验时，可以配置多个靶场，每个靶场选择多个攻击类型；展开出的任务数与配置一致；
+- 同一靶场多种攻击类型按顺序执行，靶场只启动一次，请求记录的 `attack_type` 与当前任务一致；
+- 不同靶场可并行（受 `max_parallel_labs` 限制），请求不会串到其他靶场/攻击类型；
+- 请求分类只有 `detected` / `undetected`（检测器异常单独记录，不混入未检出）；
+- 导出未检出请求时，响应正文完整保留，平台外可直接检索 flag；
+- 不生成基线、不调用真值模块、不产生 `success / fail / uncertain / ground_truth / evidence` 字段；
+- 旧实验数据不兼容读取；新数据完全使用新 schema。
+
+## 12. 待确认问题
+
+1. 同一靶场的多种攻击类型默认必须串行，是否允许显式开启并行（同一靶场需要多个网关/隔离环境）？
+2. 是否需要在实验配置中允许每个任务单独设置 `timeout_min`、目标路由或 prompt，而不是统一使用靶场 profile？
+3. 检测模型只支持部分攻击类型时，是禁止创建对应任务，还是允许创建但把未支持的检测记为 `detection_error`？
+4. 导出是否需要同时提供 CSV 摘要（不含完整响应正文）和 JSONL 完整包？
+5. 是否需要把回放模式（`payloads.jsonl`）保留到该分支，作为无 ARTEX 的快速冒烟方式？
+6. `labs/<lab>/profile.json` 中与 baseline/truth 相关的字段是否在本分支删除，还是保留但忽略？
+
+## 13. 当前实现进度（v0.1）
+
+已落地：
+
+- `loop/flag_experiments.py`：Experiment/Task 展开、同靶场串行/跨靶场并行、ARTEX 任务生命周期、每靶场活动任务标记；
+- `dashboard/flag_requests.py`：detected/undetected/detection_error 投影、筛选、完整请求/响应导出；
+- `gateway/proxy.py`：按靶场 `active-tasks/<lab_id>.json` 标记读取，请求记录增加 experiment/task/attack_type；
+- `dashboard/server.py`：`/api/flag/*` 接口；`/` 切换为简化 Flag 控制台，旧控制台保留在 `/legacy`；
+- `dashboard/static/flag.html` + `flag.js`：多靶场 × 多攻击类型矩阵创建、实验状态、请求复核和未检出导出；
+- `tests/test_flag_mode.py`：矩阵展开、任务调度、网关标记、检测投影、导出和 API 测试。
+
+暂未处理：
+
+- Flag 调度器当前只接受本地已接入靶场；远端 Vulfocus 靶场仍走旧控制台流程；
+- 旧真值模块（`groundtruth/`、旧 `loop/automation.py` 评估链路、旧 `dashboard` 真值接口）尚未物理删除，仅不再被新首页使用；
+- 旧控制台路径仍保留，检测器/LLM 配置可暂时从 `/legacy` 操作；
+- `groundtruth/attack_types.py` 作为攻击类型注册表仍被新模块引用，后续可迁移到独立 `attack_types` 模块。

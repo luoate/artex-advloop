@@ -98,6 +98,42 @@ from loop.automation import (
 )
 from loop import registry as detector_registry
 from loop.archive import detection_report
+from loop.flag_experiments import (
+    FlagExperimentManager,
+    delete_experiment as delete_flag_experiment,
+    list_experiments as list_flag_experiments,
+    load_experiment as load_flag_experiment,
+    make_experiment as make_flag_experiment,
+    now_iso as flag_now_iso,
+)
+from dashboard.flag_requests import (
+    export_row as flag_export_row,
+    filter_rows as filter_flag_rows,
+    project_detail as flag_project_detail,
+    project_row as flag_project_row,
+    read_experiment_requests as read_flag_experiment_requests,
+    summarize as summarize_flag_experiment,
+)
+
+
+class FlagTargetInput(BaseModel):
+    """Flag 检出模式：一个靶场及其多个攻击类型。"""
+    lab_id: str = Field(..., min_length=1, max_length=100)
+    attack_types: list[str] = Field(default_factory=list)
+
+    class Config:
+        extra = "forbid"
+
+
+class FlagExperimentInput(BaseModel):
+    """Flag 检出模式：多靶场 × 多攻击类型实验配置。"""
+    name: str = Field("", max_length=200)
+    targets: list[FlagTargetInput]
+    timeout_min: int = 30
+    max_parallel_labs: int = 1
+
+    class Config:
+        extra = "forbid"
 
 
 class AnnotationInput(BaseModel):
@@ -546,6 +582,14 @@ _review_lock = threading.RLock()             # 串行化归档读取/标注/数�
 _detector_apply_lock = threading.Lock()      # 串行化检测器配置应用与服务清单修改
 # 与 ARTEX 服务通信的客户端单例。
 _artex = ArtexClient(ARTEX_URL)
+# Flag 检出模式实验管理器：单实验运行，任务由每靶场串行调度执行。
+flag_manager = FlagExperimentManager(
+    artex_getter=lambda: _artex,
+    lab_start=lab_registry.start_for_experiment,
+    lab_stop=lab_registry.stop_for_experiment,
+    target_for_lab=lambda lab_id: _artex_target(lab_id),
+    record_path=ROOT / GATEWAY_RECORD,
+)
 # 私有凭据文件（ARTEX 密码）和 LLM 配置缓存文件路径，可用环境变量覆盖。
 ARTEX_CREDENTIAL_FILE = Path(os.getenv(
     "ARTEX_CREDENTIALS",
@@ -1040,7 +1084,13 @@ def _samples_for(campaign_id: str, limit: int = 60) -> list[dict]:
 
 @app.get("/")
 def index() -> FileResponse:
-    """控制台首页：返回前端单页应用 index.html，并禁止缓存。"""
+    """Flag 检出模式控制台首页；旧真值控制台保留在 /legacy。"""
+    return FileResponse(STATIC / "flag.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/legacy")
+def legacy_index() -> FileResponse:
+    """旧版真值控制台首页（仅保留供排查/对照）。"""
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
@@ -3520,6 +3570,226 @@ def delete_campaign(campaign_id: str) -> dict:
                 if acquired_backfill:
                     _backfill_run_lock.release()
     return {"ok": True, "campaign_id": campaign_id}
+
+
+# ============================ Flag 检出模式 ============================
+def _flag_experiment_or_404(experiment_id: str) -> dict:
+    experiment = load_flag_experiment(experiment_id)
+    if not experiment or experiment.get("experiment_id") != experiment_id:
+        raise HTTPException(404, "找不到该实验")
+    return experiment
+
+
+def _flag_pairs(experiment: dict) -> list[tuple[dict, dict]]:
+    return read_flag_experiment_requests(experiment, ROOT / GATEWAY_RECORD)
+
+
+def _flag_task_stats(experiment: dict, pairs: list[tuple[dict, dict]]) -> list[dict]:
+    rows = [flag_project_row(record, task, str(experiment.get("experiment_id") or ""))
+            for record, task in pairs]
+    stats: list[dict] = []
+    for task in experiment.get("tasks") or []:
+        task_id = str(task.get("task_id") or "")
+        task_rows = [row for row in rows if row.get("task_id") == task_id]
+        stats.append({
+            "task_id": task_id,
+            "lab_id": task.get("lab_id"),
+            "attack_type": task.get("attack_type"),
+            "stage": task.get("stage"),
+            "artex_task_id": task.get("artex_task_id"),
+            "task_status": task.get("task_status"),
+            "requests": len(task_rows),
+            "detected": sum(1 for row in task_rows if row.get("detected")),
+            "undetected": sum(1 for row in task_rows if row.get("undetected")),
+            "detection_error": sum(1 for row in task_rows if row.get("detection_error")),
+            "error": task.get("error") or "",
+        })
+    return stats
+
+
+@app.get("/api/flag/meta")
+def flag_meta() -> dict:
+    """Flag 模式元数据：靶场、支持的攻击类型、ARTEX/LLM 与网关状态。"""
+    _ensure_session()
+    try:
+        auth = _artex.auth_status()
+    except (ArtexError, httpx.HTTPError) as exc:
+        auth = {"error": str(exc)}
+    catalog, gateway_state = _state_health(force=False)
+    return {
+        "artex": {
+            "url": ARTEX_URL,
+            "reachable": not auth.get("error"),
+            "connected": _artex.connected,
+            "error": auth.get("error", ""),
+            "llm": _llm_state() if _artex.connected else _load_llm_cache(),
+        },
+        "lab_catalog": catalog,
+        "attack_types": list_attack_types(),
+        "gateway": gateway_state,
+        "running": flag_manager.running(),
+        "current_experiment": flag_manager.current_id(),
+        "gateway_urls": GATEWAY_URLS,
+    }
+
+
+@app.post("/api/flag/experiments")
+def flag_create_experiment(payload: FlagExperimentInput) -> dict:
+    """创建并启动一次多靶场 × 多攻击类型的 flag 检出实验。"""
+    if flag_manager.running():
+        raise HTTPException(409, "已有 flag 实验正在运行，请先停止或等待结束")
+    _ensure_session()
+    if not _artex.connected:
+        raise HTTPException(400, "尚未连接 ARTEX；请检查自动连接凭据或 ARTEX 服务")
+    llm = _llm_state()
+    if not llm.get("configured"):
+        raise HTTPException(400, "ARTEX 尚未配置 LLM，请先在旧控制台或 ARTEX 中配置模型")
+    targets: list[dict] = []
+    for target in payload.targets:
+        lab_id = target.lab_id.strip()
+        spec = lab_registry.CATALOG.get(lab_id)
+        if spec is None:
+            raise HTTPException(400, f"未知靶场: {lab_id}")
+        if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
+            raise HTTPException(400, f"靶场 {lab_id} 尚未接入自动启动与关闭流程")
+        manifest_types = set(lab_registry.lab_attack_types(lab_id).keys())
+        supported = manifest_types or set(spec.attack_types or ())
+        normalized_types: list[str] = []
+        for raw_kind in target.attack_types:
+            if not is_known_attack_type(raw_kind):
+                raise HTTPException(400, f"未知攻击类型: {raw_kind}")
+            kind = normalize_attack_type(raw_kind)
+            if supported and kind not in supported:
+                raise HTTPException(400, f"靶场 {lab_id} 不支持攻击类型: {kind}")
+            if kind not in normalized_types:
+                normalized_types.append(kind)
+        if not normalized_types:
+            raise HTTPException(400, f"靶场 {lab_id} 至少选择一个攻击类型")
+        targets.append({"lab_id": lab_id, "attack_types": normalized_types})
+    try:
+        experiment = make_flag_experiment(
+            targets,
+            name=payload.name,
+            timeout_min=payload.timeout_min,
+            max_parallel_labs=payload.max_parallel_labs,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        flag_manager.start(experiment)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "experiment_id": experiment["experiment_id"], "experiment": experiment}
+
+
+@app.get("/api/flag/experiments")
+def flag_list_experiments(offset: int = 0, limit: int = 20) -> dict:
+    return list_flag_experiments(offset=offset, limit=limit)
+
+
+@app.get("/api/flag/experiments/{experiment_id}")
+def flag_get_experiment(experiment_id: str) -> dict:
+    experiment = _flag_experiment_or_404(experiment_id)
+    pairs = _flag_pairs(experiment)
+    return {
+        "experiment": experiment,
+        "summary": summarize_flag_experiment(experiment, pairs),
+        "task_stats": _flag_task_stats(experiment, pairs),
+        "running": flag_manager.running() and flag_manager.current_id() == experiment_id,
+    }
+
+
+@app.post("/api/flag/experiments/{experiment_id}/stop")
+def flag_stop_experiment(experiment_id: str) -> dict:
+    _flag_experiment_or_404(experiment_id)
+    if flag_manager.current_id() != experiment_id:
+        raise HTTPException(409, "该实验不是当前运行中的实验")
+    result = flag_manager.stop()
+    if not result.get("ok"):
+        raise HTTPException(409, result.get("error") or "停止失败")
+    return result
+
+
+@app.delete("/api/flag/experiments/{experiment_id}")
+def flag_delete_experiment(experiment_id: str) -> dict:
+    _flag_experiment_or_404(experiment_id)
+    if flag_manager.running() and flag_manager.current_id() == experiment_id:
+        raise HTTPException(409, "实验正在运行，无法删除")
+    delete_flag_experiment(experiment_id)
+    return {"ok": True, "experiment_id": experiment_id}
+
+
+@app.get("/api/flag/experiments/{experiment_id}/requests")
+def flag_experiment_requests(
+    experiment_id: str,
+    lab_id: str = "",
+    attack_type: str = "",
+    detected: str = "",
+    route: str = "",
+    status: str = "",
+    q: str = "",
+    offset: int = 0,
+    limit: int = 50,
+) -> dict:
+    experiment = _flag_experiment_or_404(experiment_id)
+    pairs = _flag_pairs(experiment)
+    filtered = filter_flag_rows(
+        pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
+        detected=detected, route=route, status=status, query=q,
+    )
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(200, int(limit or 50)))
+    page = filtered[offset:offset + limit]
+    items = [flag_project_row(record, task, experiment_id) for record, task in page]
+    return {
+        "experiment_id": experiment_id,
+        "total": len(filtered),
+        "matched": len(filtered),
+        "offset": offset,
+        "limit": limit,
+        "items": items,
+        "summary": summarize_flag_experiment(experiment, pairs),
+    }
+
+
+@app.get("/api/flag/experiments/{experiment_id}/requests/{request_id}")
+def flag_request_detail(experiment_id: str, request_id: str) -> dict:
+    experiment = _flag_experiment_or_404(experiment_id)
+    for record, task in _flag_pairs(experiment):
+        if str(record.get("request_id") or "") == request_id:
+            return flag_project_detail(record, task, experiment_id)
+    raise HTTPException(404, "找不到该请求")
+
+
+@app.get("/api/flag/experiments/{experiment_id}/export")
+def flag_export_experiment(
+    experiment_id: str,
+    lab_id: str = "",
+    attack_type: str = "",
+    detected: str = "",
+    route: str = "",
+    status: str = "",
+    q: str = "",
+) -> Response:
+    experiment = _flag_experiment_or_404(experiment_id)
+    pairs = _flag_pairs(experiment)
+    filtered = filter_flag_rows(
+        pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
+        detected=detected, route=route, status=status, query=q,
+    )
+    lines = [
+        json.dumps(flag_export_row(record, task, experiment_id), ensure_ascii=False)
+        for record, task in filtered
+    ]
+    body = "\n".join(lines) + ("\n" if lines else "")
+    suffix = "undetected" if detected == "false" else "requests"
+    return Response(
+        content=body,
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": f'attachment; filename="{experiment_id}-{suffix}.jsonl"'
+        },
+    )
 
 
 def main() -> None:

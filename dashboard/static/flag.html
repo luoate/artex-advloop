@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARTEX Flag 检出评测</title>
+<style>
+:root { --bg:#f6f7f9; --card:#fff; --ink:#1f2937; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; --ok:#047857; --bad:#b91c1c; --warn:#b45309; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif; }
+header { background:#fff; border-bottom:1px solid var(--line); padding:14px 24px; display:flex; justify-content:space-between; align-items:center; gap:16px; }
+header h1 { margin:0; font-size:18px; }
+main { max-width:1400px; margin:18px auto; padding:0 18px; display:grid; gap:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+h2 { margin:0 0 12px; font-size:16px; }
+.row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+input,select,button { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; cursor:pointer; }
+button.danger { background:var(--bad); border-color:var(--bad); color:#fff; cursor:pointer; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.muted { color:var(--muted); }
+.pill { display:inline-flex; gap:6px; align-items:center; margin-right:12px; font-size:12px; }
+.dot { width:8px; height:8px; border-radius:50%; background:#9ca3af; display:inline-block; }
+.dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.bad { background:var(--bad); }
+.matrix-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:6px 0; border-bottom:1px dashed var(--line); }
+.matrix-row label { white-space:nowrap; }
+.matrix-row:last-child { border-bottom:0; }
+.matrix-lab { min-width:180px; font-weight:600; }
+.stats { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
+.stat { border:1px solid var(--line); border-radius:8px; padding:8px 12px; min-width:110px; }
+.stat b { display:block; font-size:20px; }
+table { width:100%; border-collapse:collapse; font-size:12.5px; }
+th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { background:#fafafa; color:var(--muted); font-weight:600; }
+tr.clickable { cursor:pointer; } tr.clickable:hover { background:#f8fafc; }
+.tag { display:inline-block; border-radius:999px; padding:1px 8px; font-size:11px; border:1px solid currentColor; }
+.tag.ok { color:var(--ok); } .tag.bad { color:var(--bad); } .tag.warn { color:var(--warn); } .tag.muted { color:var(--muted); }
+pre { white-space:pre-wrap; word-break:break-word; max-height:380px; overflow:auto; background:#fafafa; border:1px solid var(--line); padding:10px; border-radius:6px; }
+.hidden { display:none !important; }
+.err { color:var(--bad); white-space:pre-wrap; }
+.tasklist .row { padding:4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ARTEX Flag 检出评测</h1>
+    <span class="muted">只记录已检出 / 未检出请求，不做基线、真值与成功判定</span>
+  </div>
+  <div class="row">
+    <span id="pills"></span>
+    <a href="/legacy" class="muted">旧控制台</a>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>新建实验</h2>
+    <div class="row">
+      <label>名称 <input id="expName" placeholder="可选"></label>
+      <label>每任务超时(分钟) <input id="expTimeout" type="number" value="30" min="0" style="width:90px"></label>
+      <label>最大并行靶场 <input id="expParallel" type="number" value="1" min="1" style="width:70px"></label>
+      <button id="createBtn" class="primary" type="button">开始实验</button>
+    </div>
+    <div id="labMatrix" style="margin-top:12px"></div>
+    <div id="createMsg" class="err"></div>
+  </section>
+
+  <section class="card">
+    <h2>当前实验 <span id="currentTag" class="tag muted">无</span></h2>
+    <div id="expMeta" class="muted"></div>
+    <div id="expStats" class="stats" style="margin-top:10px"></div>
+    <div id="taskTable"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="stopBtn" class="danger" type="button" hidden>停止实验</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">请求列表</h2>
+      <div class="row">
+        <select id="fAttack"><option value="">全部攻击类型</option></select>
+        <select id="fDetected">
+          <option value="">全部</option>
+          <option value="false">未检出</option>
+          <option value="true">已检出</option>
+        </select>
+        <input id="fRoute" placeholder="路由">
+        <input id="fQ" placeholder="关键词">
+        <button id="refreshReq" type="button">刷新</button>
+        <a id="exportLink" href="#" class="muted">导出当前筛选 JSONL</a>
+      </div>
+    </div>
+    <div id="reqInfo" class="muted" style="margin:8px 0"></div>
+    <div style="overflow:auto"><table id="reqTable"></table></div>
+    <div id="reqPager" class="row" style="margin-top:8px"></div>
+    <div id="detail" class="hidden" style="margin-top:12px">
+      <h3 id="detailTitle"></h3>
+      <div id="detailMeta" class="muted"></div>
+      <h4>请求</h4><pre id="detailRequest"></pre>
+      <h4>响应</h4><pre id="detailResponse"></pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>历史实验</h2>
+    <div id="history"></div>
+  </section>
+</main>
+<script src="/dashboard-assets/js/flag.js"></script>
+</body>
+</html>

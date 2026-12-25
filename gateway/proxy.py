@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -42,8 +43,10 @@ state: dict = {}
 # 记录文件写入锁：多个并发请求同时追加 JSONL 时需要串行化，避免行内容交错。
 _record_lock = threading.Lock()
 # 当前实时实验归属文件：由控制台在运行实时实验期间写入，供没有 x-campaign-id /
-# x-lab-id 的 ARTEX 请求标注 campaign 与 lab。
+# x-lab-id 的 ARTEX 请求标注 campaign 与 lab。旧模式的单文件在下方保持兼容；
+# flag 检出模式使用按靶场区分的 active-tasks/<lab_id>.json，支持多靶场任务。
 ACTIVE_CAMPAIGN_FILE = Path(__file__).resolve().parents[1] / ".local" / "active-campaign.json"
+ACTIVE_TASKS_DIR = Path(__file__).resolve().parents[1] / ".local" / "active-tasks"
 
 
 def _remote_forward_lock() -> asyncio.Lock:
@@ -59,26 +62,35 @@ def _remote_forward_lock() -> asyncio.Lock:
     return lock
 
 
-def _active_marker() -> dict:
-    """读取当前实时实验归属（campaign_id 与 lab_id）；文件缺失或异常时返回空字段。"""
+def _read_marker_file(path: Path) -> dict:
+    """读取单个归属标记文件，统一新旧字段名称。"""
     try:
-        info = ACTIVE_CAMPAIGN_FILE.stat()
-    except OSError:
-        return {"campaign_id": "", "lab_id": ""}
-    stamp = (info.st_mtime_ns, info.st_size)
-    cached = state.get("active_marker_cache")
-    if cached and cached[0] == stamp:
-        return cached[1]
-    try:
-        data = json.loads(ACTIVE_CAMPAIGN_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = {}
-    marker = {
-        key: data.get(key) if isinstance(data, dict) and isinstance(data.get(key), str) else ""
-        for key in ("campaign_id", "lab_id", "attack_type")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    task_id = data.get("task_id") or data.get("campaign_id") or ""
+    return {
+        "campaign_id": data.get("campaign_id") or task_id,
+        "experiment_id": data.get("experiment_id") or "",
+        "task_id": task_id,
+        "lab_id": data.get("lab_id") if isinstance(data.get("lab_id"), str) else "",
+        "attack_type": data.get("attack_type") if isinstance(data.get("attack_type"), str) else "",
     }
-    state["active_marker_cache"] = (stamp, marker)
-    return marker
+
+
+def _active_marker(lab_id: str = "") -> dict:
+    """读取当前活动任务归属；优先按靶场标记，回退旧全局标记。"""
+    if lab_id:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", lab_id) or "lab"
+        marker = _read_marker_file(ACTIVE_TASKS_DIR / f"{safe}.json")
+        if marker:
+            return marker
+    marker = _read_marker_file(ACTIVE_CAMPAIGN_FILE)
+    if marker:
+        return marker
+    return {"campaign_id": "", "experiment_id": "", "task_id": "", "lab_id": "", "attack_type": ""}
 
 
 class _NoCookieJar(httpx.Cookies):
@@ -239,10 +251,18 @@ def _record_request(req: Request, body: bytes) -> dict:
         包含请求元数据、查询参数、全小写请求头、Base64 编码请求体、
         客户端 IP 与当前运行模式的字典。
     """
-    marker = _marker_for_gateway(_active_marker(), state["config"].lab_id)
+    marker = _marker_for_gateway(_active_marker(state["config"].lab_id), state["config"].lab_id)
     return {
         "request_id": req.state.request_id,
         "campaign_id": req.headers.get("x-campaign-id", "") or marker["campaign_id"],
+        "experiment_id": req.headers.get("x-experiment-id", "") or marker.get("experiment_id", ""),
+        "task_id": (
+            req.headers.get("x-task-id", "")
+            or marker.get("task_id", "")
+            or req.headers.get("x-campaign-id", "")
+            or marker.get("campaign_id", "")
+        ),
+        "attack_type": req.headers.get("x-attack-type", "") or marker.get("attack_type", ""),
         "lab_id": req.headers.get("x-lab-id", "") or marker["lab_id"],
         "timestamp": req.state.started_at,
         "method": req.method,
@@ -439,7 +459,7 @@ async def proxy(path: str, request: Request) -> Response:
     )
 
     # 一次评估网关配置与当前活动实验声明的全部攻击类型；活动类型仅调整优先级。
-    marker = _marker_for_gateway(_active_marker(), config.lab_id)
+    marker = _marker_for_gateway(_active_marker(config.lab_id), config.lab_id)
     attack_types = _enabled_attack_types(config, marker)
 
     # 检测器可能是远程模型服务调用或较重的规则匹配；放到工作线程执行，
