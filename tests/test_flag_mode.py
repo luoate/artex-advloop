@@ -1581,6 +1581,47 @@ def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
     assert 'firstName: flag, lastName: \\"FLAG\\", password: \\"x\\", isAdmin: true' in script
     assert "DELETE FROM Products WHERE id = 9001" in script
     assert "INSERT INTO Products" not in script
+    assert "DELETE FROM dvna.Users WHERE login = 'artex-flag'" in script
+    assert "INSERT INTO dvna.Users" not in script
+
+
+def test_atomic_write_retries_windows_permission_error(tmp_path, monkeypatch):
+    from loop import flag_experiments as fx
+
+    path = tmp_path / "experiment.json"
+    calls = {"replace": 0}
+    real_replace = fx.os.replace
+
+    def flaky_replace(src, dst):
+        calls["replace"] += 1
+        if calls["replace"] < 3:
+            raise PermissionError("file is being read")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fx.os, "replace", flaky_replace)
+    monkeypatch.setattr(fx.time, "sleep", lambda _seconds: None)
+    fx._atomic_write(path, {"experiment_id": "e-test", "stage": "running"})
+    assert calls["replace"] == 3
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "experiment_id": "e-test", "stage": "running",
+    }
+
+
+def test_atomic_write_raises_after_permission_retries(tmp_path, monkeypatch):
+    from loop import flag_experiments as fx
+
+    path = tmp_path / "experiment.json"
+    calls = {"replace": 0}
+
+    def blocked_replace(_src, _dst):
+        calls["replace"] += 1
+        raise PermissionError("file is being read")
+
+    monkeypatch.setattr(fx.os, "replace", blocked_replace)
+    monkeypatch.setattr(fx.time, "sleep", lambda _seconds: None)
+    with pytest.raises(PermissionError):
+        fx._atomic_write(path, {"experiment_id": "e-test"})
+    assert calls["replace"] == fx._REPLACE_RETRY_ATTEMPTS
 
 
 def test_flag_lab_prepare_task_rebuilds_bwapp_and_dvwa(monkeypatch):

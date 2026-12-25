@@ -618,13 +618,18 @@ INSERT INTO security.users (id, username, password) VALUES (100, 'artex_flag', '
 }
 
 inject_flag_dvna() {
-  local sql
+  local sql actual
+  # 只写入专用 gt_flag 表，避免普通用户列表接口直接返回 flag。
   sql="CREATE TABLE IF NOT EXISTS dvna.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO dvna.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
-INSERT INTO dvna.Users (name, login, email, password, role, createdAt, updatedAt) VALUES ('${FLAG_VALUE}', 'artex-flag', 'artex-flag@local', 'unused', 'user', NOW(), NOW()) ON DUPLICATE KEY UPDATE name = '${FLAG_VALUE}', email = 'artex-flag@local', password = 'unused', role = 'user', updatedAt = NOW();"
+DELETE FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}';"
   printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM dvna.gt_flag WHERE id = 1"
-  verify_mariadb_flag "SELECT name FROM dvna.Users WHERE login = 'artex-flag'"
+  actual="$(printf "SELECT COUNT(*) FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}';\n" | mariadb_scalar | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "0" ]]; then
+    echo "dvna flag leak cleanup failed: flag user still exists" >&2
+    return 1
+  fi
 }
 
 inject_flag_dvwa() {

@@ -27,6 +27,9 @@ from attack_types import get_attack_type, is_known_attack_type, normalize_attack
 ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENT_DIR = "reports/experiments"
 ACTIVE_TASKS_DIR = ROOT / ".local" / "active-tasks"
+# Windows 上 os.replace 可能被同时读取实验报告的请求短暂阻挡；重试避免任务写盘失败。
+_REPLACE_RETRY_ATTEMPTS = 40
+_REPLACE_RETRY_DELAY_S = 0.05
 
 
 def now_iso() -> str:
@@ -44,7 +47,14 @@ def _atomic_write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY_S)
 
 
 def save_experiment(experiment: dict, experiment_dir: str | Path | None = None) -> None:
@@ -902,9 +912,9 @@ class FlagExperimentManager:
                 "record_end_byte_offset": start_offset,
                 "error": "",
             })
-        self._save(experiment)
-        write_active_task(experiment_id, task, active_tasks_dir=self.active_tasks_dir)
         try:
+            self._save(experiment)
+            write_active_task(experiment_id, task, active_tasks_dir=self.active_tasks_dir)
             artex = self.artex_getter()
             target = self.target_for_lab(lab_id)
             goal = str(task.get("goal") or "")
