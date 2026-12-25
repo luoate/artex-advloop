@@ -104,10 +104,12 @@
 
 /* Token 用量区：顶部通过分隔线与实验基本信息区分开。 */
 .overview-token { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line-soft); }
-.token-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.token-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .token-heading h3 { margin: 0; font: 650 14px/1.3 var(--display); }
 .token-heading p { margin: 3px 0 0; font-size: 11.5px; }
 .token-heading button { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+.token-controls { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.overview-task-select { width: auto; max-width: 280px; min-height: 30px; padding: 3px 24px 3px 8px; font-size: 12px; }
 .token-section p { margin: 6px 0; }
 /* 三列汇总统计：数值使用展示字体的表格数字，便于快速核对输入/输出/总计 Token。 */
 .token-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; }
@@ -131,6 +133,7 @@
 
 /* ARTEX 运行面板：三列统计 + 任务详情 + 说明消息。 */
 .artex-panel { min-width: 0; }
+.artex-panel .overview-task-select { margin-left: auto; }
 .artex-stats {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px;
   border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--line-soft); overflow: hidden;

@@ -409,6 +409,7 @@ tbody tr:hover td { background: var(--bg-raised); }
 }
 .search-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; margin-left: auto; }
 .search-tools select { width: auto; max-width: 200px; }
+.search-tools #sampleTask { max-width: 280px; }
 .search-tools input[type="search"] { width: 210px; }
 .search-tools .payload-toggle {
   display: inline-flex; align-items: center; gap: 6px; margin: 0;

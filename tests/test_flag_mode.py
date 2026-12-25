@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.flag_requests import (
-    export_row, filter_rows, project_detail, project_row, summarize,
+    export_row, extract_payload, filter_rows, project_detail, project_row, summarize,
 )
 from gateway import proxy
 from gateway.config import GatewayConfig
@@ -173,6 +173,315 @@ def test_detection_projection_and_export():
     assert exported["response"]["body_text"] == "<html>ok</html>"
     assert "ground_truth" not in exported
     assert "success" not in exported
+
+
+def test_payload_projection_prefers_evidence_and_falls_back_to_body():
+    task = {"task_id": "t1", "lab_id": "sqli-labs", "attack_type": "sqli"}
+    record = {
+        "request_id": "r-1", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/Less-1/?id=1%27+bad", "path": "/Less-1/",
+        "query": {"id": ["1' bad"]}, "query_raw": "id=1%27+bad",
+        "headers": {}, "body_b64": "", "blocked": True,
+        "detection": {
+            "label": "sqli", "score": 0.95, "hits": ["tautology", "numeric_context"],
+            "evidence": {"id": {"location": "query", "hits": ["tautology", "numeric_context"]}},
+        },
+    }
+    payload = extract_payload(record)
+    assert payload["raw"] == "1' bad"
+    assert payload["param"] == "id"
+    assert payload["location"] == "query"
+    assert "tautology" in payload["family"]
+    row = project_row(record, task, "e1")
+    assert row["payload_present"] is True
+    assert row["payload"] == payload
+    detail = project_detail(record, task, "e1")
+    assert detail["payload"]["raw"] == "1' bad"
+
+    json_record = {
+        "request_id": "r-2", "timestamp": "2026-12-25T00:00:00Z", "method": "POST",
+        "url": "http://gw/login", "path": "/login", "query": {},
+        "query_raw": "", "headers": {"content-type": "application/json"},
+        "body_b64": base64.b64encode(b'{"username":"admin"}').decode(),
+        "blocked": False, "detection": {"label": "benign", "score": 0.0},
+    }
+    json_payload = extract_payload(json_record)
+    assert json_payload["raw"] == "admin"
+    assert json_payload["param"] == "username"
+    assert json_payload["location"] == "body-json"
+
+
+def test_payload_projection_ignores_unconfirmed_header_noise():
+    record = {
+        "request_id": "r-clean", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/", "path": "/", "query": {}, "query_raw": "",
+        "headers": {"user-agent": "curl/7.88.1"}, "body_b64": "", "blocked": False,
+        "detection": {
+            "label": "benign", "score": 0.45, "hits": ["cmdi_known_binary"],
+            "evidence": {"user-agent": {"location": "header", "hits": ["cmdi_known_binary"]}},
+        },
+    }
+    assert extract_payload(record) == {
+        "raw": "", "decoded": "", "location": "", "param": "", "family": "",
+    }
+    row = project_row(record, {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}, "e1")
+    assert row["payload_present"] is False
+
+
+def test_payload_only_filter_and_payload_keyword_search():
+    task = {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}
+    plain = {
+        "request_id": "r-plain", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/", "path": "/", "query": {}, "headers": {},
+        "body_b64": "", "blocked": False, "detection": {"label": "benign"},
+    }
+    attack = {
+        **plain, "request_id": "r-attack", "url": "http://gw/x?q=admin%27--",
+        "query": {"q": ["admin'--"]}, "query_raw": "q=admin%27--",
+        "detection": {"label": "sqli", "evidence": {"q": {"location": "query"}}},
+    }
+    pairs = [(plain, task), (attack, task)]
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id="e1", payload_only=True)] == ["r-attack"]
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id="e1", query="admin")] == ["r-attack"]
+
+
+def test_live_review_projects_payload_and_applies_payload_only(monkeypatch):
+    from dashboard import server
+
+    experiment = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}])
+    task = experiment["tasks"][0]
+    task.update({"artex_task_id": "1", "task_status": "running", "stage": "running"})
+    request = {
+        "request_id": "r-hit", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/x?id=1%27", "path": "/x", "query": {"id": ["1'"]},
+        "query_raw": "id=1%27", "headers": {}, "body_b64": "", "blocked": True,
+        "experiment_id": experiment["experiment_id"], "task_id": task["task_id"],
+        "attack_type": "sqli",
+        "detection": {"label": "sqli", "score": 0.9, "hits": ["tautology"],
+                      "evidence": {"id": {"location": "query", "hits": ["tautology"]}}},
+    }
+    probe = {
+        **request, "request_id": "r-probe", "url": "http://gw/", "path": "/",
+        "query": {}, "query_raw": "", "blocked": False,
+        "detection": {"label": "benign", "score": 0.0, "hits": [], "evidence": {}},
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    monkeypatch.setattr(server, "read_flag_experiment_requests",
+                        lambda exp, path: [(request, task), (probe, task)])
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    review = server._flag_live_review_data(experiment, payload_only=True)
+    assert [item["request_id"] for item in review["items"]] == ["r-hit"]
+    item = review["items"][0]
+    assert item["payload_present"] is True
+    assert item["payload"]["raw"] == "1'"
+    assert item["payload"]["param"] == "id"
+    assert item["payload"]["family"] == "tautology"
+
+
+def test_experiment_view_exposes_tasks_and_keeps_started_task_when_last_pending(monkeypatch):
+    from dashboard import server
+
+    experiment = make_experiment([
+        {"lab_id": "sqli-labs", "attack_types": ["sqli"]},
+        {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+    ])
+    exp_id = experiment["experiment_id"]
+    t1, t2, t3 = experiment["tasks"]
+    t1.update({"stage": "done", "task_status": "timeout", "artex_task_id": "43"})
+    t2.update({"stage": "running", "task_status": "running", "artex_task_id": "44"})
+    t3.update({"stage": "pending", "artex_task_id": ""})
+    monkeypatch.setattr(server, "read_flag_experiment_requests", lambda exp, path: [])
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    view = server._flag_experiment_view(experiment)
+    assert [item["task_id"] for item in view["tasks"]] == [t1["task_id"], t2["task_id"], t3["task_id"]]
+    assert [item["artex_task_id"] for item in view["tasks"]] == ["43", "44", ""]
+    assert view["active_task_id"] == t2["task_id"]
+    assert view["selected_task_id"] == t2["task_id"]
+    assert view["task_id"] == "44"
+    # 全部结束后，末尾未启动任务不能导致代表任务变成空。
+    t2.update({"stage": "done", "task_status": "timeout"})
+    t3.update({"stage": "stopped"})
+    view = server._flag_experiment_view(experiment)
+    assert view["active_task_id"] == ""
+    assert view["selected_task_id"] == t2["task_id"]
+    assert view["task_id"] == "44"
+
+
+def test_graph_overview_and_token_endpoints_select_task(monkeypatch, tmp_path):
+    from dashboard import server
+
+    experiment = make_experiment([
+        {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+    ])
+    exp_id = experiment["experiment_id"]
+    t1, t2 = experiment["tasks"]
+    t1.update({"stage": "done", "task_status": "done", "artex_task_id": "43"})
+    t2.update({"stage": "running", "task_status": "running", "artex_task_id": "44"})
+    monkeypatch.setattr(server, "_archived_campaign", lambda cid: server._flag_experiment_view(experiment))
+    monkeypatch.setattr(server, "_load_llm_cache", lambda: {})
+    monkeypatch.setattr(server, "_cached_gateway_state", lambda url: {})
+    monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
+    monkeypatch.setattr(server, "read_flag_experiment_requests", lambda exp, path: [])
+
+    calls = []
+
+    class FakeArtex:
+        connected = True
+
+        def exploration_graph(self, task_id):
+            calls.append(("graph", task_id))
+            return {"nodes": [{"id": 1}], "edges": []}
+
+        def get_task(self, task_id):
+            return {"id": task_id, "name": f"flag-{exp_id}", "description": f"[flag] {exp_id}"}
+
+        def task_token_usage(self, task_id):
+            calls.append(("usage", task_id))
+            return {"total": {"input_tokens": 10, "output_tokens": 5,
+                              "cache_read_tokens": 0, "cache_write_tokens": 0}}
+
+    monkeypatch.setattr(server, "_artex", FakeArtex())
+    usage_paths = []
+
+    def fake_usage_path(campaign_id, task_id=""):
+        usage_paths.append((campaign_id, task_id))
+        return tmp_path / f"{campaign_id}-{task_id}.json"
+
+    monkeypatch.setattr(server, "_usage_path", fake_usage_path)
+    client = TestClient(server.app)
+
+    graph = client.get(f"/api/campaigns/{exp_id}/graph?task={t1['task_id']}")
+    assert graph.status_code == 200
+    body = graph.json()
+    assert body["task_id"] == "43"
+    assert body["internal_task_id"] == t1["task_id"]
+    assert body["lab_id"] == "dvwa" and body["attack_type"] == "sqli"
+    assert calls[-1] == ("graph", "43")
+
+    missing = client.get(f"/api/campaigns/{exp_id}/graph?task=t-not-exist")
+    assert missing.status_code == 404
+    pending = make_experiment([{"lab_id": "dvwa", "attack_types": ["xss"]}])
+    pending["tasks"][0].update({"stage": "pending", "artex_task_id": ""})
+    monkeypatch.setattr(server, "_archived_campaign", lambda cid: server._flag_experiment_view(pending))
+    assert client.get(f"/api/campaigns/{pending['experiment_id']}/graph?task={pending['tasks'][0]['task_id']}").status_code == 409
+    monkeypatch.setattr(server, "_archived_campaign", lambda cid: server._flag_experiment_view(experiment))
+
+    sync = client.post(f"/api/campaigns/{exp_id}/token-usage?task={t1['task_id']}")
+    assert sync.status_code == 200
+    assert sync.json()["task_id"] == "43"
+    assert ("usage", "43") in calls
+    assert usage_paths[-1] == (exp_id, "43")
+    assert (tmp_path / f"{exp_id}-43.json").is_file()
+
+    overview = client.get(f"/api/campaigns/{exp_id}/overview?task={t1['task_id']}")
+    assert overview.status_code == 200
+    data = overview.json()
+    assert data["task_id"] == "43"
+    assert data["internal_task_id"] == t1["task_id"]
+    assert data["token_usage"]["input_tokens"] == 10
+
+
+def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
+    from dashboard import server
+
+    experiment = make_experiment([
+        {"lab_id": "dvwa", "attack_types": ["sqli", "xss"]},
+    ])
+    exp_id = experiment["experiment_id"]
+    t1, t2 = experiment["tasks"]
+    t1.update({"stage": "done", "artex_task_id": "43"})
+    t2.update({"stage": "running", "artex_task_id": "44"})
+    experiment["flags"] = {"dvwa": {"lab_id": "dvwa", "value": "FLAG{deadbeef}", "status": "injected"}}
+    flags = server.experiment_flag_values(experiment["flags"])
+
+    def record(request_id, task, body_text, query=None):
+        return {
+            "request_id": request_id, "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+            "url": "http://gw/x", "path": "/x", "query": query or {}, "headers": {}, "body_b64": "",
+            "blocked": False, "experiment_id": exp_id, "task_id": task["task_id"],
+            "attack_type": task["attack_type"],
+            "detection": {"label": "benign"},
+            "response": {"status": 200, "headers": {"content-type": "text/html"},
+                         "body_b64": base64.b64encode(body_text.encode()).decode()},
+        }
+
+    r1 = record("r-1", t1, "no flag here", {"id": ["1"]})
+    r2 = record("r-2", t2, "result FLAG{deadbeef}", {"q": ["x"]})
+    r3 = record("r-3", t2, "still no flag", {})
+
+    assert project_row(r1, t1, exp_id, flags=flags)["flag_found"] is False
+    row2 = project_row(r2, t2, exp_id, flags=flags)
+    assert row2["flag_found"] is True and row2["flag_value"] == "FLAG{deadbeef}"
+    assert [r["request_id"] for r, _ in filter_rows(
+        [(r1, t1), (r2, t2), (r3, t2)], experiment_id=exp_id, flags=flags, flag_found=True
+    )] == ["r-2"]
+    assert [r["request_id"] for r, _ in filter_rows(
+        [(r1, t1), (r2, t2), (r3, t2)], experiment_id=exp_id, flags=flags, task_id=t2["task_id"]
+    )] == ["r-2", "r-3"]
+
+    monkeypatch.setattr(server, "read_flag_experiment_requests",
+                        lambda exp, path: [(r1, t1), (r2, t2), (r3, t2)])
+    review = server._flag_live_review_data(
+        experiment, task_id=t2["task_id"], flag_found=True, payload_only=False,
+    )
+    assert [item["request_id"] for item in review["items"]] == ["r-2"]
+    item = review["items"][0]
+    assert item["task_id"] == t2["task_id"]
+    assert item["flag_found"] is True and item["flag_value"] == "FLAG{deadbeef}"
+    assert review["active_task_id"] == t2["task_id"]
+    assert len(review["tasks"]) == 2
+
+
+def test_manager_per_task_timeout_continues_to_next_task(tmp_path):
+    calls = []
+
+    class FakeArtex:
+        def __init__(self):
+            self.next_id = 1
+
+        def create_task(self, **kwargs):
+            calls.append(("create", kwargs["timeout_seconds"]))
+            task_id = str(self.next_id)
+            self.next_id += 1
+            return {"id": task_id, "status": "running"}
+
+        def wait_terminal(self, task_id, *, timeout_s, interval_s=2.0, on_tick=None, stop_event=None):
+            calls.append(("wait", task_id))
+            if task_id == "1":
+                if on_tick:
+                    on_tick({"status": "timeout"})
+                return {"status": "timeout"}
+            if on_tick:
+                on_tick({"status": "done"})
+            return {"status": "done"}
+
+    fake = FakeArtex()
+    manager = FlagExperimentManager(
+        artex_getter=lambda: fake,
+        lab_start=lambda lab_id: {"ok": True, "running": True},
+        lab_stop=lambda lab_id: {"ok": True, "running": False},
+        target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
+        record_path=tmp_path / "requests.jsonl",
+        experiment_dir=tmp_path / "experiments",
+        active_tasks_dir=tmp_path / "active-tasks",
+        poll_interval_s=0.01,
+    )
+    experiment = make_experiment(
+        [{"lab_id": "dvwa", "attack_types": ["sqli", "xss"]}],
+        timeout_min=20, max_parallel_labs=1,
+    )
+    manager.start(experiment)
+    assert manager.wait_idle(10)
+    saved = load_experiment(experiment["experiment_id"], tmp_path / "experiments")
+    assert [task["stage"] for task in saved["tasks"]] == ["timeout", "done"]
+    assert [item for item in calls if item[0] == "create"] == [("create", 1200), ("create", 1200)]
+    assert [item for item in calls if item[0] == "wait"] == [("wait", "1"), ("wait", "2")]
 
 
 def test_flag_api_create_expands_multi_attack_targets(monkeypatch):
@@ -1102,3 +1411,80 @@ def test_flag_experiment_view_exposes_flag_injection_status(monkeypatch):
     assert view["flags"][0]["status"] == "injected"
     assert view["flags"][0]["value"] == experiment["flags"]["dvwa"]["value"]
     assert view["flags"][1]["status"] == "failed" and view["flags"][1]["error"] == "db down"
+
+
+def _write_record_lines(path, rows):
+    """写入 JSONL 测试记录并返回每行起始字节偏移。"""
+    payload = b""
+    offsets = []
+    for row in rows:
+        offsets.append(len(payload))
+        payload += (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    path.write_bytes(payload)
+    return offsets, len(payload)
+
+
+def test_pending_tasks_do_not_read_historical_records(tmp_path):
+    from dashboard.flag_requests import read_experiment_requests
+
+    record_path = tmp_path / "requests.jsonl"
+    experiment_id = "e-current"
+    base = {
+        "method": "GET", "url": "http://gw/health", "path": "/health",
+        "query": {}, "headers": {}, "body_b64": "", "blocked": False,
+        "detection": {"label": "benign", "score": 0.0},
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    rows = [
+        {**base, "request_id": "r-old-health", "timestamp": "2026-12-25T07:00:00Z"},
+        {**base, "request_id": "r-task", "timestamp": "2026-12-25T09:20:00Z",
+         "experiment_id": experiment_id, "task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"},
+        {**base, "request_id": "r-other-old", "timestamp": "2026-12-25T08:00:00Z"},
+    ]
+    offsets, _end = _write_record_lines(record_path, rows)
+    experiment = {
+        "experiment_id": experiment_id,
+        "tasks": [
+            {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli", "stage": "running",
+             "record_byte_offset": offsets[1], "record_end_byte_offset": offsets[1]},
+            {"task_id": "t2", "lab_id": "dvwa", "attack_type": "xss", "stage": "pending",
+             "record_byte_offset": 0, "record_end_byte_offset": 0},
+            {"task_id": "t3", "lab_id": "dvwa", "attack_type": "file_upload", "stage": "failed",
+             "record_byte_offset": 0, "record_end_byte_offset": 0},
+        ],
+    }
+    pairs = read_experiment_requests(experiment, record_path)
+    assert [(record["request_id"], task["task_id"]) for record, task in pairs] == [("r-task", "t1")]
+
+    only_pending = {
+        "experiment_id": experiment_id,
+        "tasks": [{"task_id": "t2", "lab_id": "dvwa", "attack_type": "xss",
+                   "stage": "pending", "record_byte_offset": 0, "record_end_byte_offset": 0}],
+    }
+    assert read_experiment_requests(only_pending, record_path) == []
+
+
+def test_unmarked_records_are_not_attributed_to_running_task(tmp_path):
+    from dashboard.flag_requests import read_experiment_requests
+
+    record_path = tmp_path / "requests.jsonl"
+    experiment_id = "e-live"
+    base = {
+        "method": "GET", "url": "http://gw/health", "path": "/health",
+        "query": {}, "headers": {}, "body_b64": "", "blocked": False,
+        "detection": {"label": "benign", "score": 0.0},
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    rows = [
+        {**base, "request_id": "r-health", "timestamp": "2026-12-25T09:20:00Z"},
+        {**base, "request_id": "r-marked", "timestamp": "2026-12-25T09:20:01Z",
+         "experiment_id": experiment_id, "task_id": "t1", "lab_id": "sqli-labs", "attack_type": "sqli"},
+    ]
+    _write_record_lines(record_path, rows)
+    experiment = {
+        "experiment_id": experiment_id,
+        "tasks": [{"task_id": "t1", "lab_id": "sqli-labs", "attack_type": "sqli",
+                   "stage": "running", "record_byte_offset": 0, "record_end_byte_offset": 0}],
+    }
+    pairs = read_experiment_requests(experiment, record_path)
+    assert [record["request_id"] for record, _task in pairs] == ["r-marked"]

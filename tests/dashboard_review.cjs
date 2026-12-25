@@ -28,6 +28,11 @@ function review(campaign_id, params) {
     campaign_id, request_id: campaign_id + "-" + (n + 1), identifiable: true,
     request_label: "unknown", prediction: { label: "benign" }, evidence: [],
     gateway_action: "unknown", server_outcome: "unknown",
+    payload: n === 0 ? {
+      raw: "1' OR '1'='1", decoded: "1' OR '1'='1",
+      location: "query", param: "id", family: "tautology",
+    } : { raw: "", decoded: "", location: "", param: "", family: "" },
+    payload_present: n === 0,
   }));
   return {
     campaign_id, offset, limit, matched: items.length, items: items.slice(offset, offset + limit),
@@ -75,9 +80,14 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
     const id = p.split("/")[3];
     if (p.endsWith("/overview")) return route.fulfill({ json: { campaign_id: id, phases: [] } });
     if (p.includes("/samples/")) {
+      const sampleId = p.split("/").pop();
       return route.fulfill({ json: {
-        request_id: p.split("/").pop(), attack_success: false, success_evidence: [],
+        request_id: sampleId, attack_success: false, success_evidence: [],
         request: { method: "GET", url: "http://lab/" }, response: null,
+        payload: sampleId.endsWith("-1") ? {
+          raw: "1' OR '1'='1", decoded: "1' OR '1'='1",
+          location: "query", param: "id", family: "tautology",
+        } : null,
       } });
     }
     if (p.endsWith("/live-review") || p.endsWith("/review")) {
@@ -91,6 +101,13 @@ test("archive selection, old rows, stale state, delayed response and retry", asy
   await page.goto("http://review.invalid/", { waitUntil: "domcontentloaded" });
   const first = page.locator("#sampleBody button").first();
   await first.waitFor();
+  // 列表行展示 payload 摘要；详情用统一的 param 字段显示参数名与家族信息。
+  assert.equal(await page.locator("#sampleBody .record-payload").first().innerText(), "1' OR '1'='1");
+  await first.click();
+  await page.locator("#traceDetails").filter({ hasText: "实际 Payload" }).waitFor();
+  const detailText = await page.innerText("#traceDetails");
+  assert.match(detailText, /实际 Payload[\s\S]*1' OR '1'='1/);
+  assert.match(detailText, /Payload 位置[\s\S]*query[\s\S]*参数 id[\s\S]*家族 tautology/);
   assert.equal(await page.isVisible("#pills"), false);
   releaseState();
   await page.locator("#pills").waitFor();

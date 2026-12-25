@@ -32,7 +32,7 @@ import { applyOriginTag, archiveChoice, campaignOrigin, chooseArchive, findCampa
 // DOM 与格式化工具：$ 取元素、badge 设置徽标、beijingLog/beijingTime 北京时间格式化、
 // buttonBusy 按钮忙碌态（返回恢复函数）、count 数字千分位/计数格式化、el 创建元素、
 // escapeHtml 转义、metricTile 生成指标卡片、text 设置文本内容
-import { $, badge, beijingLog, beijingTime, buttonBusy, count, el, escapeHtml, metricTile, text } from "../core/dom.js";
+import { $, badge, beijingLog, beijingTime, buttonBusy, count, el, escapeHtml, metricTile, selectOptions, text } from "../core/dom.js";
 // 探索链路图渲染与交互：绘制图谱、启用平移拖动、渲染节点详情、渲染紧凑图例
 import { drawExplorationGraph, enableGraphPan, renderExplorationDetail, renderGraphLegend } from "../core/exploration.js";
 // 请求复核面板：嵌入总览页的归档/实时请求列表、详情、报文与标注功能（含运行中 2 秒轮询）。
@@ -146,6 +146,11 @@ const OVERVIEW_GRAPH_MAX_ZOOM = 2;
 let overviewGraphZoom = 1;
 // 探索图谱画布逻辑尺寸（未缩放前的宽高），用于“适应窗口”计算缩放比
 let overviewGraphSize = { width: 0, height: 0 };
+// 当前选中的实验任务（内部 task_id）；用于 Token、ARTEX 面板与攻击链路的任务选择
+let overviewTaskCampaign = "";
+let overviewTaskId = "";
+let overviewTaskTouched = false;
+let overviewTaskScope = "";
 // 渲染缓存签名：Token 用量区域上次渲染签名
 let tokenRenderSignature = "";
 /**
@@ -154,6 +159,111 @@ let tokenRenderSignature = "";
  */
 function stateData() {
   return getState() || {};
+}
+
+const OVERVIEW_TASK_STAGE_LABELS = {
+  pending: "待运行", running: "运行中", done: "已完成",
+  timeout: "超时", failed: "失败", stopped: "已停止",
+};
+
+/** 攻击类型 ID -> 显示名（状态里无元数据时回退原 ID）。 */
+function overviewAttackTypeName(kind) {
+  const list = getState()?.attack_types;
+  if (Array.isArray(list)) {
+    const found = list.find(item => item.id === kind);
+    if (found?.display_name) return found.display_name;
+  }
+  return kind || "未知类型";
+}
+
+/** 生成任务下拉选项文案。 */
+function overviewTaskTitle(task, index) {
+  const stage = OVERVIEW_TASK_STAGE_LABELS[task.stage] || task.stage || "待运行";
+  const artex = task.artex_task_id ? " #" + task.artex_task_id : "";
+  return `任务 ${index + 1} · ${task.lab_id || "未知靶场"} · ${overviewAttackTypeName(task.attack_type)}${artex} · ${stage}`;
+}
+
+/**
+ * 解析并同步当前实验选中的任务。
+ * - 切换实验时重置用户选择；
+ * - 运行中且用户未手动选择时跟随 active_task_id；
+ * - 实验结束或未手动选择时默认取最后一个已启动任务（兼容旧单任务）；
+ * - 任务变化时重置图谱缩放、选中节点与缓存，避免跨任务串图。
+ * @param {object} campaign 当前实验对象。
+ * @returns {{tasks: object[], task: object|null, artexTaskId: string}}
+ */
+function overviewTaskContext(campaign) {
+  const tasks = Array.isArray(campaign?.tasks) ? campaign.tasks : [];
+  const cid = campaign?.campaign_id || "";
+  if (cid !== overviewTaskCampaign) {
+    overviewTaskCampaign = cid;
+    overviewTaskId = "";
+    overviewTaskTouched = false;
+  }
+  const activeId = campaign?.active_task_id || "";
+  const runningTask = tasks.find(task => task.stage === "running");
+  const fallbackTask = runningTask
+    || [...tasks].reverse().find(task => task.artex_task_id)
+    || tasks[tasks.length - 1] || null;
+  const fallbackId = fallbackTask?.task_id || "";
+  if (activeId && !overviewTaskTouched) {
+    overviewTaskId = activeId;
+  } else if (!overviewTaskTouched) {
+    overviewTaskId = fallbackId;
+  }
+  if (!overviewTaskId && fallbackId) overviewTaskId = fallbackId;
+  if (overviewTaskId && tasks.length && !tasks.some(task => task.task_id === overviewTaskId)) {
+    overviewTaskId = activeId || fallbackId;
+    overviewTaskTouched = false;
+  }
+  const task = tasks.find(item => item.task_id === overviewTaskId) || fallbackTask || null;
+  const scope = cid + ":" + (task?.task_id || "");
+  if (scope !== overviewTaskScope) {
+    overviewTaskScope = scope;
+    overviewGraph = null;
+    overviewGraphKey = "";
+    overviewGraphErrorKey = "";
+    overviewGraphPendingKey = "";
+    overviewGraphDrawKey = "";
+    overviewGraphZoom = 1;
+    overviewGraphSize = { width: 0, height: 0 };
+    overviewGraphLoad++;
+    const zoomLabel = $("overviewGraphZoomLabel");
+    if (zoomLabel) zoomLabel.textContent = "100%";
+    clearOverviewNode();
+  }
+  return {
+    tasks,
+    task,
+    artexTaskId: task ? String(task.artex_task_id || "") : String(campaign?.task_id || ""),
+  };
+}
+
+/** 同步三个任务选择器（Token / ARTEX 面板 / 攻击链路）的选项与当前值。 */
+function syncOverviewTaskSelectors(tasks, task) {
+  const options = tasks.map((item, index) => ({
+    id: item.task_id,
+    title: overviewTaskTitle(item, index),
+  }));
+  for (const selectId of ["overviewTokenTask", "overviewArtexTask", "overviewGraphTask"]) {
+    const select = $(selectId);
+    if (!select) continue;
+    selectOptions(select, options, "暂无任务");
+    select.disabled = options.length === 0;
+    if (task?.task_id) select.value = task.task_id;
+  }
+}
+
+/** 把所选任务字段附加到实验对象，供现有单选面板复用。 */
+function campaignWithSelectedTask(campaign, taskCtx) {
+  if (!taskCtx?.task) return campaign;
+  return {
+    ...campaign,
+    task_id: taskCtx.task.artex_task_id || "",
+    task_status: taskCtx.task.task_status || taskCtx.task.stage || "",
+    selected_task_id: taskCtx.task.task_id,
+    selected_task_stage: taskCtx.task.stage || "",
+  };
 }
 
 /**
@@ -481,8 +591,17 @@ function renderArtexDetail(detail, detailError = "") {
  * @returns {void}
  * @sideeffect 更新多个 DOM 节点，并可能重置 artexStatsSignature。
  */
-function renderArtexPanel(data, campaign, state, { loading = false, error = "" } = {}) {
+function renderArtexPanel(data, campaign, state, { loading = false, error = "", noTask = false } = {}) {
   const connected = Boolean(state?.artex?.connected);
+  if (noTask) {
+    badge("overviewArtexTag", "无任务", "");
+    $("overviewArtexStats").replaceChildren();
+    artexStatsSignature = "";
+    renderArtexDetail(null);
+    text("overviewArtexMessage", "所选任务尚未启动，暂无 ARTEX 运行数据。");
+    $("overviewArtexMessage").classList.remove("loading-message", "text-error");
+    return;
+  }
   if (!connected) {
     badge("overviewArtexTag", "未连接", "bad");
     $("overviewArtexStats").replaceChildren();
@@ -575,7 +694,9 @@ function renderArtexPanel(data, campaign, state, { loading = false, error = "" }
 async function loadArtexPanel(campaign, state) {
   const connected = Boolean(state?.artex?.connected);
   // 加载键：关联任务 id 变化（或变为全局）时视为一个全新的数据上下文
-  const key = JSON.stringify([campaign.campaign_id || "", campaign.task_id || "global"]);
+  const key = JSON.stringify([
+    campaign.campaign_id || "", campaign.selected_task_id || "", campaign.task_id || "global",
+  ]);
   if (!connected) {
     artexStatsKey = "";
     artexStatsData = null;
@@ -583,6 +704,15 @@ async function loadArtexPanel(campaign, state) {
     // 递增序号让可能在途的旧请求失效
     artexStatsRequest++;
     renderArtexPanel(null, campaign, state);
+    return;
+  }
+  if (campaign.selected_task_id && !campaign.task_id) {
+    artexStatsKey = key;
+    artexStatsData = null;
+    artexStatsError = "";
+    artexStatsLoading = false;
+    artexStatsRequest++;
+    renderArtexPanel(null, campaign, state, { noTask: true });
     return;
   }
   if (key !== artexStatsKey) {
@@ -809,7 +939,7 @@ function renderCampaign(campaign) {
         rows.push(["网关", `${detectorName} · ${gateway.mode || "unknown"}${threshold} · ${gateway.url}`]);
       }
       if (config.timeout_min !== undefined && config.timeout_min !== null) {
-        rows.push(["超时", Number(config.timeout_min) <= 0 ? "不限时" : `${config.timeout_min} 分钟`]);
+        rows.push(["每任务超时", Number(config.timeout_min) <= 0 ? "不限时" : `${config.timeout_min} 分钟`]);
       }
       if (campaign.task_id) {
         rows.push(["ARTEX 任务", campaign.task_id + (campaign.task_status ? " · " + campaign.task_status : "")]);
@@ -1055,8 +1185,12 @@ function renderOverviewGraph(graph, campaign) {
   setOverviewGraphZoom(overviewGraphZoom);
   const edges = graph.edges || [];
   $("overviewGraphTag").textContent = `${graph.nodes.length} 节点 · ${edges.length} 关系`;
+  const taskMeta = [
+    graph.lab_id || "",
+    graph.attack_type ? overviewAttackTypeName(graph.attack_type) : "",
+  ].filter(Boolean).join(" · ");
   $("overviewGraphHint").textContent =
-    `ARTEX 任务 #${graph.task_id} · 拖动平移画布，滚轮缩放，节点详情在图下方显示`;
+    `ARTEX 任务 #${graph.task_id}${taskMeta ? " · " + taskMeta : ""} · 拖动平移画布，滚轮缩放，节点详情在图下方显示`;
   $("overviewGraphHint").classList.remove("loading-message");
   // 重绘后恢复之前选中节点的详情（若节点仍存在）
   const selected = graph.nodes.find((node) => node.id === overviewSelectedNode);
@@ -1099,17 +1233,22 @@ async function loadOverviewGraph(campaign) {
     overviewGraphKey = "";
     overviewGraphPendingKey = "";
     overviewGraphLoad++;
+    const selectedTask = (campaign.tasks || []).find(t => t.task_id === campaign.selected_task_id);
     const active = ACTIVE_HISTORY_STAGES.has(campaign.stage);
-    const liveTaskPending = campaign.mode === "live" && active;
-    graphMessage(liveTaskPending
-      ? "ARTEX 任务建立后会自动读取并刷新探索链路。"
-      : "该实验没有可用的 ARTEX 任务与探索链路。", {
+    const pendingSelected = campaign.selected_task_id && selectedTask?.stage === "pending";
+    const liveTaskPending = campaign.mode === "live" && active && (!campaign.selected_task_id || pendingSelected);
+    graphMessage(pendingSelected
+      ? "所选任务尚未启动，启动后会自动读取并刷新探索链路。"
+      : liveTaskPending
+        ? "ARTEX 任务建立后会自动读取并刷新探索链路。"
+        : "所选任务没有可用的 ARTEX 探索链路。", {
       tag: liveTaskPending ? "等待任务" : "无任务",
     });
     return;
   }
   const key = JSON.stringify([
-    campaign.campaign_id, campaign.stage, campaign.finished_at, campaign.task_id,
+    campaign.campaign_id, campaign.stage, campaign.finished_at,
+    campaign.task_id, campaign.selected_task_id || "",
   ]);
   const activeStage = ACTIVE_HISTORY_STAGES.has(campaign.stage);
   // 同一键的请求已在途中：直接返回，避免并发重复请求
@@ -1117,7 +1256,8 @@ async function loadOverviewGraph(campaign) {
   // 相同键已加载成功、或已失败过（且没有强制刷新）：跳过
   if (key === overviewGraphKey && (overviewGraph || overviewGraphErrorKey === key)
       && !campaign.forceGraphRefresh) return;
-  const cached = overviewGraphCache.get(campaign.campaign_id);
+  const cacheKey = campaign.campaign_id + ":" + (campaign.selected_task_id || campaign.task_id || "");
+  const cached = overviewGraphCache.get(cacheKey);
   if (cached) {
     // 先用缓存立即渲染出图，再按需后台刷新（stale-while-revalidate）
     overviewGraph = cached.graph;
@@ -1137,13 +1277,15 @@ async function loadOverviewGraph(campaign) {
     graphMessage("正在读取 ARTEX 探索链路…", { tag: "加载中" });
   }
   try {
-    const result = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/graph`);
+    const taskQuery = campaign.selected_task_id
+      ? "?task=" + encodeURIComponent(campaign.selected_task_id) : "";
+    const result = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/graph${taskQuery}`);
     if (requestId !== overviewGraphLoad) return;
     overviewGraph = result;
     // 用最新 store 状态判断轮次是否仍在运行（发起请求后阶段可能已变化）
     const latest = findCampaign(getState(), campaign.campaign_id) || campaign;
     const latestActive = ACTIVE_HISTORY_STAGES.has(latest.stage);
-    overviewGraphCache.set(campaign.campaign_id, { graph: result, final: !latestActive });
+    overviewGraphCache.set(cacheKey, { graph: result, final: !latestActive });
     // LRU 近似淘汰：Map 按插入顺序迭代，删除最早插入的 key 直到不超过 20 条
     while (overviewGraphCache.size > 20) {
       overviewGraphCache.delete(overviewGraphCache.keys().next().value);
@@ -1183,17 +1325,21 @@ function scheduleGraphRefresh(campaign) {
     overviewGraphTimerCampaign = "";
     return;
   }
-  // 已有绑定同一轮次的定时器：跳过
-  if (overviewGraphTimer && overviewGraphTimerCampaign === campaign.campaign_id) return;
+  const timerKey = `${campaign.campaign_id}:${campaign.selected_task_id || ""}:${campaign.task_id}`;
+  // 已有绑定同一轮次/任务的定时器：跳过
+  if (overviewGraphTimer && overviewGraphTimerCampaign === timerKey) return;
   clearTimeout(overviewGraphTimer);
-  overviewGraphTimerCampaign = campaign.campaign_id;
+  overviewGraphTimerCampaign = timerKey;
   overviewGraphTimer = setTimeout(async () => {
     overviewGraphTimer = null;
     // 页面隐藏时暂停轮询（不续排；用户回到页面并重新渲染时会重新排程）
     if (document.hidden || document.querySelector('[data-page="overview"]')?.hidden) return;
     const current = findCampaign(getState(), campaign.campaign_id) || campaign;
-    await loadOverviewGraph({ ...current, forceGraphRefresh: true });
-    scheduleGraphRefresh(current);
+    const ctx = overviewTaskContext(current);
+    syncOverviewTaskSelectors(ctx.tasks, ctx.task);
+    const derived = campaignWithSelectedTask(current, ctx);
+    await loadOverviewGraph({ ...derived, forceGraphRefresh: true });
+    scheduleGraphRefresh(derived);
   }, 4500);
 }
 
@@ -1240,8 +1386,8 @@ function renderTokenUsage(state) {
   const connected = Boolean(state?.artex?.connected);
   const taskId = campaign?.task_id;
   const renderSignature = JSON.stringify([
-    campaign?.campaign_id || "", taskId || "", usage || null, tokenMessage,
-    connected, syncingTokens,
+    campaign?.campaign_id || "", campaign?.internal_task_id || "", taskId || "",
+    usage || null, tokenMessage, connected, syncingTokens,
   ]);
   if (renderSignature === tokenRenderSignature) return;
   tokenRenderSignature = renderSignature;
@@ -1263,12 +1409,15 @@ function renderTokenUsage(state) {
     $("overviewTokenStats").replaceChildren();
     breakdownPanel.hidden = true;
     breakdown.replaceChildren();
+    const syncKey = (campaign?.campaign_id || "") + ":" + (campaign?.task_id || "");
     if (campaign?.campaign_id && taskId && connected && !syncingTokens
-        && !autoSyncedTokens.has(campaign.campaign_id)) {
-      autoSyncedTokens.add(campaign.campaign_id);
+        && !autoSyncedTokens.has(syncKey)) {
+      autoSyncedTokens.add(syncKey);
       // 异步下一宏任务执行，确保当前渲染完成且状态稳定后再同步
       window.setTimeout(() => {
-        if (tokenOverview?.campaign_id === campaign.campaign_id && getState()?.artex?.connected) syncTokenUsage();
+        if (tokenOverview?.campaign_id === campaign.campaign_id
+            && (tokenOverview?.task_id || "") === (campaign.task_id || "")
+            && getState()?.artex?.connected) syncTokenUsage();
       }, 0);
     }
     return;
@@ -1312,19 +1461,32 @@ async function loadTokenUsage(campaign, state) {
     renderTokenUsage(state);
     return;
   }
-  const key = JSON.stringify([campaign.campaign_id, campaign.task_id, campaign.stage, campaign.finished_at]);
+  const selectedTaskId = campaign.selected_task_id || "";
+  const key = JSON.stringify([
+    campaign.campaign_id, selectedTaskId, campaign.task_id, campaign.stage, campaign.finished_at,
+  ]);
   if (key === tokenKey) {
     renderTokenUsage(state);
     return;
   }
   tokenKey = key;
   const request = ++tokenLoad;
+  if (selectedTaskId && !campaign.task_id) {
+    tokenOverview = { campaign_id: campaign.campaign_id, task_id: "", token_usage: null };
+    tokenMessage = "所选任务尚未启动，暂无 Token 用量。";
+    renderTokenUsage(state);
+    return;
+  }
   // 先渲染占位态，避免展示上一轮次的用量数据
-  tokenOverview = { campaign_id: campaign.campaign_id, task_id: campaign.task_id, token_usage: null };
+  tokenOverview = {
+    campaign_id: campaign.campaign_id, task_id: campaign.task_id,
+    internal_task_id: selectedTaskId, token_usage: null,
+  };
   tokenMessage = "正在读取该任务的 Token 用量…";
   renderTokenUsage(state);
   try {
-    const data = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/overview`);
+    const taskQuery = selectedTaskId ? "?task=" + encodeURIComponent(selectedTaskId) : "";
+    const data = await api(`/api/campaigns/${encodeURIComponent(campaign.campaign_id)}/overview${taskQuery}`);
     if (request !== tokenLoad || archiveChoice(stateData()) !== campaign.campaign_id) return;
     if (data.campaign_id !== campaign.campaign_id) throw new Error("实验轮次不匹配");
     tokenOverview = data;
@@ -1347,14 +1509,17 @@ async function loadTokenUsage(campaign, state) {
  */
 async function syncTokenUsage() {
   const campaignId = tokenOverview?.campaign_id;
+  const selectedTaskId = tokenOverview?.internal_task_id || "";
   if (!campaignId || syncingTokens) return;
   syncingTokens = true;
   const restoreButton = buttonBusy($("syncTokenUsage"), "同步中…");
   tokenMessage = "正在同步 ARTEX 用量…";
   renderTokenUsage(stateData());
   try {
-    const usage = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/token-usage`, { method: "POST" });
-    if (tokenOverview?.campaign_id === campaignId) {
+    const taskQuery = selectedTaskId ? "?task=" + encodeURIComponent(selectedTaskId) : "";
+    const usage = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/token-usage${taskQuery}`, { method: "POST" });
+    if (tokenOverview?.campaign_id === campaignId
+        && (tokenOverview?.internal_task_id || "") === selectedTaskId) {
       tokenOverview.token_usage = usage;
       tokenMessage = "用量已同步";
     }
@@ -2140,13 +2305,16 @@ function render(state) {
     historyRows = historyRows.map(item => item.campaign_id === campaign.campaign_id
       ? { ...item, ...campaign } : item);
   }
+  const taskCtx = overviewTaskContext(campaign);
+  syncOverviewTaskSelectors(taskCtx.tasks, taskCtx.task);
+  const taskCampaign = campaignWithSelectedTask(campaign, taskCtx);
   renderRunControls(state, campaign);
   loadHistoryPage(state);
   if (state.indexOnly) {
     $("overviewTokenStats").hidden = true;
     $("overviewTokenBreakdownPanel").hidden = true;
     text("overviewTokenStatus", "环境状态仍在读取，用量情况稍后显示。");
-    const selected = selectedCampaign(state);
+    const selected = taskCampaign;
     renderCampaign(selected);
     $("openCampaign").disabled = true;
     updateFlagDialogValidity(state);
@@ -2157,13 +2325,13 @@ function render(state) {
     mountReview();
     return;
   }
-  loadTokenUsage(campaign, state);
-  renderCampaign(campaign);
+  loadTokenUsage(taskCampaign, state);
+  renderCampaign(taskCampaign);
   updateFlagDialogValidity(state);
-  loadArtexPanel(campaign, state);
-  loadOverviewGraph(campaign);
-  scheduleGraphRefresh(campaign);
-  // 请求复核面板随总览页状态同步刷新（轮次切换/阶段变化时自动重载或开始轮询）。
+  loadArtexPanel(taskCampaign, state);
+  loadOverviewGraph(taskCampaign);
+  scheduleGraphRefresh(taskCampaign);
+  // 请求记录面板随总览页状态同步刷新（轮次切换/阶段变化时自动重载或开始轮询）。
   mountReview();
 }
 
@@ -2209,7 +2377,7 @@ async function startCampaign() {
   const timeoutInput = ($("expTimeout")?.value || "30").trim();
   const timeout = Number(timeoutInput);
   if (!timeoutInput || !Number.isInteger(timeout)) {
-    toast("最长运行时间需为整数；填 0 或负数表示一直运行。");
+    toast("每任务超时需为整数；填 0 或负数表示一直运行。");
     $("expTimeout")?.focus();
     return;
   }
@@ -2282,7 +2450,7 @@ async function startRemoteExperiment() {
   const timeoutInput = ($("expTimeout")?.value || "30").trim();
   const timeout = Number(timeoutInput);
   if (!timeoutInput || !Number.isInteger(timeout)) {
-    toast("最长运行时间需为整数；填 0 或负数表示一直运行。");
+    toast("每任务超时需为整数；填 0 或负数表示一直运行。");
     $("expTimeout")?.focus();
     return;
   }
@@ -2485,6 +2653,13 @@ export function init() {
   });
   $("overviewNodeDetailClose").addEventListener("click", clearOverviewNode);
   $("syncTokenUsage").addEventListener("click", syncTokenUsage);
+  for (const selectId of ["overviewTokenTask", "overviewArtexTask", "overviewGraphTask"]) {
+    $(selectId)?.addEventListener("change", (event) => {
+      overviewTaskId = event.target.value;
+      overviewTaskTouched = true;
+      render(stateData());
+    });
+  }
   // 历史每页条数切换：更新 pageSize、回到第一页、清空加载去重键并强制重新拉取
   $("historyPageSize").addEventListener("change", () => {
     historyPageSize = Number($("historyPageSize").value) || 10;

@@ -897,6 +897,8 @@ class FlagExperimentManager:
                 if changed:
                     self._save(experiment)
 
+            # timeout_min 是单个任务的攻击时长；ARTEX 到点后优雅收尾进入 timeout 终态。
+            # 额外等待 120 秒仅作为收尾兜底，超时仍未结束则暂停任务并继续下一任务。
             deadline = timeout_seconds + 120 if timeout_seconds > 0 else None
             final = artex.wait_terminal(
                 artex_task_id,
@@ -908,9 +910,9 @@ class FlagExperimentManager:
             final_status = str((final or {}).get("status") or "")
             if final_status == "done":
                 stage = "done"
-            elif final_status in ("stopped_by_user", "stopped_by_loop"):
+            elif final_status == "stopped_by_user":
                 stage = "stopped"
-            elif final_status == "timeout":
+            elif final_status in ("timeout", "stopped_by_loop"):
                 stage = "timeout"
             else:
                 stage = "failed"

@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from gateway.normalize import decode_body_text
+from gateway.normalize import decode_body_text, record_normalized_request
 from attack_types import is_known_attack_type, is_positive_label
 
 EXPORT_SCHEMA = 1
@@ -57,18 +57,18 @@ def _read_record_range(path: Path, start: int, end: int | None) -> list[dict]:
 
 
 def _record_matches_task(record: dict, experiment_id: str, task: dict) -> bool:
-    rec_experiment = record.get("experiment_id") or ""
+    """只把带有本任务标记的网关记录归入该任务。
+
+    网关在实验任务运行时根据 ``active-tasks/<lab>.json`` 写入 experiment_id /
+    task_id；缺少任务标记的历史记录（例如网关健康探测、手动访问）即使落在
+    字节区间内也不能归入实验任务。
+    """
+    rec_experiment = str(record.get("experiment_id") or "")
     if rec_experiment and rec_experiment != experiment_id:
         return False
-    rec_task = record.get("task_id") or record.get("campaign_id") or ""
-    if rec_task and rec_task != task.get("task_id"):
-        return False
-    if not rec_task:
-        if record.get("lab_id") and record.get("lab_id") != task.get("lab_id"):
-            return False
-        if record.get("attack_type") and record.get("attack_type") != task.get("attack_type"):
-            return False
-    return True
+    rec_task = str(record.get("task_id") or record.get("campaign_id") or "")
+    task_id = str(task.get("task_id") or "")
+    return bool(rec_task and task_id and rec_task == task_id)
 
 
 def read_experiment_requests(
@@ -83,10 +83,19 @@ def read_experiment_requests(
     except OSError:
         current_size = 0
     for task in experiment.get("tasks") or []:
-        start = int(task.get("record_byte_offset") or 0)
+        if not isinstance(task, dict):
+            continue
+        stage = str(task.get("stage") or "")
+        # 尚未开始的任务没有分配请求字节区间，不能读取历史记录。
+        if stage in ("", "pending", "queued"):
+            continue
+        start = max(0, int(task.get("record_byte_offset") or 0))
         end = int(task.get("record_end_byte_offset") or 0)
-        if task.get("stage") == "running" or end <= start:
+        if stage == "running":
             end = current_size
+        elif end <= start:
+            # 已结束任务没有任何新增记录（例如启动/注入失败）。
+            continue
         for record in _read_record_range(path, start, end):
             if _record_matches_task(record, experiment_id, task):
                 result.append((record, task))
@@ -122,6 +131,142 @@ def _request_body_text(record: dict) -> str:
         return ""
     headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
     return decode_body_text(headers, body)
+
+
+def _empty_payload() -> dict:
+    return {"raw": "", "decoded": "", "location": "", "param": "", "family": ""}
+
+
+def flag_values(flags) -> list[str]:
+    """把实验 flag 记录规范化为非空 flag 值列表（保持原顺序去重）。"""
+    values: list[str] = []
+    if isinstance(flags, dict):
+        # 支持单个 flag 记录对象，或 {lab_id: {value: ...}} 形式。
+        if isinstance(flags.get("value"), str):
+            values.append(flags["value"])
+        else:
+            for entry in flags.values():
+                if isinstance(entry, dict) and isinstance(entry.get("value"), str):
+                    values.append(entry["value"])
+                elif isinstance(entry, str):
+                    values.append(entry)
+    elif isinstance(flags, (list, tuple, set)):
+        values.extend(item for item in flags if isinstance(item, str))
+    return [value for value in dict.fromkeys(values) if value]
+
+
+def flag_in_response(record: dict, flags) -> tuple[bool, str]:
+    """判断响应正文中是否出现实验注入的 flag，返回 (是否命中, 命中的 flag)。"""
+    values = flags if isinstance(flags, list) and all(isinstance(item, str) for item in flags)         else flag_values(flags)
+    if not values:
+        return False, ""
+    text = decode_response_body(record.get("response"))
+    if not text:
+        return False, ""
+    for value in values:
+        if value and value in text:
+            return True, value
+    return False, ""
+
+
+def _evidence_match(evidence: dict, candidates: list) -> object | None:
+    """按检测证据（candidate_index 或 name/location）定位候选文本。"""
+    # 模型证据可能直接给出候选下标。
+    for key, value in evidence.items():
+        if not isinstance(value, dict):
+            continue
+        index = value.get("candidate_index")
+        if type(index) is int and 0 <= index < len(candidates):
+            return candidates[index]
+    # 规则证据以参数名为键，并附带 location；必须同时匹配避免同名参数串位。
+    for key, value in evidence.items():
+        if not isinstance(value, dict):
+            continue
+        name = value.get("name") or key
+        location = value.get("location")
+        for candidate in candidates:
+            if candidate.name != name:
+                continue
+            if location and candidate.location != location:
+                continue
+            return candidate
+    return None
+
+
+def _candidate_family(evidence: dict, selected) -> str:
+    """从命中该候选的证据中提取技术家族（规则标签），截取最多两个。"""
+    labels: list[str] = []
+    for key, value in evidence.items():
+        if not isinstance(value, dict):
+            continue
+        name = value.get("name") or key
+        location = value.get("location")
+        if selected.name != name or (location and selected.location != location):
+            continue
+        hits = value.get("hits")
+        if isinstance(hits, list):
+            labels.extend(str(hit) for hit in hits if isinstance(hit, str) and hit)
+    if not labels:
+        return ""
+    # 去重并保持命中顺序，最多展示两个标签。
+    unique = list(dict.fromkeys(labels))
+    return ", ".join(unique[:2])
+
+
+def extract_payload(record: dict) -> dict:
+    """从网关记录的请求参数中提取用于展示的实际 Payload。
+
+    优先依据检测证据定位候选（模型 candidate_index / 规则参数名+位置）；
+    没有证据时回退到 query / body 中第一个非空候选，保证未检出请求也能复核
+    实际输入。仅剩 header 候选且检测未确认时不展示，避免把普通 User-Agent
+    当成攻击 Payload。
+    """
+    try:
+        normalized = record_normalized_request(record)
+    except Exception:
+        return _empty_payload()
+    candidates = list(normalized.candidates)
+    selectable = [
+        candidate for candidate in candidates
+        if candidate.name != "cookie" and (candidate.raw or candidate.decoded)
+    ]
+    if not selectable:
+        return _empty_payload()
+
+    detection = record.get("detection") if isinstance(record.get("detection"), dict) else {}
+    evidence = detection.get("evidence") if isinstance(detection.get("evidence"), dict) else {}
+    label = detection.get("label")
+    positive = record.get("blocked") is True or (
+        isinstance(label, str) and (label == "attack" or is_known_attack_type(label))
+    )
+
+    selected = _evidence_match(evidence, candidates)
+    if selected is not None:
+        if (selected.name == "cookie" or not (selected.raw or selected.decoded)
+                or (selected.location == "header" and not positive)):
+            selected = None
+    if selected is None:
+        # 普通 query/form/JSON/上传字段：按规范化顺序取第一个非空候选。
+        selected = next(
+            (candidate for candidate in selectable if candidate.location != "header"),
+            None,
+        )
+    if selected is None:
+        return _empty_payload()
+
+    raw = (selected.raw or selected.decoded or "")[:2000]
+    decoded = (selected.decoded or selected.raw or "")[:2000]
+    family = _candidate_family(evidence, selected)
+    if not family and positive and isinstance(detection.get("hits"), list):
+        hits = [str(hit) for hit in detection["hits"] if isinstance(hit, str) and hit]
+        family = ", ".join(list(dict.fromkeys(hits))[:2])
+    return {
+        "raw": raw,
+        "decoded": decoded,
+        "location": selected.location or "",
+        "param": selected.name or "",
+        "family": family,
+    }
 
 
 def _detection_fields(record: dict, attack_type: str) -> dict:
@@ -163,7 +308,7 @@ def _detection_fields(record: dict, attack_type: str) -> dict:
     }
 
 
-def project_row(record: dict, task: dict, experiment_id: str = "") -> dict:
+def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -> dict:
     attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
     detection_fields = _detection_fields(record, attack_type)
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
@@ -179,6 +324,8 @@ def project_row(record: dict, task: dict, experiment_id: str = "") -> dict:
         route = urlsplit(str(record.get("url") or "")).path or str(record.get("path") or "")
     except ValueError:
         route = str(record.get("path") or "")
+    payload = extract_payload(record)
+    has_flag, flag_value = flag_in_response(record, flags)
     return {
         "request_id": str(record.get("request_id") or ""),
         "experiment_id": str(record.get("experiment_id") or experiment_id or ""),
@@ -191,14 +338,18 @@ def project_row(record: dict, task: dict, experiment_id: str = "") -> dict:
         "url": str(record.get("url") or ""),
         "status": None if blocked else status,
         "gateway_action": action,
+        "payload": payload,
+        "payload_present": bool(payload["raw"] or payload["decoded"]),
+        "flag_found": has_flag,
+        "flag_value": flag_value,
         **detection_fields,
     }
 
 
 def project_detail(
-    record: dict, task: dict, experiment_id: str = "",
+    record: dict, task: dict, experiment_id: str = "", flags=None,
 ) -> dict:
-    row = project_row(record, task, experiment_id)
+    row = project_row(record, task, experiment_id, flags=flags)
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
     response_view = dict(response)
     response_view["body_text"] = decode_response_body(response)
@@ -219,8 +370,8 @@ def project_detail(
     }
 
 
-def export_row(record: dict, task: dict, experiment_id: str = "") -> dict:
-    detail = project_detail(record, task, experiment_id)
+def export_row(record: dict, task: dict, experiment_id: str = "", flags=None) -> dict:
+    detail = project_detail(record, task, experiment_id, flags=flags)
     response = detail["response"]
     return {
         "export_schema": EXPORT_SCHEMA,
@@ -236,6 +387,9 @@ def export_row(record: dict, task: dict, experiment_id: str = "") -> dict:
         "prediction": detail["prediction"],
         "gateway_action": detail["gateway_action"],
         "status": detail["status"],
+        "flag_found": detail["flag_found"],
+        "flag_value": detail["flag_value"],
+        "payload": detail["payload"],
         "request": detail["request"],
         "response": response,
     }
@@ -271,6 +425,8 @@ def filter_rows(
     pairs: list[tuple[dict, dict]], *, experiment_id: str,
     lab_id: str = "", attack_type: str = "", detected: str = "",
     route: str = "", status: str = "", query: str = "",
+    payload_only: bool = False, task_id: str = "",
+    flag_found: bool = False, flags=None,
 ) -> list[tuple[dict, dict]]:
     result = []
     needle = query.strip().casefold()
@@ -280,8 +436,10 @@ def filter_rows(
     elif detected == "false":
         want_detected = False
     for record, task in pairs:
-        row = project_row(record, task, experiment_id)
+        row = project_row(record, task, experiment_id, flags=flags)
         if lab_id and row["lab_id"] != lab_id:
+            continue
+        if task_id and row["task_id"] != task_id:
             continue
         if attack_type and row["attack_type"] != attack_type:
             continue
@@ -293,11 +451,22 @@ def filter_rows(
             continue
         if status and str(row["status"] if row["status"] is not None else "none") != str(status):
             continue
+        if payload_only and not row["payload_present"]:
+            continue
+        if flag_found and not row["flag_found"]:
+            continue
         if needle:
+            payload = row.get("payload") or {}
             blob = " ".join((
                 row["request_id"], row["route"], row["attack_type"],
                 json.dumps(record.get("query") or {}, ensure_ascii=False),
                 json.dumps(record.get("headers") or {}, ensure_ascii=False),
+                str(payload.get("raw") or ""),
+                str(payload.get("decoded") or ""),
+                str(payload.get("param") or ""),
+                str(payload.get("location") or ""),
+                str(payload.get("family") or ""),
+                str(row.get("flag_value") or ""),
             )).casefold()
             if needle not in blob:
                 continue

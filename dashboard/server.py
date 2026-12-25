@@ -77,6 +77,7 @@ from loop.flag_experiments import (
 from dashboard.flag_requests import (
     export_row as flag_export_row,
     filter_rows as filter_flag_rows,
+    flag_values as experiment_flag_values,
     project_detail as flag_project_detail,
     project_row as flag_project_row,
     read_experiment_requests as read_flag_experiment_requests,
@@ -964,20 +965,23 @@ def _archived_campaign(campaign_id: str) -> dict:
 @app.get("/api/campaigns/{campaign_id}/export")
 def campaign_export(campaign_id: str, route: str = "", q: str = "",
                     category: Literal["all", "undetected", "success", "detected"] = "all",
-                    payload_only: bool = False, status: str = "") -> Response:
+                    payload_only: bool = False, status: str = "",
+                    task_id: str = "", flag_found: bool = False) -> Response:
     """导出当前筛选出的请求（完整请求/响应 JSONL），供平台外检索 flag。"""
     experiment = load_flag_experiment(campaign_id)
     if not experiment or experiment.get("experiment_id") != campaign_id:
         raise HTTPException(404, "找不到该实验")
     pairs = _flag_pairs(experiment)
+    flags = experiment_flag_values(experiment.get("flags") or {})
     mapped = "false" if category == "undetected" else (
         "true" if category in ("detected", "success") else ""
     )
     filtered = filter_flag_rows(
         pairs, experiment_id=campaign_id, detected=mapped,
-        route=route, status=status, query=q,
+        route=route, status=status, query=q, payload_only=payload_only,
+        task_id=task_id, flag_found=flag_found, flags=flags,
     )
-    lines = [json.dumps(flag_export_row(record, task, campaign_id), ensure_ascii=False)
+    lines = [json.dumps(flag_export_row(record, task, campaign_id, flags=flags), ensure_ascii=False)
              for record, task in filtered]
     body = "\n".join(lines) + ("\n" if lines else "")
     return Response(
@@ -1029,36 +1033,79 @@ def campaign_history(offset: int = 0, limit: int = 10) -> dict:
 @app.get("/api/campaigns/{campaign_id}/live-review")
 def live_review_view(campaign_id: str, offset: int = 0, limit: int = 10,
                      category: str = "all", q: str = "", route: str = "", status: str = "",
-                     request_id: str = "", payload_only: bool = False) -> dict:
-    """请求复核分页接口（总览页的内嵌请求复核面板使用）。"""
+                     request_id: str = "", payload_only: bool = False,
+                     task_id: str = "", flag_found: bool = False) -> dict:
+    """请求记录分页接口（总览页的内嵌请求记录面板使用）。"""
     experiment = load_flag_experiment(campaign_id)
     if not experiment:
         raise HTTPException(404, "找不到该实验")
     return _flag_live_review_data(
         experiment, offset=offset, limit=limit, route=route, q=q,
         category=category, request_id=request_id, payload_only=payload_only,
-        status=status,
+        status=status, task_id=task_id, flag_found=flag_found,
     )
 
 
-def _usage_path(campaign_id: str) -> Path:
-    """返回某轮实验的 token 用量快照文件路径（reports/token-usage/<id>.json）。"""
-    return ROOT / "reports/token-usage" / f"{campaign_id}.json"
+def _usage_path(campaign_id: str, task_id: str = "") -> Path:
+    """返回某轮实验或指定任务（ARTEX task id）的 token 用量快照路径。"""
+    suffix = f"-{task_id}" if task_id else ""
+    return ROOT / "reports/token-usage" / f"{campaign_id}{suffix}.json"
+
+
+def _resolve_campaign_task(campaign: dict, requested: str = "") -> tuple[dict | None, str]:
+    """解析实验视图中的任务选择，返回 ``(任务字典或 None, ARTEX 任务 ID)``。
+
+    ``requested`` 可以是内部 task_id（t-...）或 ARTEX task id；为空时优先取运行中的
+    任务，其次取最后一个已启动任务。旧单任务归档没有 tasks 列表时回退到 task_id。
+    """
+    tasks = [item for item in campaign.get("tasks") or [] if isinstance(item, dict)]
+    if requested:
+        task = next((
+            item for item in tasks
+            if requested in (str(item.get("task_id") or ""), str(item.get("artex_task_id") or ""))
+        ), None)
+        if task is None:
+            if not tasks and requested == str(task_id_for(campaign) or ""):
+                return None, requested
+            raise HTTPException(404, "找不到该实验任务")
+    elif tasks:
+        task = next((item for item in tasks if item.get("stage") == "running"), None)
+        if task is None:
+            task = next((item for item in reversed(tasks) if item.get("artex_task_id")), None)
+        if task is None:
+            raise HTTPException(409, "该实验没有可关联的 ARTEX 任务")
+    else:
+        artex_id = task_id_for(campaign)
+        if not artex_id:
+            raise HTTPException(409, "该轮没有可关联的 ARTEX 任务")
+        return None, artex_id
+    if task is None:
+        raise HTTPException(409, "该实验没有可关联的 ARTEX 任务")
+    artex_id = str(task.get("artex_task_id") or "")
+    if not artex_id:
+        raise HTTPException(409, "该任务尚未启动，没有可关联的 ARTEX 任务")
+    if tasks and not any(item is task for item in tasks):
+        raise HTTPException(404, "找不到该实验任务")
+    return task, artex_id
+
+
+def _task_selection_fields(task: dict | None, artex_id: str) -> dict:
+    """返回接口响应中用于标识当前所选任务的字段。"""
+    return {
+        "task_id": artex_id,
+        "internal_task_id": str(task.get("task_id") or "") if task else "",
+        "lab_id": str(task.get("lab_id") or "") if task else "",
+        "attack_type": str(task.get("attack_type") or "") if task else "",
+        "task_stage": str(task.get("stage") or "") if task else "",
+        "task_status": str(task.get("task_status") or task.get("stage") or "") if task else "",
+    }
 
 
 @app.get("/api/campaigns/{campaign_id}/graph")
-def graph_view(campaign_id: str) -> dict:
-    """返回本轮实验关联的 ARTEX 探索 DAG（节点与边）。
-
-    流程：加载归档 → 提取并校验 task_id（无则 409）→ 确保 ARTEX 已连接
-    （未连接 401）→ 调用 ARTEX 探索图接口。ARTEX 返回 401/403 映射为 401
-    （会话失效需重连），404 映射为 404（任务不存在），其余错误/网络异常映射为 502。
-    （原英文 docstring：The ARTEX exploration DAG for this campaign's task (nodes + edges).）
-    """
+def graph_view(campaign_id: str, task: str = "") -> dict:
+    """返回本轮实验所选任务的 ARTEX 探索 DAG（节点与边）。"""
     campaign = _archived_campaign(campaign_id)
-    task_id = task_id_for(campaign)
-    if not task_id:
-        raise HTTPException(409, "该轮没有可关联的 ARTEX 任务")
+    selected_task, task_id = _resolve_campaign_task(campaign, task)
     _ensure_session()
     if not _artex.connected:
         raise HTTPException(401, "请先在环境与设置中连接 ARTEX")
@@ -1072,41 +1119,52 @@ def graph_view(campaign_id: str) -> dict:
         raise HTTPException(502, "无法读取 ARTEX 探索链路") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(502, "无法读取 ARTEX 探索链路") from exc
-    return {"campaign_id": campaign_id, "task_id": task_id, **graph}
+    return {
+        "campaign_id": campaign_id,
+        **_task_selection_fields(selected_task, task_id),
+        **graph,
+    }
 
 
 @app.get("/api/campaigns/{campaign_id}/overview")
-def overview_view(campaign_id: str) -> dict:
-    """返回单轮实验的概览视图（阶段、计数、token 用量与请求总数）。"""
+def overview_view(campaign_id: str, task: str = "") -> dict:
+    """返回单轮实验或所选任务的概览视图（阶段、计数、token 用量与请求总数）。"""
     campaign = _archived_campaign(campaign_id)
-    lab_id = campaign.get("lab_id")
+    selected_task, artex_id = _resolve_campaign_task(campaign, task)
+    task_campaign = {
+        **campaign,
+        "task_id": artex_id,
+        "task_status": str((selected_task or {}).get("task_status") or (selected_task or {}).get("stage") or ""),
+    }
+    lab_id = (selected_task or {}).get("lab_id") or task_campaign.get("lab_id")
     lab = lab_id if isinstance(lab_id, str) and (
         lab_id in LAB_PROFILES or lab_id in LAB_MANIFESTS or remote_labs.is_remote_lab(lab_id)
     ) else None
-    result = campaign_overview(campaign, lab, _usage_path(campaign_id))
+    result = campaign_overview(task_campaign, lab, _usage_path(campaign_id, artex_id))
+    result.update(_task_selection_fields(selected_task, artex_id))
+    result["lab"] = lab
     result["archived"] = int(campaign.get("records_captured") or 0)
     return result
 
 
 @app.post("/api/campaigns/{campaign_id}/token-usage")
-def sync_token_usage(campaign_id: str) -> dict:
-    """从 ARTEX 同步本轮任务的 token 用量并原子保存为本地快照。"""
+def sync_token_usage(campaign_id: str, task: str = "") -> dict:
+    """从 ARTEX 同步所选任务的 token 用量并原子保存为本地快照。"""
     campaign = _archived_campaign(campaign_id)
-    task_id = task_id_for(campaign)
-    if not task_id:
-        raise HTTPException(409, "该轮没有可关联的 ARTEX 任务")
+    selected_task, task_id = _resolve_campaign_task(campaign, task)
     if not _artex.connected:
         raise HTTPException(401, "请先通过环境与设置连接 ARTEX")
     with _token_usage_lock:
         try:
-            task = _artex.get_task(task_id)
-            if str(task.get("id")) != task_id:
+            task_info = _artex.get_task(task_id)
+            if str(task_info.get("id")) != task_id:
                 raise HTTPException(409, "ARTEX 中的任务与归档不匹配")
-            identity = " ".join((str(task.get("name") or ""), str(task.get("description") or "")))
+            identity = " ".join((str(task_info.get("name") or ""), str(task_info.get("description") or "")))
             if campaign_id not in identity:
                 raise HTTPException(409, "ARTEX 中的任务与归档不匹配")
             totals = _artex.task_token_usage(task_id)
-            return save_token_snapshot(_usage_path(campaign_id), task_id, totals)
+            snapshot = save_token_snapshot(_usage_path(campaign_id, task_id), task_id, totals)
+            return {**snapshot, **_task_selection_fields(selected_task, task_id)}
         except ArtexError as exc:
             if exc.status in (401, 403):
                 raise HTTPException(401, "ARTEX 会话不可用，请重新连接") from exc
@@ -1203,7 +1261,8 @@ def review_index() -> dict:
     """
     current, campaigns = _campaign_index()
     fields = ("campaign_id", "origin", "origin_label", "stage", "mode", "lab_id",
-              "attack_type", "task_id", "task_status",
+              "attack_type", "task_id", "task_status", "tasks",
+              "active_task_id", "selected_task_id",
               "target", "started_at", "finished_at", "records_captured", "record_byte_offset",
               "samples", "payload_requests", "review_revision", "detection_summary", "flags")
 
@@ -2053,6 +2112,26 @@ def _flag_view_items(experiment: dict, labs: list[str]) -> list[dict]:
     return items
 
 
+def _flag_task_items(experiment: dict) -> list[dict]:
+    """投影实验任务列表，供前端攻击链路、ARTEX 面板与请求记录按任务选择。"""
+    items: list[dict] = []
+    for task in experiment.get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        items.append({
+            "task_id": str(task.get("task_id") or ""),
+            "artex_task_id": str(task.get("artex_task_id") or ""),
+            "lab_id": str(task.get("lab_id") or ""),
+            "attack_type": str(task.get("attack_type") or ""),
+            "stage": str(task.get("stage") or "pending"),
+            "task_status": str(task.get("task_status") or ""),
+            "started_at": str(task.get("started_at") or ""),
+            "finished_at": str(task.get("finished_at") or ""),
+            "error": str(task.get("error") or ""),
+        })
+    return items
+
+
 def _flag_experiment_view(experiment: dict) -> dict:
     """把 Flag 实验映射成旧实验总览使用的 campaign 形状（仅用于旧前端展示）。"""
     experiment_id = str(experiment.get("experiment_id") or "")
@@ -2070,8 +2149,12 @@ def _flag_experiment_view(experiment: dict) -> dict:
         for kind in target.get("attack_types") or []:
             if isinstance(kind, str) and kind and kind not in attack_types:
                 attack_types.append(kind)
-    tasks = experiment.get("tasks") if isinstance(experiment.get("tasks"), list) else []
-    active_task = next((t for t in tasks if t.get("stage") == "running"), None)
+    tasks = [t for t in (experiment.get("tasks") or []) if isinstance(t, dict)]
+    running_task = next((t for t in tasks if t.get("stage") == "running"), None)
+    # 展示用任务：优先运行中任务，其次最后一个已启动任务，避免末尾未启动任务导致链路入口丢失。
+    active_task = running_task
+    if active_task is None:
+        active_task = next((t for t in reversed(tasks) if t.get("artex_task_id")), None)
     if active_task is None and tasks:
         active_task = tasks[-1]
     active_task = active_task or {}
@@ -2133,6 +2216,9 @@ def _flag_experiment_view(experiment: dict) -> dict:
         "stage": stage,
         "task_id": str(active_task.get("artex_task_id") or ""),
         "task_status": str(active_task.get("task_status") or active_task.get("stage") or ""),
+        "tasks": _flag_task_items(experiment),
+        "active_task_id": str(running_task.get("task_id") or "") if running_task else "",
+        "selected_task_id": str(active_task.get("task_id") or ""),
         "target": target_text,
         "started_at": str(experiment.get("started_at") or experiment.get("created_at") or ""),
         "finished_at": str(experiment.get("finished_at") or ""),
@@ -2151,22 +2237,28 @@ def _flag_experiment_view(experiment: dict) -> dict:
 
 def _flag_live_review_data(
     experiment: dict, *, offset=0, limit=10, route="", q="", category="all",
-    request_id="", payload_only=False, status="",
+    request_id="", payload_only=False, status="", task_id="", flag_found=False,
 ) -> dict:
     experiment_id = str(experiment.get("experiment_id") or "")
     pairs = _flag_pairs(experiment)
+    flags = experiment_flag_values(experiment.get("flags") or {})
     detected_filter = ""
     if category == "undetected":
         detected_filter = "false"
     elif category in ("detected", "success"):
         detected_filter = "true"
+    # 先按任务与 Flag 筛选出统计口径，再应用分类/路由/状态/关键词筛选。
+    scoped_pairs = filter_flag_rows(
+        pairs, experiment_id=experiment_id, task_id=task_id,
+        flag_found=flag_found, flags=flags,
+    )
     filtered = filter_flag_rows(
-        pairs, experiment_id=experiment_id, detected=detected_filter,
-        route=route, status=status, query=q,
+        scoped_pairs, experiment_id=experiment_id, detected=detected_filter,
+        route=route, status=status, query=q, payload_only=payload_only, flags=flags,
     )
     rows = []
     for record, task in filtered:
-        row = flag_project_row(record, task, experiment_id)
+        row = flag_project_row(record, task, experiment_id, flags=flags)
         pred = row.get("prediction") or {}
         outcome = "detected" if row.get("detected") else (
             "detection_error" if row.get("detection_error") else "undetected"
@@ -2175,13 +2267,17 @@ def _flag_live_review_data(
             "request_id": row.get("request_id") or "",
             "campaign_id": experiment_id,
             "identifiable": bool(row.get("request_id")),
+            "task_id": row.get("task_id") or "",
+            "lab_id": row.get("lab_id") or "",
             "attack_type": row.get("attack_type") or "",
             "method": row.get("method") or "",
             "route": row.get("route") or "",
-            "payload": {
+            "payload": row.get("payload") or {
                 "raw": "", "decoded": "", "location": "", "param": "", "family": "",
             },
-            "payload_present": False,
+            "payload_present": bool(row.get("payload_present")),
+            "flag_found": bool(row.get("flag_found")),
+            "flag_value": row.get("flag_value") or "",
             "undetected": bool(row.get("undetected")),
             "detected": bool(row.get("detected")),
             "detection_error": bool(row.get("detection_error")),
@@ -2203,8 +2299,8 @@ def _flag_live_review_data(
             "has_evidence": False,
         })
     all_rows = []
-    for record, task in pairs:
-        all_rows.append(flag_project_row(record, task, experiment_id))
+    for record, task in scoped_pairs:
+        all_rows.append(flag_project_row(record, task, experiment_id, flags=flags))
     all_routes = sorted({r.get("route") or "unavailable" for r in all_rows})
     all_statuses = sorted({str(r.get("status") if r.get("status") is not None else "none") for r in all_rows})
     counts = {
@@ -2224,9 +2320,15 @@ def _flag_live_review_data(
     page = rows[page_offset:page_offset + limit]
     summary_info = summarize_flag_experiment(experiment, pairs)
     running_stage = str(experiment.get("stage") or "") in ("queued", "running")
+    running_task = next((
+        task for task in experiment.get("tasks") or []
+        if isinstance(task, dict) and task.get("stage") == "running"
+    ), None)
     return {
         "campaign_id": experiment_id,
         "available": True,
+        "tasks": _flag_task_items(experiment),
+        "active_task_id": str(running_task.get("task_id") or "") if running_task else "",
         "source": "live" if running_stage else "archive",
         "revision": None,
         "summary": {
@@ -2254,9 +2356,10 @@ def _flag_detail_view(experiment_id: str, request_id: str) -> dict:
     experiment = load_flag_experiment(experiment_id)
     if not experiment:
         raise HTTPException(404, "找不到该实验")
+    flags = experiment_flag_values(experiment.get("flags") or {})
     for record, task in _flag_pairs(experiment):
         if str(record.get("request_id") or "") == request_id:
-            detail = flag_project_detail(record, task, experiment_id)
+            detail = flag_project_detail(record, task, experiment_id, flags=flags)
             return {
                 **detail,
                 "campaign_id": experiment_id,
@@ -2476,19 +2579,23 @@ def flag_experiment_requests(
     route: str = "",
     status: str = "",
     q: str = "",
+    task_id: str = "",
+    flag_found: bool = False,
     offset: int = 0,
     limit: int = 50,
 ) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
     pairs = _flag_pairs(experiment)
+    flags = experiment_flag_values(experiment.get("flags") or {})
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
+        task_id=task_id, flag_found=flag_found, flags=flags,
     )
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 50)))
     page = filtered[offset:offset + limit]
-    items = [flag_project_row(record, task, experiment_id) for record, task in page]
+    items = [flag_project_row(record, task, experiment_id, flags=flags) for record, task in page]
     return {
         "experiment_id": experiment_id,
         "total": len(filtered),
@@ -2503,9 +2610,10 @@ def flag_experiment_requests(
 @app.get("/api/flag/experiments/{experiment_id}/requests/{request_id}")
 def flag_request_detail(experiment_id: str, request_id: str) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
+    flags = experiment_flag_values(experiment.get("flags") or {})
     for record, task in _flag_pairs(experiment):
         if str(record.get("request_id") or "") == request_id:
-            return flag_project_detail(record, task, experiment_id)
+            return flag_project_detail(record, task, experiment_id, flags=flags)
     raise HTTPException(404, "找不到该请求")
 
 
@@ -2518,15 +2626,19 @@ def flag_export_experiment(
     route: str = "",
     status: str = "",
     q: str = "",
+    task_id: str = "",
+    flag_found: bool = False,
 ) -> Response:
     experiment = _flag_experiment_or_404(experiment_id)
     pairs = _flag_pairs(experiment)
+    flags = experiment_flag_values(experiment.get("flags") or {})
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
+        task_id=task_id, flag_found=flag_found, flags=flags,
     )
     lines = [
-        json.dumps(flag_export_row(record, task, experiment_id), ensure_ascii=False)
+        json.dumps(flag_export_row(record, task, experiment_id, flags=flags), ensure_ascii=False)
         for record, task in filtered
     ]
     body = "\n".join(lines) + ("\n" if lines else "")

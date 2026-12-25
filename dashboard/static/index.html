@@ -110,7 +110,10 @@
             <section class="overview-token token-section" aria-label="Token 用量">
               <div class="token-heading">
                 <div><h3>Token 用量</h3><p id="overviewTokenStatus" class="muted" role="status">等待实验状态…</p></div>
-                <button type="button" id="syncTokenUsage" disabled>同步用量</button>
+                <div class="token-controls">
+                  <select id="overviewTokenTask" class="overview-task-select" aria-label="选择任务查看 Token 用量" disabled></select>
+                  <button type="button" id="syncTokenUsage" disabled>同步用量</button>
+                </div>
               </div>
               <!-- 汇总数字容器，默认 hidden，待数据就绪后由脚本填充。 -->
               <dl class="token-stats" id="overviewTokenStats" hidden></dl>
@@ -131,6 +134,7 @@
         <section class="panel artex-panel" aria-label="ARTEX 运行面板">
           <div class="panel-h">
             <div class="panel-title"><h3>ARTEX 运行面板</h3><span id="overviewArtexTag" class="tag">读取中</span></div>
+            <select id="overviewArtexTask" class="overview-task-select" aria-label="选择任务查看 ARTEX 运行面板" disabled></select>
           </div>
           <div class="panel-b">
             <!-- 三个统计瓦片由脚本通过 metricTile 等辅助函数生成。 -->
@@ -148,6 +152,7 @@
             <h2>ARTEX 攻击链路</h2>
             <span class="tag" id="overviewGraphTag"></span>
           </div>
+          <select id="overviewGraphTask" class="overview-task-select" aria-label="选择任务查看攻击链路" disabled></select>
           <!-- 图谱工具栏：默认隐藏，存在可绘制图谱时由 overview 视图显示；缩放按钮事件在 exploration 相关逻辑中绑定。 -->
           <div class="graph-tools" id="overviewGraphTools" role="group" aria-label="图谱缩放" hidden>
             <button type="button" id="overviewGraphZoomOut" aria-label="缩小图谱">−</button>
@@ -298,10 +303,10 @@
     <!-- 请求复核面板模板：使用 template 延迟解析，总览页首次渲染时克隆到 #traceArchive，避免重复维护两套 DOM。 -->
     <template id="archiveTemplate">
       <!-- 请求列表面板：左侧为筛选与分页表格，右侧为 #reviewDetail 详情栏（宽屏时 pinned 粘性定位）。 -->
-      <section class="panel requests-panel" id="archivePanel" aria-label="请求复核">
+      <section class="panel requests-panel" id="archivePanel" aria-label="请求记录">
         <div class="panel-h">
           <div class="panel-title">
-            <h3>请求复核</h3>
+            <h3>请求记录</h3>
             <span class="tag origin-tag" id="reviewOriginTag" hidden></span>
             <span class="tag" id="sampleTag"></span>
             <span class="requests-live-status" id="sampleLiveStatus" role="status"></span>
@@ -315,9 +320,11 @@
         <div class="sample-toolbar">
           <div class="sample-filters" id="sampleFilters" role="group" aria-label="按复核状态筛选"></div>
           <div class="search-tools">
-            <!-- 路由与状态码下拉选项由脚本按当前实验数据填充。 -->
+            <!-- 任务、路由与状态码下拉选项由脚本按当前实验数据填充。 -->
+            <select id="sampleTask" aria-label="按任务筛选"><option value="">全部任务</option></select>
             <select id="traceRoute" aria-label="按归档路由筛选"><option value="">全部路由</option></select>
             <select id="traceStatus" aria-label="按响应状态码筛选"><option value="">全部状态码</option></select>
+            <label class="payload-toggle"><input id="sampleFlagOnly" type="checkbox"> 仅看拿到 Flag</label>
             <label class="payload-toggle"><input id="samplePayloadOnly" type="checkbox" checked> 仅含 Payload</label>
             <input id="sampleQuery" type="search" name="sampleQuery" autocomplete="off" spellcheck="false" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload…">
           </div>

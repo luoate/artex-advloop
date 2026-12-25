@@ -65,6 +65,14 @@ let offset = 0;
 let limit = 10;
 /** 是否仅展示包含有效 Payload 的请求，默认开启。 */
 let payloadOnly = true;
+/** 任务筛选值（内部 task_id）；空字符串表示“全部任务”。 */
+let taskFilter = "";
+/** 用户是否手动改过任务筛选；未手动改时运行中优先跟随当前任务，结束后回到全部。 */
+let taskFilterTouched = false;
+/** 上一次挂载时实验是否处于活跃阶段，用于检测“刚结束”并重置为全部任务。 */
+let wasLive = false;
+/** 是否仅展示响应中拿到注入 flag 的请求。 */
+let flagOnly = false;
 /** 当前在详情区选中的 request_id；切换分页或筛选时会被清空。 */
 let selection = "";
 /** 最近一次 /review 接口返回的完整结果对象；为 null 表示尚未加载或加载失败。 */
@@ -123,6 +131,50 @@ function serverOutcome(row) {
     return row.detected ? "detected" : "undetected";
   }
   return row.server_outcome;
+}
+
+const TASK_STAGE_LABELS = {
+  pending: "待运行", running: "运行中", done: "已完成",
+  timeout: "超时", failed: "失败", stopped: "已停止",
+};
+
+/** 把攻击类型 ID 转为显示名称（状态里没有元数据时回退原 ID）。 */
+function attackTypeName(kind) {
+  const list = getState()?.attack_types;
+  if (Array.isArray(list)) {
+    const found = list.find(item => item.id === kind);
+    if (found?.display_name) return found.display_name;
+  }
+  return kind || "未知类型";
+}
+
+/** 生成请求记录任务下拉选项文案。 */
+function taskOptionTitle(task, index) {
+  const stage = TASK_STAGE_LABELS[task.stage] || task.stage || "待运行";
+  const artex = task.artex_task_id ? " #" + task.artex_task_id : "";
+  return `任务 ${index + 1} · ${task.lab_id || "未知靶场"} · ${attackTypeName(task.attack_type)}${artex} · ${stage}`;
+}
+
+/** 根据实验阶段与当前任务同步任务筛选默认值。 */
+function syncTaskFilterDefault(campaign) {
+  const tasks = Array.isArray(campaign?.tasks) ? campaign.tasks : [];
+  const live = LIVE_STAGES.has(campaign?.stage);
+  const activeId = campaign?.active_task_id || "";
+  if (!live && wasLive) {
+    // 实验刚结束：按要求默认回到展示全部请求。
+    taskFilter = "";
+    taskFilterTouched = false;
+  } else if (live) {
+    // 运行中且用户未手动选择时，跟随当前运行任务。
+    if (!taskFilterTouched) taskFilter = activeId || "";
+    else if (taskFilter && tasks.length && !tasks.some(t => t.task_id === taskFilter)) {
+      taskFilter = activeId || "";
+    }
+  } else {
+    if (!taskFilterTouched) taskFilter = "";
+    if (taskFilter && tasks.length && !tasks.some(t => t.task_id === taskFilter)) taskFilter = "";
+  }
+  wasLive = live;
 }
 
 /**
@@ -280,7 +332,7 @@ function renderLightboxPayload() {
   }
   box.hidden = false;
   const meta = [
-    payload.param ? "参数 " + payload.param : "",
+    (payload.param || payload.parameter) ? "参数 " + (payload.param || payload.parameter) : "",
     payload.location || "",
     payload.family ? "家族 " + payload.family : "",
   ].filter(Boolean);
@@ -475,9 +527,14 @@ function renderDetail(row) {
     return step;
   }));
   // 详情元信息列表：按相同顺序生成 <dt>/<dd> 对。
+  const tasks = Array.isArray(result?.tasks) ? result.tasks : [];
+  const taskIndex = tasks.findIndex(task => task.task_id === row.task_id);
+  const taskText = taskIndex >= 0 ? taskOptionTitle(tasks[taskIndex], taskIndex) : (row.task_id || "未记录");
   const detailRows = [
     ...pair("所属轮次", campaignId),
+    ...(row.task_id ? pair("所属任务", taskText) : []),
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
+    ...(row.flag_found ? pair("响应中的 Flag", row.flag_value || "已拿到") : []),
     ...pair("检测分数", score),
     ...(typeScores ? pair("类型分数", typeScores) : []),
     ...pair("上游状态", row.status ? "HTTP " + row.status : row.gateway_action === "blocked" ? "未到达" : "未记录"),
@@ -489,10 +546,11 @@ function renderDetail(row) {
     payloadValue.append(el("code", rawPayload, "payload-value"));
     detailRows.push(el("dt", "实际 Payload"), payloadValue);
     // 位置/参数名/攻击家族任一存在时追加“Payload 位置”一行，缺失的片段自动过滤。
-    if (row.payload?.parameter || row.payload?.family || row.payload?.location) {
+    const payloadParam = row.payload?.param || row.payload?.parameter || "";
+    if (payloadParam || row.payload?.family || row.payload?.location) {
       detailRows.push(...pair("Payload 位置", [
         row.payload.location,
-        row.payload.parameter ? "参数 " + row.payload.parameter : "",
+        payloadParam ? "参数 " + payloadParam : "",
         row.payload.family ? "家族 " + row.payload.family : "",
       ].filter(Boolean).join(" · ")));
     }
@@ -549,6 +607,14 @@ function renderPage() {
   }
   text("sampleLiveStatus", liveStatusText);
   $("sampleLiveStatus").classList.toggle("is-live", liveSource);
+  // 任务下拉：优先使用接口返回的 tasks（已含任务状态），旧响应回退到 store 中的实验。
+  const taskItems = Array.isArray(result.tasks) ? result.tasks
+    : (Array.isArray(findCampaign(getState(), campaignId)?.tasks) ? findCampaign(getState(), campaignId).tasks : []);
+  selectOptions($("sampleTask"), [{ id: "", title: "全部任务" },
+    ...taskItems.map((task, index) => ({ id: task.task_id, title: taskOptionTitle(task, index) }))]);
+  $("sampleTask").disabled = taskItems.length === 0;
+  if (taskItems.length && taskFilter && !taskItems.some(task => task.task_id === taskFilter)) taskFilter = "";
+  $("sampleTask").value = taskFilter;
   selectOptions($("traceRoute"), [{ id: "", title: "全部路由" },
     ...routes.map(id => ({ id, title: id === "unavailable" ? "路由未记录" : id }))]);
   $("traceRoute").value = route;
@@ -569,14 +635,15 @@ function renderPage() {
   }));
   // 标签显示“当前筛选命中数 / 轮次总样本数”，并标注当前是否仅统计含 Payload 的请求。
   badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) +
-    (payloadOnly ? " 条，含 Payload" : " 条"));
+    (payloadOnly ? " 条，含 Payload" : " 条") + (flagOnly ? " · 已命中 Flag" : ""));
   $("archiveStatus").hidden = items.length > 0;
   $("sampleHint").classList.remove("loading-message");
   $("archiveRetry").hidden = true;
   $("archiveContent").hidden = !items.length;
   if (!items.length) {
     // 区分“筛选无结果”“轮次内本就没有含 Payload 请求”“轮次归档为空”三种空态文案。
-    text("sampleHint", (result.scope_total ?? 0) ? "当前筛选没有匹配请求。"
+    text("sampleHint", (result.scope_total ?? 0)
+      ? (flagOnly ? "当前筛选没有拿到 Flag 的请求。" : "当前筛选没有匹配请求。")
       : payloadOnly ? "该轮没有带有效 Payload 的请求。" : "该轮没有归档请求。");
     return;
   }
@@ -607,6 +674,11 @@ function renderPage() {
       const payloadNode = el("code", snippet, "record-payload");
       payloadNode.title = rawPayload;
       title.append(payloadNode);
+    }
+    if (row.flag_found) {
+      const flagTag = el("span", "含 Flag", "tag ok record-flag");
+      flagTag.title = row.flag_value || "";
+      title.append(flagTag);
     }
     const server = serverOutcome(row);
     const serverLabel = resultLabels[server] || "待核验";
@@ -666,7 +738,10 @@ async function load({ silent = false } = {}) {
   if (!silent) showMessage("正在读取请求记录…");
   // 筛选与分页参数统一通过 URLSearchParams 编码，避免关键字中的特殊字符破坏查询串。
   const params = new URLSearchParams({
-    category, q: query, route, status, offset, limit, payload_only: payloadOnly ? "1" : "0",
+    category, q: query, route, status, offset, limit,
+    payload_only: payloadOnly ? "1" : "0",
+    task_id: taskFilter,
+    flag_found: flagOnly ? "1" : "0",
   });
   // 携带选中的 request_id，让后端把对应行放入结果（即使它不在当前页），便于保持详情选中态。
   if (selection) params.set("request_id", selection);
@@ -734,7 +809,10 @@ async function exportSamples() {
   const restoreButton = buttonBusy(button, "导出中…");
   // 导出参数与列表接口保持一致（但不带分页与 request_id），确保导出的就是当前筛选集合。
   const params = new URLSearchParams({
-    category, q: query, route, status, payload_only: payloadOnly ? "1" : "0",
+    category, q: query, route, status,
+    payload_only: payloadOnly ? "1" : "0",
+    task_id: taskFilter,
+    flag_found: flagOnly ? "1" : "0",
   });
   try {
     const response = await fetch("/api/campaigns/" + encodeURIComponent(campaignId) + "/export?" + params);
@@ -842,6 +920,15 @@ function bind() {
     payloadOnly = $("samplePayloadOnly").checked;
     changePage();
   });
+  $("sampleFlagOnly")?.addEventListener("change", () => {
+    flagOnly = $("sampleFlagOnly").checked;
+    changePage();
+  });
+  $("sampleTask")?.addEventListener("change", () => {
+    taskFilter = $("sampleTask").value;
+    taskFilterTouched = true;
+    changePage();
+  });
   // 错误态下的重试按钮：重新执行 load 并在期间保持忙碌样式。
   $("archiveRetry").addEventListener("click", async () => {
     const restoreButton = buttonBusy($("archiveRetry"), "重新读取中…");
@@ -915,10 +1002,8 @@ export function mountReview(params = null) {
   const state = getState();
   const next = archiveChoice(state);
   const campaign = findCampaign(state, next);
-  // 请求复核标题栏同步标识当前实验来源（临时远程 / 远程 / 本地）。
+  // 请求记录标题栏同步标识当前实验来源（临时远程 / 远程 / 本地）。
   applyOriginTag($("reviewOriginTag"), campaign);
-  // 缓存签名包含轮次 ID、复核版本号、结束时间与阶段：任一项变化都需要重新加载。
-  const key = JSON.stringify([next, campaign?.review_revision, campaign?.finished_at, campaign?.stage]);
   const changedId = next !== campaignId;
   if (changedId) {
     // 切换轮次后所有筛选条件、搜索词、翻页偏移、选中行与下拉框选项都必须复位。
@@ -927,13 +1012,23 @@ export function mountReview(params = null) {
     detailSignature = "";
     category = "all";
     route = status = query = selection = "";
+    taskFilter = "";
+    taskFilterTouched = false;
+    flagOnly = false;
+    wasLive = false;
     offset = 0;
     $("sampleQuery").value = "";
     $("sampleFilters").replaceChildren();
     selectOptions($("traceRoute"), [], "全部路由");
     selectOptions($("traceStatus"), [], "全部状态码");
     if ($("samplePayloadOnly")) $("samplePayloadOnly").checked = payloadOnly;
+    if ($("sampleFlagOnly")) $("sampleFlagOnly").checked = false;
   }
+  syncTaskFilterDefault(campaign);
+  // 缓存签名包含轮次 ID、复核版本号、结束时间、阶段与当前运行任务：任一项变化都需要重新加载。
+  const key = JSON.stringify([
+    next, campaign?.review_revision, campaign?.finished_at, campaign?.stage, campaign?.active_task_id,
+  ]);
   if (params?.requestId) selection = params.requestId;
   // 版本签名变化，或路由要求定位的 requestId 不在当前结果中时，重置缓存并重新拉取。
   if (revision !== key || (params?.requestId && !result?.items.some(r => r.request_id === selection))) {
