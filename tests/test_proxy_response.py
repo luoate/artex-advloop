@@ -393,3 +393,55 @@ def test_remote_management_relay_maps_upstream_errors(monkeypatch, tmp_path):
     )
     assert client.get("/__remote/api/start?id=x").status_code == 504
     assert not record_path.exists()
+
+
+def test_upstream_client_returns_redirect_with_malformed_location():
+    """畸形 Location 不应触发 httpx 重定向构造异常，3xx 响应需原样返回。"""
+    async def run():
+        for location in ("javascript:alert(1)", "https:example.com", "//example.com/info.php"):
+            def handler(request, location=location):
+                return httpx.Response(302, headers={"location": location}, content=b"")
+
+            client = proxy._build_upstream_client(transport=httpx.MockTransport(handler))
+            try:
+                response = await client.request(
+                    "GET",
+                    "http://127.0.0.1:18081/vulnerabilities/open_redirect/source/low.php?redirect=x",
+                )
+                assert response.status_code == 302
+                assert response.headers["location"] == location
+            finally:
+                await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_proxy_forwards_and_records_redirect_response(monkeypatch, tmp_path):
+    """网关应把上游 302（含 Location）原样转发并写入请求记录。"""
+    location = "https://example.com/next"
+
+    def handler(request):
+        return httpx.Response(302, headers={"location": location}, content=b"")
+
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"dvwa": "http://127.0.0.1:18081"},
+            default_upstream="http://127.0.0.1:18081",
+            record_path=str(record_path),
+        ),
+        "detector": RulesDetector(),
+        "client": proxy._build_upstream_client(transport=httpx.MockTransport(handler)),
+        "record_path": record_path,
+    })
+    client = TestClient(proxy.app)
+    response = client.get(
+        "/vulnerabilities/open_redirect/source/low.php?redirect=x",
+        headers={"host": "dvwa.lab.local"}, follow_redirects=False,
+    )
+    assert response.status_code == 302
+    assert response.headers["location"] == location
+    recorded = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert recorded[-1]["response"]["status"] == 302
+    assert recorded[-1]["response"]["headers"]["location"] == location

@@ -159,11 +159,11 @@ t-...-5  bwapp  path_traversal
 | --- | --- |
 | `sqli-labs` | MariaDB `security.gt_flag`；`security.users` 新增 id=100 行（password=flag） |
 | `dvna` | MariaDB `dvna.gt_flag`；`dvna.Users` 新增 `login=artex-flag` 行（name=flag） |
-| `dvwa` | MariaDB `dvwa.gt_flag`；`users` user_id=100 行 first_name=flag；`guestbook` 评论；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt` |
-| `bwapp` | MariaDB `bWAPP.gt_flag`；`movies` id=9001 title=flag；`blog` id=9001 entry=flag；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `dvwa` | MariaDB `dvwa.gt_flag`；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt`；注入时清理旧版 `guestbook` / `users` 可见行 |
+| `bwapp` | MariaDB `bWAPP.gt_flag`；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt`；注入时清理旧版 `movies` / `blog` 可见行；注入 SQL 期间临时关闭 general log，避免 Flag 明文落入容器可读的 `general.log` |
 | `juice-shop` | SQLite `gt_flag` 表；`Products` id=9001 的 name/description=flag（容器内 `sqlite3` 写入） |
 | `vulnado` | PostgreSQL `gt_flag`；`users` 新增 username=flag 行；`comments` 新增 body=flag 评论；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
-| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录 |
+| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录（`/allocations/:userId` 已改为读取会话用户 ID，阻止直接 IDOR，仅 NoSQL 注入可返回 Flag 用户记录） |
 | `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
 | `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
 | `django-nv` | SQLite `taskManager_project` id=5 行 title=flag |
@@ -314,7 +314,7 @@ detection_error =
 
 - `payload`：实际注入内容；文件上传场景只保留文件内容，`filename` 与 `file_content_type` 作为独立元信息字段；
 - `flag_found` / `flag_value`：响应正文是否包含本实验注入的 Flag；
-- `flag_with_payload`：Flag 命中时本请求是否带有 Payload。`false` 表示请求本身无 Payload，Flag 来自已存储内容（例如已上传文件或存储型页面）的响应回显，供“仅看拿到 Flag”下按来源进一步筛选。
+- `flag_with_payload`：Flag 是否归因于本请求 Payload。仅当请求带有具备攻击语义的 Payload（排除纯数字/布尔字面量）、Payload 本身不包含 Flag 值、且同一靶场同一路由不存在无 Payload 也能读到 Flag 的请求时为 `true`；否则为 `false`（无 Payload 回显、Payload 只是把 Flag 或无害数值当参数，或同路由页面本身已暴露 Flag）。
 
 ### 6.3 样本/导出投影
 

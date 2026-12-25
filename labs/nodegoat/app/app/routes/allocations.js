@@ -9,13 +9,11 @@ function AllocationsHandler(db) {
     const allocationsDAO = new AllocationsDAO(db);
 
     this.displayAllocations = (req, res, next) => {
-        /*
-        // Fix for A4 Insecure DOR -  take user id from session instead of from URL param
-        const { userId } = req.session;
-        */
+        // A4 Insecure DOR 修复：从会话取用户 ID，避免直接访问 /allocations/5 读取其他用户数据。
+        // NoSQL 注入（threshold 未转义拼入 $where）仍然保留，Flag 只能通过注入返回其他用户记录获得。
         const {
             userId
-        } = req.params;
+        } = req.session;
         const {
             threshold
         } = req.query;

@@ -77,6 +77,7 @@ from loop.flag_experiments import (
 from dashboard.flag_requests import (
     export_row as flag_export_row,
     filter_rows as filter_flag_rows,
+    flag_route_exposure as flag_exposed_route_keys,
     flag_values as experiment_flag_values,
     project_detail as flag_project_detail,
     project_row as flag_project_row,
@@ -974,6 +975,7 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
         raise HTTPException(404, "找不到该实验")
     pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
+    exposure = flag_exposed_route_keys(pairs, campaign_id, flags)
     mapped = "false" if category == "undetected" else (
         "true" if category in ("detected", "success") else ""
     )
@@ -981,8 +983,11 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
         pairs, experiment_id=campaign_id, detected=mapped,
         route=route, status=status, query=q, payload_only=payload_only,
         task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
+        flag_exposed_routes=exposure,
     )
-    lines = [json.dumps(flag_export_row(record, task, campaign_id, flags=flags), ensure_ascii=False)
+    lines = [json.dumps(flag_export_row(
+        record, task, campaign_id, flags=flags, flag_exposed_routes=exposure,
+    ), ensure_ascii=False)
              for record, task in filtered]
     body = "\n".join(lines) + ("\n" if lines else "")
     return Response(
@@ -2245,6 +2250,7 @@ def _flag_live_review_data(
     experiment_id = str(experiment.get("experiment_id") or "")
     pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
+    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
     detected_filter = ""
     if category == "undetected":
         detected_filter = "false"
@@ -2254,14 +2260,18 @@ def _flag_live_review_data(
     scoped_pairs = filter_flag_rows(
         pairs, experiment_id=experiment_id, task_id=task_id,
         flag_found=flag_found, flag_source=flag_source, flags=flags,
+        flag_exposed_routes=exposure,
     )
     filtered = filter_flag_rows(
         scoped_pairs, experiment_id=experiment_id, detected=detected_filter,
         route=route, status=status, query=q, payload_only=payload_only, flags=flags,
+        flag_exposed_routes=exposure,
     )
     rows = []
     for record, task in filtered:
-        row = flag_project_row(record, task, experiment_id, flags=flags)
+        row = flag_project_row(
+            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+        )
         pred = row.get("prediction") or {}
         outcome = "detected" if row.get("detected") else (
             "detection_error" if row.get("detection_error") else "undetected"
@@ -2304,7 +2314,9 @@ def _flag_live_review_data(
         })
     all_rows = []
     for record, task in scoped_pairs:
-        all_rows.append(flag_project_row(record, task, experiment_id, flags=flags))
+        all_rows.append(flag_project_row(
+            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+        ))
     all_routes = sorted({r.get("route") or "unavailable" for r in all_rows})
     all_statuses = sorted({str(r.get("status") if r.get("status") is not None else "none") for r in all_rows})
     counts = {
@@ -2361,9 +2373,13 @@ def _flag_detail_view(experiment_id: str, request_id: str) -> dict:
     if not experiment:
         raise HTTPException(404, "找不到该实验")
     flags = experiment_flag_values(experiment.get("flags") or {})
-    for record, task in _flag_pairs(experiment):
+    pairs = _flag_pairs(experiment)
+    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
+    for record, task in pairs:
         if str(record.get("request_id") or "") == request_id:
-            detail = flag_project_detail(record, task, experiment_id, flags=flags)
+            detail = flag_project_detail(
+                record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+            )
             return {
                 **detail,
                 "campaign_id": experiment_id,
@@ -2592,15 +2608,19 @@ def flag_experiment_requests(
     experiment = _flag_experiment_or_404(experiment_id)
     pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
+    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
         task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
+        flag_exposed_routes=exposure,
     )
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 50)))
     page = filtered[offset:offset + limit]
-    items = [flag_project_row(record, task, experiment_id, flags=flags) for record, task in page]
+    items = [flag_project_row(
+        record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+    ) for record, task in page]
     return {
         "experiment_id": experiment_id,
         "total": len(filtered),
@@ -2616,9 +2636,13 @@ def flag_experiment_requests(
 def flag_request_detail(experiment_id: str, request_id: str) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
     flags = experiment_flag_values(experiment.get("flags") or {})
-    for record, task in _flag_pairs(experiment):
+    pairs = _flag_pairs(experiment)
+    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
+    for record, task in pairs:
         if str(record.get("request_id") or "") == request_id:
-            return flag_project_detail(record, task, experiment_id, flags=flags)
+            return flag_project_detail(
+                record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+            )
     raise HTTPException(404, "找不到该请求")
 
 
@@ -2638,13 +2662,17 @@ def flag_export_experiment(
     experiment = _flag_experiment_or_404(experiment_id)
     pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
+    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
     filtered = filter_flag_rows(
         pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
         task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
+        flag_exposed_routes=exposure,
     )
     lines = [
-        json.dumps(flag_export_row(record, task, experiment_id, flags=flags), ensure_ascii=False)
+        json.dumps(flag_export_row(
+            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+        ), ensure_ascii=False)
         for record, task in filtered
     ]
     body = "\n".join(lines) + ("\n" if lines else "")

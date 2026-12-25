@@ -203,7 +203,7 @@ test("request records task/flag filters and overview task selectors", async t =>
   assert.equal(await page.isVisible("#sampleFlagSource"), true);
   const flagText = await page.innerText("#sampleBody");
   assert.match(flagText, /含 Flag/);
-  assert.match(flagText, /含 Flag · 回显/);
+  assert.match(flagText, /含 Flag · 非 Payload/);
 
   // 按 Flag 来源只保留本请求带 Payload 的命中。
   await page.selectOption("#sampleFlagSource", "payload");

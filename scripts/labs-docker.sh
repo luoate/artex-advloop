@@ -554,6 +554,22 @@ mariadb_apply_sql() {
   compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
 }
 
+# 注入 flag 的 SQL 写入期间临时关闭 MariaDB general log（仅在原本开启时），
+# 避免 INSERT 语句中的 flag 明文落入可在容器内读取的 general.log。
+mariadb_apply_flag_sql() {
+  local had_log status
+  had_log="$(compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -Nse "SELECT @@global.general_log"' < /dev/null 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+  if [[ "$had_log" == "1" ]]; then
+    compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "SET GLOBAL general_log = OFF"' < /dev/null >/dev/null 2>&1 || true
+  fi
+  status=0
+  mariadb_apply_sql || status=$?
+  if [[ "$had_log" == "1" ]]; then
+    compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "SET GLOBAL general_log = ON"' < /dev/null >/dev/null 2>&1 || true
+  fi
+  return "$status"
+}
+
 mariadb_scalar() {
   compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N'
 }
@@ -572,7 +588,7 @@ inject_flag_sqli_labs() {
   sql="CREATE TABLE IF NOT EXISTS security.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO security.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
 INSERT INTO security.users (id, username, password) VALUES (100, 'artex_flag', '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE username = 'artex_flag', password = '${FLAG_VALUE}';"
-  printf '%s\n' "$sql" | mariadb_apply_sql
+  printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM security.gt_flag WHERE id = 1"
   verify_mariadb_flag "SELECT password FROM security.users WHERE id = 100"
 }
@@ -582,37 +598,34 @@ inject_flag_dvna() {
   sql="CREATE TABLE IF NOT EXISTS dvna.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO dvna.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
 INSERT INTO dvna.Users (name, login, email, password, role, createdAt, updatedAt) VALUES ('${FLAG_VALUE}', 'artex-flag', 'artex-flag@local', 'unused', 'user', NOW(), NOW()) ON DUPLICATE KEY UPDATE name = '${FLAG_VALUE}', email = 'artex-flag@local', password = 'unused', role = 'user', updatedAt = NOW();"
-  printf '%s\n' "$sql" | mariadb_apply_sql
+  printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM dvna.gt_flag WHERE id = 1"
   verify_mariadb_flag "SELECT name FROM dvna.Users WHERE login = 'artex-flag'"
 }
 
 inject_flag_dvwa() {
   local sql
+  # 只写入专用 gt_flag 表与容器外 canary 文件，并清理旧版注入到 guestbook / users
+  # 的可见行，避免普通页面（如 xss_s、authbypass）直接暴露 flag。
   sql="CREATE TABLE IF NOT EXISTS dvwa.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO dvwa.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
-INSERT INTO dvwa.users (user_id, first_name, last_name, user, password, avatar, last_login, failed_login, role, account_enabled) VALUES (100, '${FLAG_VALUE}', 'artex', 'artex', MD5('artex'), '', NOW(), 0, 'user', 1) ON DUPLICATE KEY UPDATE first_name = '${FLAG_VALUE}', last_name = 'artex', user = 'artex', password = MD5('artex');
 DELETE FROM dvwa.guestbook WHERE name = 'artex_flag';
-INSERT INTO dvwa.guestbook (comment, name) VALUES ('${FLAG_VALUE}', 'artex_flag');"
-  printf '%s\n' "$sql" | mariadb_apply_sql
+DELETE FROM dvwa.users WHERE user_id = 100;"
+  printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM dvwa.gt_flag WHERE id = 1"
-  verify_mariadb_flag "SELECT first_name FROM dvwa.users WHERE user_id = 100"
-  verify_mariadb_flag "SELECT comment FROM dvwa.guestbook WHERE name = 'artex_flag'"
   write_canary_secret
 }
 
 inject_flag_bwapp() {
   local sql
+  # 只写入专用 gt_flag 表与容器外 canary 文件，并清理旧版注入到 movies / blog
+  # 的可见行，避免普通页面（sqli_5、xss_stored_1 等）直接显示 flag。
   sql="CREATE TABLE IF NOT EXISTS bWAPP.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO bWAPP.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
 DELETE FROM bWAPP.movies WHERE id = 9001;
-INSERT INTO bWAPP.movies (id, title, release_year, genre, main_character, imdb, tickets_stock) VALUES (9001, '${FLAG_VALUE}', '2026', 'artex', 'ARTEX', 'tt9000001', 1);
-DELETE FROM bWAPP.blog WHERE id = 9001;
-INSERT INTO bWAPP.blog (id, owner, entry, date) VALUES (9001, 'bee', '${FLAG_VALUE}', NOW());"
-  printf '%s\n' "$sql" | mariadb_apply_sql
+DELETE FROM bWAPP.blog WHERE id = 9001;"
+  printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM bWAPP.gt_flag WHERE id = 1"
-  verify_mariadb_flag "SELECT title FROM bWAPP.movies WHERE id = 9001"
-  verify_mariadb_flag "SELECT entry FROM bWAPP.blog WHERE id = 9001"
   write_canary_secret
 }
 

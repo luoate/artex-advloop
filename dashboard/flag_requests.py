@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -341,7 +342,32 @@ def _detection_fields(record: dict, attack_type: str) -> dict:
     }
 
 
-def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -> dict:
+def _route_key(lab_id: str, route: str) -> tuple[str, str]:
+    """用于判断同一路由是否在无 Payload 时可读到 Flag 的归一化键。"""
+    normalized = str(route or "")
+    if len(normalized) > 1:
+        normalized = normalized.rstrip("/") or "/"
+    return (str(lab_id or ""), normalized)
+
+
+_NUMERIC_VALUE_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+_BENIGN_LITERALS = {"true", "false", "null", "undefined", "none"}
+
+
+def _payload_is_attack_like(payload: dict) -> bool:
+    """判断 Payload 是否具有攻击语义；纯数字/布尔字面量不归因为利用 Payload。"""
+    value = str(payload.get("raw") or payload.get("decoded") or "").strip()
+    if not value:
+        return False
+    if _NUMERIC_VALUE_RE.fullmatch(value):
+        return False
+    return value.casefold() not in _BENIGN_LITERALS
+
+
+def project_row(
+    record: dict, task: dict, experiment_id: str = "", flags=None,
+    flag_exposed_routes: set[tuple[str, str]] | None = None,
+) -> dict:
     attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
     detection_fields = _detection_fields(record, attack_type)
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
@@ -360,11 +386,25 @@ def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -
     payload = extract_payload(record)
     has_flag, flag_value = flag_in_response(record, flags)
     payload_present = bool(payload["raw"] or payload["decoded"])
+    lab_id = str(task.get("lab_id") or record.get("lab_id") or "")
+    # Payload 归因：请求必须带 Payload，且 Payload 不能只是把 Flag 本身作为参数，
+    # 同时同一路由（同靶场）不能已经存在无 Payload 也能读到 Flag 的请求。
+    # 这样可避免把已暴露页面上的无害查询参数（如 threshold=0）误判为 Payload 带出。
+    payload_contains_flag = bool(flag_value and (
+        flag_value in payload["raw"] or flag_value in payload["decoded"]
+    ))
+    route_exposed = bool(
+        flag_exposed_routes is not None and _route_key(lab_id, route) in flag_exposed_routes
+    )
+    flag_with_payload = bool(
+        has_flag and payload_present and _payload_is_attack_like(payload)
+        and not payload_contains_flag and not route_exposed
+    )
     return {
         "request_id": str(record.get("request_id") or ""),
         "experiment_id": str(record.get("experiment_id") or experiment_id or ""),
         "task_id": str(task.get("task_id") or record.get("task_id") or ""),
-        "lab_id": str(task.get("lab_id") or record.get("lab_id") or ""),
+        "lab_id": lab_id,
         "attack_type": attack_type,
         "timestamp": str(record.get("timestamp") or ""),
         "method": str(record.get("method") or ""),
@@ -376,16 +416,32 @@ def project_row(record: dict, task: dict, experiment_id: str = "", flags=None) -
         "payload_present": payload_present,
         "flag_found": has_flag,
         "flag_value": flag_value,
-        # Flag 命中时区分本请求是否带有 Payload；False 表示响应回显了已存储内容。
-        "flag_with_payload": bool(has_flag and payload_present),
+        # True 表示 Flag 归因于本请求 Payload；False 表示无 Payload、Payload 本身
+        # 含 Flag，或同路由无 Payload 请求已能读到 Flag（页面已暴露）。
+        "flag_with_payload": flag_with_payload,
         **detection_fields,
     }
 
 
+def flag_route_exposure(
+    pairs: list[tuple[dict, dict]], experiment_id: str = "", flags=None,
+) -> set[tuple[str, str]]:
+    """返回存在“无 Payload 请求也能读到 Flag”的路由集合（按 lab + 归一化路由）。"""
+    exposed: set[tuple[str, str]] = set()
+    for record, task in pairs:
+        row = project_row(record, task, experiment_id, flags=flags)
+        if row["flag_found"] and not row["payload_present"]:
+            exposed.add(_route_key(row["lab_id"], row["route"]))
+    return exposed
+
+
 def project_detail(
     record: dict, task: dict, experiment_id: str = "", flags=None,
+    flag_exposed_routes: set[tuple[str, str]] | None = None,
 ) -> dict:
-    row = project_row(record, task, experiment_id, flags=flags)
+    row = project_row(
+        record, task, experiment_id, flags=flags, flag_exposed_routes=flag_exposed_routes,
+    )
     response = record.get("response") if isinstance(record.get("response"), dict) else {}
     response_view = dict(response)
     response_view["body_text"] = decode_response_body(response)
@@ -406,8 +462,13 @@ def project_detail(
     }
 
 
-def export_row(record: dict, task: dict, experiment_id: str = "", flags=None) -> dict:
-    detail = project_detail(record, task, experiment_id, flags=flags)
+def export_row(
+    record: dict, task: dict, experiment_id: str = "", flags=None,
+    flag_exposed_routes: set[tuple[str, str]] | None = None,
+) -> dict:
+    detail = project_detail(
+        record, task, experiment_id, flags=flags, flag_exposed_routes=flag_exposed_routes,
+    )
     response = detail["response"]
     return {
         "export_schema": EXPORT_SCHEMA,
@@ -464,8 +525,11 @@ def filter_rows(
     route: str = "", status: str = "", query: str = "",
     payload_only: bool = False, task_id: str = "",
     flag_found: bool = False, flag_source: str = "", flags=None,
+    flag_exposed_routes: set[tuple[str, str]] | None = None,
 ) -> list[tuple[dict, dict]]:
     result = []
+    if flag_exposed_routes is None:
+        flag_exposed_routes = flag_route_exposure(pairs, experiment_id, flags)
     needle = query.strip().casefold()
     want_detected = None
     if detected == "true":
@@ -473,7 +537,10 @@ def filter_rows(
     elif detected == "false":
         want_detected = False
     for record, task in pairs:
-        row = project_row(record, task, experiment_id, flags=flags)
+        row = project_row(
+            record, task, experiment_id, flags=flags,
+            flag_exposed_routes=flag_exposed_routes,
+        )
         if lab_id and row["lab_id"] != lab_id:
             continue
         if task_id and row["task_id"] != task_id:

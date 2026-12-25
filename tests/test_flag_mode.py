@@ -13,7 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.flag_requests import (
-    export_row, extract_payload, filter_rows, project_detail, project_row, summarize,
+    export_row, extract_payload, filter_rows, flag_route_exposure,
+    project_detail, project_row, summarize,
 )
 from gateway import proxy
 from gateway.config import GatewayConfig
@@ -432,10 +433,10 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
     experiment["flags"] = {"dvwa": {"lab_id": "dvwa", "value": "FLAG{deadbeef}", "status": "injected"}}
     flags = server.experiment_flag_values(experiment["flags"])
 
-    def record(request_id, task, body_text, query=None):
+    def record(request_id, task, body_text, query=None, path="/x"):
         return {
             "request_id": request_id, "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
-            "url": "http://gw/x", "path": "/x", "query": query or {}, "headers": {}, "body_b64": "",
+            "url": f"http://gw{path}", "path": path, "query": query or {}, "headers": {}, "body_b64": "",
             "blocked": False, "experiment_id": exp_id, "task_id": task["task_id"],
             "attack_type": task["attack_type"],
             "detection": {"label": "benign"},
@@ -444,9 +445,9 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
         }
 
     r1 = record("r-1", t1, "no flag here", {"id": ["1"]})
-    r2 = record("r-2", t2, "result FLAG{deadbeef}", {"q": ["x"]})
+    r2 = record("r-2", t2, "result FLAG{deadbeef}", {"q": ["x"]}, path="/y")
     r3 = record("r-3", t2, "still no flag", {})
-    r4 = record("r-4", t2, "stored page FLAG{deadbeef}", {})
+    r4 = record("r-4", t2, "stored page FLAG{deadbeef}", {}, path="/stored")
 
     assert project_row(r1, t1, exp_id, flags=flags)["flag_found"] is False
     row2 = project_row(r2, t2, exp_id, flags=flags)
@@ -486,6 +487,46 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
     assert [item["request_id"] for item in stored_review["items"]] == ["r-4"]
     assert stored_review["active_task_id"] == t2["task_id"]
     assert len(stored_review["tasks"]) == 2
+
+
+def test_flag_attribution_ignores_exposed_route_and_flag_in_payload():
+    flags = {"nodegoat": {"value": "FLAG{deadbeef}", "status": "injected"}}
+    task = {"task_id": "t1", "lab_id": "nodegoat", "attack_type": "nosql"}
+
+    def record(request_id, path, query):
+        return {
+            "request_id": request_id, "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+            "url": f"http://gw{path}", "path": path, "query": query, "headers": {},
+            "body_b64": "", "blocked": False,
+            "response": {"status": 200, "headers": {"content-type": "text/html"},
+                         "body_b64": base64.b64encode(b"FLAG{deadbeef}").decode()},
+        }
+
+    clean = record("r-clean", "/allocations/5/", {})
+    idor = record("r-idor", "/allocations/5", {"threshold": ["0"]})
+    injected = record("r-inject", "/allocations/4", {"threshold": ["',this.userId+'"]})
+    echo = record("r-echo", "/fresh", {"flag": ["FLAG{deadbeef}"]})
+    numeric = record("r-numeric", "/allocations/5abc", {"threshold": ["0"]})
+    pairs = [(item, task) for item in (clean, idor, injected, echo, numeric)]
+    exposure = flag_route_exposure(pairs, "e1", flags)
+
+    rows = {
+        record_data["request_id"]: project_row(
+            record_data, task, "e1", flags=flags, flag_exposed_routes=exposure,
+        )
+        for record_data in (clean, idor, injected, echo, numeric)
+    }
+    assert rows["r-clean"]["flag_with_payload"] is False
+    assert rows["r-idor"]["flag_with_payload"] is False
+    assert rows["r-inject"]["flag_with_payload"] is True
+    assert rows["r-echo"]["flag_with_payload"] is False
+    assert rows["r-numeric"]["flag_with_payload"] is False
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id="e1", flags=flags, flag_source="payload",
+    )] == ["r-inject"]
+    assert [r["request_id"] for r, _ in filter_rows(
+        pairs, experiment_id="e1", flags=flags, flag_source="stored",
+    )] == ["r-clean", "r-idor", "r-echo", "r-numeric"]
 
 
 def test_manager_per_task_timeout_continues_to_next_task(tmp_path):

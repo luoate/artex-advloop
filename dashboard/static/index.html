@@ -325,10 +325,10 @@
             <select id="traceRoute" aria-label="按归档路由筛选"><option value="">全部路由</option></select>
             <select id="traceStatus" aria-label="按响应状态码筛选"><option value="">全部状态码</option></select>
             <label class="payload-toggle"><input id="sampleFlagOnly" type="checkbox"> 仅看拿到 Flag</label>
-            <select id="sampleFlagSource" aria-label="按 Flag 来源筛选" title="区分本请求带 Payload 的 Flag 命中与无 Payload 的已存储内容回显" hidden>
+            <select id="sampleFlagSource" aria-label="按 Flag 来源筛选" title="区分 Flag 是否归因于本请求 Payload：同路由无 Payload 已能读到 Flag、Payload 本身含 Flag 或请求无 Payload 时归为非 Payload" hidden>
               <option value="">全部来源</option>
-              <option value="payload">本请求带 Payload</option>
-              <option value="stored">无 Payload 回显</option>
+              <option value="payload">Payload 带出</option>
+              <option value="stored">非 Payload 归因</option>
             </select>
             <label class="payload-toggle"><input id="samplePayloadOnly" type="checkbox" checked> 仅含 Payload</label>
             <input id="sampleQuery" type="search" name="sampleQuery" autocomplete="off" spellcheck="false" aria-label="搜索请求 ID、路由或 Payload" placeholder="搜索请求 ID、路由或 Payload…">

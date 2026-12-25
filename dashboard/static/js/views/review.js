@@ -540,7 +540,8 @@ function renderDetail(row) {
     ...pair("请求路由", [row.method, row.route || "未记录"].filter(Boolean).join(" ")),
     ...(row.flag_found ? pair("响应中的 Flag", row.flag_value || "已拿到") : []),
     ...(row.flag_found ? pair("Flag 来源", row.flag_with_payload
-      ? "本请求带 Payload" : "响应回显（本请求无 Payload，来自已存储内容）") : []),
+      ? "本请求 Payload 带出"
+      : "非 Payload 归因（同路由无 Payload 已能读到、Payload 含 Flag 或请求无 Payload）") : []),
     ...pair("检测分数", score),
     ...(typeScores ? pair("类型分数", typeScores) : []),
     ...pair("上游状态", row.status ? "HTTP " + row.status : row.gateway_action === "blocked" ? "未到达" : "未记录"),
@@ -649,8 +650,8 @@ function renderPage() {
   }));
   // 标签显示“当前筛选命中数 / 轮次总样本数”，并标注当前是否仅统计含 Payload 的请求。
   const flagScopeText = flagOnly
-    ? (flagSource === "payload" ? " · Flag 来自 Payload"
-      : flagSource === "stored" ? " · Flag 为存储回显" : " · 已命中 Flag")
+    ? (flagSource === "payload" ? " · Flag 归因 Payload"
+      : flagSource === "stored" ? " · Flag 非 Payload 归因" : " · 已命中 Flag")
     : "";
   badge("sampleTag", count(matched) + " / " + count(result.scope_total ?? summary.total) +
     (payloadOnly ? " 条，含 Payload" : " 条") + flagScopeText);
@@ -695,11 +696,11 @@ function renderPage() {
     }
     if (row.flag_found) {
       const withPayload = row.flag_with_payload === true;
-      const flagTag = el("span", withPayload ? "含 Flag" : "含 Flag · 回显",
+      const flagTag = el("span", withPayload ? "含 Flag" : "含 Flag · 非 Payload",
         "tag record-flag" + (withPayload ? " ok" : " record-flag-stored"));
       flagTag.title = (withPayload
-        ? "本请求带 Payload，响应命中 Flag"
-        : "本请求无 Payload，响应回显已存储内容中的 Flag") +
+        ? "Flag 归因于本请求 Payload"
+        : "未归因于本请求 Payload（同路由无 Payload 已能读到、Payload 含 Flag 或请求无 Payload）") +
         (row.flag_value ? " · " + row.flag_value : "");
       title.append(flagTag);
     }

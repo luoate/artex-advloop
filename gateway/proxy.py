@@ -101,6 +101,32 @@ class _NoCookieJar(httpx.Cookies):
         return None
 
 
+class _NoRedirectAsyncClient(httpx.AsyncClient):
+    """不解析、不跟随重定向的网关上游客户端。
+
+    httpx 0.29 即使 ``follow_redirects=False`` 也会构造重定向 Request，
+    遇到开放重定向靶场返回的 ``Location: https:example.com``、
+    ``javascript:alert(1)`` 或 ``//example.com`` 时会抛 InvalidURL /
+    RemoteProtocolError，导致网关 500 或 502。这里直接发送单次请求，
+    把上游 3xx 响应（包括任意 Location 头）原样交给代理层记录和转发。
+    """
+
+    async def _send_handling_redirects(self, request, follow_redirects, history):
+        response = await self._send_single_request(request)
+        response.history = list(history)
+        return response
+
+
+def _build_upstream_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    """创建网关上游客户端：禁用自动 Cookie 与重定向解析。"""
+    client = _NoRedirectAsyncClient(
+        timeout=30.0, follow_redirects=False, trust_env=False, transport=transport,
+    )
+    # cookies 的 setter 会把对象重新包装为普通 Cookies，因此直接替换内部实例。
+    client._cookies = _NoCookieJar()
+    return client
+
+
 def _build_detector(config: GatewayConfig) -> tuple[Detector, dict | None, str]:
     """保留旧入口，委托给热加载模块的 build_detector。"""
     return build_detector(config)
@@ -147,10 +173,8 @@ async def _startup() -> None:
     record_file.parent.mkdir(parents=True, exist_ok=True)
     # trust_env=False：靶场上游都在本机，若启用系统 HTTP_PROXY 环境变量，
     # 代理可能拦截发往 127.0.0.1 的请求导致转发失败。
-    # follow_redirects=False：原样把上游重定向响应返回给客户端，不自动跟随。
-    client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False)
-    # cookies 的 setter 会把对象重新包装为普通 Cookies，因此直接替换内部实例。
-    client._cookies = _NoCookieJar()
+    # _NoRedirectAsyncClient：原样返回上游 3xx，且不解析畸形 Location 头。
+    client = _build_upstream_client()
     # 复用追加写句柄，避免每个请求都重新打开/关闭记录文件。
     record_handle = record_file.open("a", encoding="utf-8")
     state.update(
@@ -584,7 +608,7 @@ async def proxy(path: str, request: Request) -> Response:
                 headers=forward_headers,
                 content=body,
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # 上游不可达/超时时返回 502 并落盘错误记录，避免 500 堆栈与无记录可查。
             detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             message = f"上游请求失败: {detail}"
