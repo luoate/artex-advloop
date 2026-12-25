@@ -527,11 +527,13 @@ start_services() {
     if [[ "$LAB_ID" == sqli-labs ]]; then seed_sqli_labs_if_needed; fi
   fi
   # app 与 ingress 需要等待健康检查（最多 180 秒），随后按需刷新需要认证的靶场会话。
-  if [[ "$LAB_ID" == bwapp ]]; then
+  if [[ "$LAB_ID" == bwapp || "$LAB_ID" == dvwa ]]; then
     # 每次启动（含同实验任务间重置）重建 app，清除上一任务/上一轮留下的文件与软链接。
     compose up -d --wait --wait-timeout 180 --no-deps --force-recreate app
     compose up -d --wait --wait-timeout 180 ingress
-    clean_bwapp_task_state
+    if [[ "$LAB_ID" == bwapp ]]; then
+      clean_bwapp_task_state
+    fi
   else
     compose up -d --wait --wait-timeout 180 app ingress
   fi
@@ -722,9 +724,8 @@ db.serialize(() => {
   db.run("CREATE TABLE IF NOT EXISTS gt_flag (id INTEGER PRIMARY KEY, secret TEXT NOT NULL)");
   db.run("INSERT OR REPLACE INTO gt_flag (id, secret) VALUES (1, ?)", [flag]);
   db.run("DELETE FROM Products WHERE id = 9001");
-  db.run("INSERT INTO Products (id, name, description, price, deluxePrice, image, createdAt, updatedAt) VALUES (9001, ?, ?, 1, 1, ?, datetime(\"now\"), datetime(\"now\"))", [flag, flag, "undefined.png"]);
-  db.get("SELECT p.name AS name, g.secret AS secret FROM Products p, gt_flag g WHERE p.id = 9001 AND g.id = 1", (err, row) => {
-    if (err || !row || row.name !== flag || row.secret !== flag) {
+  db.get("SELECT secret FROM gt_flag WHERE id = 1", (err, row) => {
+    if (err || !row || row.secret !== flag) {
       console.error("juice-shop flag verification failed", err || row || "");
       db.close(() => process.exit(1));
       return;

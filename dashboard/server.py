@@ -467,10 +467,11 @@ def _flag_lab_prepare_task(lab_id: str) -> dict:
     """同一实验切换到下一个任务前清理可跨任务复用的本地靶场状态。
 
     bWAPP 的 app 容器与数据库会保留上一任务写入的 webshell、软链接、flag 文件
-    和用户 secret；重新执行启动脚本会强制重建 app 容器并恢复数据库中的默认
-    用户/secret，同时保留本轮 flag 所在的 gt_flag 与 canary。
+    和用户 secret；DVWA 的 app 容器会保留上传文件、.htaccess 与 webshell。
+    重新执行启动脚本会强制重建 app 容器，bWAPP 同时恢复数据库中的默认用户
+    和 secret，同时保留本轮 flag 所在的 gt_flag 与 canary。
     """
-    if lab_id == "bwapp":
+    if lab_id in ("bwapp", "dvwa"):
         return lab_registry.start_for_experiment(lab_id)
     return {"ok": True, "running": True, "lab_id": lab_id}
 

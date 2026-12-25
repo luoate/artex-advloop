@@ -1576,8 +1576,30 @@ def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
     )
     assert "clean_bwapp_task_state" in script
     assert "--no-deps --force-recreate app" in script
+    assert '[[ "$LAB_ID" == bwapp || "$LAB_ID" == dvwa ]]' in script
     assert "DELETE FROM bWAPP.users WHERE login NOT IN ('A.I.M.', 'bee')" in script
     assert 'firstName: flag, lastName: \\"FLAG\\", password: \\"x\\", isAdmin: true' in script
+    assert "DELETE FROM Products WHERE id = 9001" in script
+    assert "INSERT INTO Products" not in script
+
+
+def test_flag_lab_prepare_task_rebuilds_bwapp_and_dvwa(monkeypatch):
+    from dashboard import server
+
+    calls = []
+
+    def fake_start(lab_id):
+        calls.append(lab_id)
+        return {"ok": True, "running": True, "lab_id": lab_id}
+
+    monkeypatch.setattr(server.lab_registry, "start_for_experiment", fake_start)
+    assert server._flag_lab_prepare_task("bwapp")["ok"] is True
+    assert server._flag_lab_prepare_task("dvwa")["ok"] is True
+    assert calls == ["bwapp", "dvwa"]
+    assert server._flag_lab_prepare_task("juice-shop") == {
+        "ok": True, "running": True, "lab_id": "juice-shop",
+    }
+    assert calls == ["bwapp", "dvwa"]
 
 
 def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):
