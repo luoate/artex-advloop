@@ -88,6 +88,7 @@ from dashboard.flag_requests import (
     public_projected_row as flag_public_projected_row,
     read_experiment_requests as read_flag_experiment_requests,
     read_record_at_offset as read_flag_record_at_offset,
+    read_records_at_offsets as read_flag_records_at_offsets,
     route_exposure_from_rows as flag_row_exposure_keys,
     row_search_blob as flag_row_search_blob,
     summarize as summarize_flag_experiment,
@@ -995,22 +996,31 @@ def campaign_export(campaign_id: str, route: str = "", q: str = "",
     experiment = load_flag_experiment(campaign_id)
     if not experiment or experiment.get("experiment_id") != campaign_id:
         raise HTTPException(404, "找不到该实验")
-    pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
-    exposure = flag_exposed_route_keys(pairs, campaign_id, flags)
     mapped = "false" if category == "undetected" else (
         "true" if category in ("detected", "success") else ""
     )
-    filtered = filter_flag_rows(
-        pairs, experiment_id=campaign_id, detected=mapped,
+    index_state = _flag_request_index(experiment)
+    rows = filter_flag_projected_rows(
+        index_state["rows"], detected=mapped,
         route=route, status=status, query=q, payload_only=payload_only,
-        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
-        flag_exposed_routes=exposure,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source,
+        flag_exposed_routes=index_state["exposure"],
     )
-    lines = [json.dumps(flag_export_row(
-        record, task, campaign_id, flags=flags, flag_exposed_routes=exposure,
-    ), ensure_ascii=False)
-             for record, task in filtered]
+    lines = _flag_export_lines_from_index(experiment, rows, index_state, flags)
+    if lines is None:
+        pairs = _flag_pairs(experiment)
+        exposure = flag_exposed_route_keys(pairs, campaign_id, flags)
+        filtered = filter_flag_rows(
+            pairs, experiment_id=campaign_id, detected=mapped,
+            route=route, status=status, query=q, payload_only=payload_only,
+            task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
+            flag_exposed_routes=exposure,
+        )
+        lines = [json.dumps(flag_export_row(
+            record, task, campaign_id, flags=flags, flag_exposed_routes=exposure,
+        ), ensure_ascii=False)
+                 for record, task in filtered]
     body = "\n".join(lines) + ("\n" if lines else "")
     return Response(
         content=body,
@@ -2374,7 +2384,7 @@ def _flag_live_review_data(
         },
         "routes": all_routes,
         "statuses": all_statuses,
-        "scope_total": len(rows),
+        "scope_total": len(scoped_rows),
         "counts": counts,
         "matched": len(rows),
         "offset": page_offset,
@@ -2382,6 +2392,38 @@ def _flag_live_review_data(
         "items": page,
         "detection_summary": summary_info,
     }
+
+
+def _flag_export_lines_from_index(
+    experiment: dict, rows: list[dict], index_state: dict, flags,
+) -> list[str] | None:
+    """用请求索引筛选结果 + 偏移批量读取原始记录生成导出 JSONL；缺偏移时返回 None。"""
+    if not rows:
+        return []
+    experiment_id = str(experiment.get("experiment_id") or "")
+    offsets: list[int] = []
+    for row in rows:
+        offset = index_state["offsets"].get(str(row.get("request_id") or ""))
+        if offset is None:
+            return None
+        offsets.append(int(offset))
+    records = read_flag_records_at_offsets(ROOT / GATEWAY_RECORD, offsets)
+    tasks_by_id = {
+        str(task.get("task_id") or ""): task
+        for task in experiment.get("tasks") or []
+        if isinstance(task, dict)
+    }
+    lines: list[str] = []
+    for row, offset in zip(rows, offsets):
+        record = records.get(offset)
+        task = tasks_by_id.get(str(row.get("task_id") or ""))
+        if record is None or task is None:
+            return None
+        lines.append(json.dumps(flag_export_row(
+            record, task, experiment_id, flags=flags,
+            flag_exposed_routes=index_state["exposure"],
+        ), ensure_ascii=False))
+    return lines
 
 
 def _flag_detail_for_experiment(experiment: dict, request_id: str) -> dict:
@@ -3179,21 +3221,30 @@ def flag_export_experiment(
     flag_source: str = "",
 ) -> Response:
     experiment = _flag_experiment_or_404(experiment_id)
-    pairs = _flag_pairs(experiment)
     flags = experiment_flag_values(experiment.get("flags") or {})
-    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
-    filtered = filter_flag_rows(
-        pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
+    index_state = _flag_request_index(experiment)
+    rows = filter_flag_projected_rows(
+        index_state["rows"], lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
-        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
-        flag_exposed_routes=exposure,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source,
+        flag_exposed_routes=index_state["exposure"],
     )
-    lines = [
-        json.dumps(flag_export_row(
-            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
-        ), ensure_ascii=False)
-        for record, task in filtered
-    ]
+    lines = _flag_export_lines_from_index(experiment, rows, index_state, flags)
+    if lines is None:
+        pairs = _flag_pairs(experiment)
+        exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
+        filtered = filter_flag_rows(
+            pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
+            detected=detected, route=route, status=status, query=q,
+            task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
+            flag_exposed_routes=exposure,
+        )
+        lines = [
+            json.dumps(flag_export_row(
+                record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
+            ), ensure_ascii=False)
+            for record, task in filtered
+        ]
     body = "\n".join(lines) + ("\n" if lines else "")
     suffix = "undetected" if detected == "false" else "requests"
     return Response(

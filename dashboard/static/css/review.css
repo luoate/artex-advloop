@@ -11,14 +11,34 @@
 .export-actions { align-items: flex-end; margin-top: 0; }
 .requests-panel { margin-top: 18px; }
 .requests-panel #archiveStatus { padding: 20px 14px; }
+/* 请求记录工具条：宽屏下分类按钮与全部筛选控件保持同一行，空间不足时允许控件收缩；
+ * 窄屏再由下方断点恢复换行，避免长下拉文案把工具条挤成两行。 */
+.requests-panel .sample-toolbar {
+  flex-wrap: nowrap; align-items: center; gap: 8px 10px; padding: 10px 14px;
+}
+.requests-panel .sample-filters { flex: 0 0 auto; flex-wrap: nowrap; gap: 5px; }
+.requests-panel .sample-filter { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+.requests-panel .search-tools {
+  flex: 1 1 auto; flex-wrap: nowrap; justify-content: flex-end;
+  gap: 6px; min-width: 0; margin-left: auto;
+}
+.requests-panel .search-tools select,
+.requests-panel .search-tools input[type="search"] {
+  min-height: 32px; min-width: 0; padding: 4px 8px; font-size: 12px;
+  flex: 0 1 auto;
+}
+.requests-panel .search-tools select { padding-right: 24px; }
+.requests-panel .search-tools #sampleTask { width: 210px; max-width: 210px; }
+.requests-panel .search-tools #traceRoute { width: 140px; max-width: 140px; }
+.requests-panel .search-tools #traceStatus { width: 112px; max-width: 112px; }
+.requests-panel .search-tools #sampleFlagSource { width: 112px; max-width: 112px; }
+.requests-panel .search-tools input[type="search"] { width: 190px; max-width: 190px; flex: 1 1 190px; }
+.requests-panel .search-tools .payload-toggle { flex: 0 0 auto; gap: 5px; font-size: 12px; }
 /* 面板头部右侧工具组：实时状态文案 + 导出按钮。 */
 .requests-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 /* 实时/归档数据源状态：实时阶段用成功色强调“实时更新中”。 */
 .requests-live-status { color: var(--muted); font-size: 11.5px; }
 .requests-live-status.is-live { color: var(--ok); font-weight: 600; }
-/* 状态码筛选下拉与搜索框宽度固定在 205px 左右，避免工具条抖动。 */
-.search-tools #traceStatus { width: 205px; max-width: 250px; }
-.search-tools input[type="search"] { width: 205px; }
 
 /* ==================== 双栏布局与请求列表 ==================== */
 /* 列表顶部与面板头分隔；容器带 detailed 类时（存在选中记录并显示详情）启用左宽右窄双栏布局。
@@ -180,6 +200,19 @@ body.lightbox-open { overflow: hidden; }
 /* <=1200px：双栏详情模式下压缩单元格左右内边距，给详情栏留空间。 */
 @media (max-width: 1200px) {
   .detailed .review-table :is(th, td) { padding-inline: 9px; }
+}
+/* <=1100px：宽度不足时请求记录工具条恢复换行，筛选控件按可用宽度等分。 */
+@media (max-width: 1100px) {
+  .requests-panel .sample-toolbar { flex-wrap: wrap; }
+  .requests-panel .sample-filters { flex-wrap: wrap; }
+  .requests-panel .search-tools {
+    flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; margin-left: 0;
+  }
+  .requests-panel .search-tools select,
+  .requests-panel .search-tools input[type="search"] {
+    flex: 1 1 130px; width: auto; max-width: none;
+  }
+  .requests-panel .search-tools .payload-toggle { flex: 0 0 auto; }
 }
 /* <=920px：双栏改为纵向 flex，详情栏置顶（order: -1）并取消粘性定位与列表右边框。 */
 @media (max-width: 920px) {

@@ -201,6 +201,9 @@ test("request records task/flag filters and overview task selectors", async t =>
   await page.waitForFunction(() => [...document.querySelectorAll("#sampleBody .record-flag")].length === 2);
   assert.equal(reviewQueries.at(-1).get("flag_found"), "1");
   assert.equal(await page.isVisible("#sampleFlagSource"), true);
+  // 桌面宽度下筛选工具条保持单行，避免分类按钮与筛选控件拆成上下两行。
+  assert.ok(await page.evaluate(() =>
+    document.querySelector("#archivePanel .sample-toolbar").getBoundingClientRect().height <= 64));
   const flagText = await page.innerText("#sampleBody");
   assert.match(flagText, /含 Flag/);
   assert.match(flagText, /含 Flag · 非 Payload/);

@@ -71,6 +71,28 @@ def read_record_at_offset(record_path: str | Path, offset: int) -> dict | None:
     return _loads_line(line)
 
 
+def read_records_at_offsets(record_path: str | Path, offsets) -> dict[int, dict]:
+    """按多个字节偏移读取网关日志记录（用于导出时只读取筛选命中的原始行）。"""
+    path = Path(record_path)
+    wanted = sorted({int(offset) for offset in offsets if offset is not None})
+    records: dict[int, dict] = {}
+    if not wanted or not path.is_file():
+        return records
+    try:
+        with path.open("rb") as handle:
+            for offset in wanted:
+                handle.seek(max(0, offset))
+                line = handle.readline()
+                if not line:
+                    continue
+                row = _loads_line(line)
+                if row is not None:
+                    records[offset] = row
+    except OSError:
+        return {}
+    return records
+
+
 def _record_matches_task(record: dict, experiment_id: str, task: dict) -> bool:
     """只把带有本任务标记的网关记录归入该任务。
 

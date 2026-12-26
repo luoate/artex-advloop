@@ -355,6 +355,7 @@ def test_live_review_projects_payload_and_applies_payload_only(monkeypatch):
     monkeypatch.setattr(server, "_artex_target", lambda lab_id="": f"http://host/{lab_id}")
     review = server._flag_live_review_data(experiment, payload_only=True)
     assert [item["request_id"] for item in review["items"]] == ["r-hit"]
+    assert review["matched"] == 1 and review["scope_total"] == 2
     item = review["items"][0]
     assert item["payload_present"] is True
     assert item["payload"]["raw"] == "1'"
