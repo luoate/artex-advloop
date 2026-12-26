@@ -94,6 +94,32 @@
           "path": "/unrestricted_file_upload.php"
         }
       }
+    },
+    "code_execution": {
+      "security_levels": {
+        "low": {
+          "path": "/php_eval.php"
+        },
+        "medium": {
+          "path": "/php_eval.php"
+        },
+        "high": {
+          "path": "/php_eval.php"
+        }
+      }
+    },
+    "file_inclusion": {
+      "security_levels": {
+        "low": {
+          "path": "/rlfi.php"
+        },
+        "medium": {
+          "path": "/rlfi.php"
+        },
+        "high": {
+          "path": "/rlfi.php"
+        }
+      }
     }
   }
 }

@@ -137,7 +137,9 @@
         "SSRF（xxe-2 外部实体回调）",
         "XXE（xxe-2）",
         "路径穿越（directory_traversal_1）",
-        "文件上传（unrestricted_file_upload）"
+        "文件上传（unrestricted_file_upload）",
+        "PHP 代码注入（php_eval）",
+        "文件包含（rlfi）"
       ],
       "gateway_port": 8084,
       "upstream": "http://127.0.0.1:18084",
@@ -148,7 +150,7 @@
       "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh bwapp reset",
       "setup": "labs-docker.sh bwapp start；自动初始化数据库并刷新 bee/bug 会话",
       "docs": "https://github.com/raesene/bWAPP",
-      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富",
+      "notes": "PHP + MariaDB；sqli_1.php 等 SQLi 场景丰富，含 PHP 代码注入与文件包含",
       "attack_types": [
         "sqli",
         "xss",
@@ -156,7 +158,9 @@
         "ssrf",
         "xxe",
         "path_traversal",
-        "file_upload"
+        "file_upload",
+        "code_execution",
+        "file_inclusion"
       ]
     },
     "django-nv": {

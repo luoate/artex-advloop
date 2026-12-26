@@ -33,6 +33,8 @@ def test_shipped_profiles_declare_runtime_config():
             assert manifest.get("default_security_level") == "low"
     assert manifests["dvwa"]["attack_types"]["sqli"]["security_levels"]["high"]["path"] == "/vulnerabilities/sqli/session-input.php"
     assert "high" in manifests["dvwa"].get("level_notes", {})
+    assert manifests["bwapp"]["attack_types"]["code_execution"]["security_levels"]["low"]["path"] == "/php_eval.php"
+    assert manifests["bwapp"]["attack_types"]["file_inclusion"]["security_levels"]["low"]["path"] == "/rlfi.php"
 
 
 
