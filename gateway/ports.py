@@ -35,6 +35,7 @@ HOST_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8088, "ssti", "ssti=http://127.0.0.1:18090", "http://127.0.0.1:18090"),
     (8089, "webgoat", "webgoat=http://127.0.0.1:18091", "http://127.0.0.1:18091"),
     (8091, "django-nv", "django-nv=http://127.0.0.1:18092", "http://127.0.0.1:18092"),
+    (8093, "vulnerableapp", "vulnerableapp=http://127.0.0.1:18088", "http://127.0.0.1:18088"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://127.0.0.1:18086", "http://127.0.0.1:18086"),
 )
@@ -52,6 +53,7 @@ COMPOSE_GATEWAYS: tuple[tuple[int, str, str, str], ...] = (
     (8088, "ssti", "ssti=http://ssti:8080", "http://ssti:8080"),
     (8089, "webgoat", "webgoat=http://webgoat:8080", "http://webgoat:8080"),
     (8091, "django-nv", "django-nv=http://django-nv:8080", "http://django-nv:8080"),
+    (8093, "vulnerableapp", "vulnerableapp=http://vulnerableapp:8080", "http://vulnerableapp:8080"),
     (REMOTE_GATEWAY_PORT, REMOTE_GATEWAY_LABEL,
      "remote=http://remote:8080", "http://remote:8080"),
 )

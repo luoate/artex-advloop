@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "lab_id": "vulnerableapp",
+  "gateway_port": 8093,
+  "attack_types": {
+    "sqli": {
+      "path": "/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1"
+    },
+    "xss": {
+      "path": "/VulnerableApp/XSSWithHtmlTagInjection/LEVEL_1"
+    },
+    "command_injection": {
+      "path": "/VulnerableApp/CommandInjection/LEVEL_1"
+    },
+    "ssrf": {
+      "path": "/VulnerableApp/SSRFVulnerability/LEVEL_1"
+    },
+    "xxe": {
+      "path": "/VulnerableApp/XXEVulnerability/LEVEL_1"
+    },
+    "path_traversal": {
+      "path": "/VulnerableApp/PathTraversal/LEVEL_1"
+    },
+    "file_upload": {
+      "path": "/VulnerableApp/UnrestrictedFileUpload/LEVEL_1"
+    },
+    "open_redirect": {
+      "path": "/VulnerableApp/Http3xxStatusCodeBasedInjection/LEVEL_1"
+    },
+    "deserialization": {
+      "path": "/VulnerableApp/InsecureDeserialization/LEVEL_1"
+    }
+  }
+}

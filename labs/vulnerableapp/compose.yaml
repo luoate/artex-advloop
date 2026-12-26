@@ -1,0 +1,84 @@
+# ============================================================================
+# OWASP VulnerableApp 靶场 Docker Compose 定义（Compose 项目名 artex-vulnerableapp）
+# ----------------------------------------------------------------------------
+# 拓扑：app（SasanLabs VulnerableApp，Java 17 + Spring Boot + 内嵌 H2）
+#       + ingress（nginx）
+# 入口：宿主 127.0.0.1:18088 -> ingress:8080 -> app:9090
+# 上下文：/VulnerableApp/
+# 漏洞：SQLi、XSS、命令注入、SSRF、XXE、路径穿越、文件上传、开放重定向、
+#       Java 反序列化等多类型靶场。
+# Flag 注入：
+#   - 共享 canary 目录挂载到 /gt-canary 和 /app/resources/gt-canary，
+#     供命令注入、SSRF、XXE 与路径穿越（../../gt-canary/secret.txt）读取；
+#   - SQLi 的 H2 gt_flag 表由 labs-docker.sh 通过 H2 Console 写入并授权。
+# ============================================================================
+services:
+  app:
+    image: artex/vulnerableapp:pilot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      # 同一宿主目录挂到容器内两处：
+      # - /gt-canary：命令注入 / SSRF / XXE 直接读取；
+      # - /app/resources/gt-canary：PathTraversal 通过类路径资源 ../.. 读取。
+      - ./gt/canary:/gt-canary:ro
+      - ./gt/canary:/app/resources/gt-canary:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/VulnerableApp/ >/dev/null"]
+      interval: 1s
+      timeout: 3s
+      retries: 45
+      start_period: 15s
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - lab
+
+  ingress:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18088:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/VulnerableApp/"]
+      interval: 1s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - KILL
+      - SETGID
+      - SETUID
+    networks:
+      lab: {}
+      host-ingress: {}
+      advloop:
+        aliases:
+          - vulnerableapp
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.252.18.0/24
+  host-ingress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.253.18.0/24
+  advloop:
+    external: true
+    name: advloop

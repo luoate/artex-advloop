@@ -15,7 +15,7 @@ Vulnado 补上 **Java + Spring Boot + PostgreSQL**。
 | **Django.nV**（已接入） | Python / Django | **SQLite**（可换 PostgreSQL） | Django ORM raw SQL 注入，命令注入/文件读取等扩展 | `connection.execute_wrapper` 采集每条 SQL | 2 |
 | **OWASP Vulnado**（已接入） | Java / Spring Boot | **PostgreSQL** | PostgreSQL 方言注入，命令注入/SSRF/XXE 扩展 | PostgreSQL `log_statement=all` + `application_name`（已实现） | 2 |
 | **OWASP WebGoat**（已接入） | Java / Spring | **HSQLDB**（内嵌） | 课程式 SQLi 基础/盲注/高级，非 MySQL 方言 | 应用层埋点或 HSQLDB 日志 | 2 |
-| **OWASP VulnerableApp** (SasanLabs) | Java / Spring Boot | **H2**（内嵌） | 多类型 SQL 注入，H2 方言 | 应用层埋点 | 3 |
+| **OWASP VulnerableApp**（已接入） | Java / Spring Boot | **H2**（内嵌） | 多类型 SQL 注入、XSS、命令注入、SSRF、XXE、路径穿越等，H2 方言 | 规则检测 + Flag 注入（H2 表 / canary 文件） | 3 |
 | **OWASP NodeGoat** | JavaScript / Express + MongoDB | **MongoDB** | NoSQL 注入 | MongoDB profiler（`setProfilingLevel(2)`） | 3 |
 
 ### 维度覆盖
@@ -26,8 +26,8 @@ Vulnado 补上 **Java + Spring Boot + PostgreSQL**。
 | SQLite | Juice Shop（已接入）、Django.nV（已接入） |
 | PostgreSQL | Vulnado（已接入）、Juice Shop（可切换） |
 | HSQLDB | WebGoat（已接入） |
-| H2 | VulnerableApp（候选） |
-| MongoDB | NodeGoat（候选，NoSQL 注入） |
+| H2 | VulnerableApp（已接入） |
+| MongoDB | NodeGoat（已接入，NoSQL 注入） |
 
 ### 选型建议
 

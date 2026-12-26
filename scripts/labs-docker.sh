@@ -3,8 +3,8 @@
 # 靶场 Docker Compose 生命周期管理脚本（在 WSL 内运行）
 # ----------------------------------------------------------------------------
 # 用途：
-#   统一构建、启动、停止、重置、查看状态和日志十个 Docker 化靶场：
-#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado、nodegoat、ssti、webgoat、django-nv。
+#   统一构建、启动、停止、重置、查看状态和日志十一个 Docker 化靶场：
+#   sqli-labs、dvna、dvwa、juice-shop、bwapp、vulnado、nodegoat、ssti、webgoat、django-nv、vulnerableapp。
 #   每个靶场位于 labs/<lab-id>/compose.yaml，Compose 项目名固定为 artex-<lab-id>，
 #   宿主端口统一绑定 127.0.0.1，通过 nginx ingress 暴露给检测网关：
 #     sqli-labs -> 18080（路径 /Less-1/?id=1）
@@ -17,6 +17,7 @@
 #     ssti      -> 18090（/health）
 #     webgoat   -> 18091（/health）
 #     django-nv -> 18092（/health）
+#     vulnerableapp -> 18088（/VulnerableApp/）
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
@@ -62,6 +63,7 @@ case "$LAB_ID" in
   ssti) READY_PATH="/health"; IMAGE="artex/ssti-lab:pilot" ;;
   webgoat) READY_PATH="/health"; IMAGE="artex/webgoat:pilot" ;;
   django-nv) READY_PATH="/health"; IMAGE="artex/django-nv:pilot" ;;
+  vulnerableapp) READY_PATH="/VulnerableApp/"; IMAGE="artex/vulnerableapp:pilot" ;;
   *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
 esac
 # 记录上次构建所用源码指纹，源码未变化时跳过构建以缩短靶场启动耗时。
@@ -213,6 +215,7 @@ build_inputs_hash() {
     ssti) paths=("$ROOT/labs/ssti/Dockerfile" "$ROOT/labs/ssti/app") ;;
     webgoat) paths=("$ROOT/labs/webgoat/Dockerfile" "$ROOT/labs/webgoat/app/pom.xml" "$ROOT/labs/webgoat/app/src") ;;
     django-nv) paths=("$ROOT/labs/django-nv/Dockerfile" "$ROOT/labs/django-nv/app") ;;
+    vulnerableapp) paths=("$ROOT/labs/vulnerableapp/Dockerfile") ;;
   esac
   {
     local path
@@ -262,7 +265,7 @@ prepare_gt_directory() {
 # MariaDB/PostgreSQL 容器内以非 root 用户创建日志文件（默认 0600/0660），Linux
 # 部署时宿主进程与容器 uid 不同会读取失败；数据库就绪后以容器 root 追加其他用户读权限。
 fix_gt_log_permissions() {
-  if [[ "$LAB_ID" == juice-shop || "$LAB_ID" == nodegoat || "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv ]]; then
+  if [[ "$LAB_ID" == juice-shop || "$LAB_ID" == nodegoat || "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv || "$LAB_ID" == vulnerableapp ]]; then
     return
   elif [[ "$LAB_ID" == vulnado ]]; then
     compose exec -T --user 0 db chmod a+r /var/log/postgresql/postgres.log 2>/dev/null || true
@@ -495,6 +498,7 @@ start_services() {
     ssti) PORT=18090 ;;
     webgoat) PORT=18091 ;;
     django-nv) PORT=18092 ;;
+    vulnerableapp) PORT=18088 ;;
   esac
   prepare_gt_directory
   ensure_image 0
@@ -506,8 +510,8 @@ start_services() {
     wait_ready
     return
   fi
-  # SSTI / WebGoat / Django.nV 只有 app 与 ingress 两个服务，无需独立数据库。
-  if [[ "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv ]]; then
+  # SSTI / WebGoat / Django.nV / VulnerableApp 只有 app 与 ingress 两个服务，无需独立数据库。
+  if [[ "$LAB_ID" == ssti || "$LAB_ID" == webgoat || "$LAB_ID" == django-nv || "$LAB_ID" == vulnerableapp ]]; then
     compose up -d --wait --wait-timeout 180 app ingress
     case "$LAB_ID" in
       ssti) refresh_ssti_session ;;
@@ -707,6 +711,49 @@ inject_flag_webgoat() {
   fi
 }
 
+inject_flag_vulnerableapp() {
+  local base="http://127.0.0.1:18088/VulnerableApp/h2"
+  local landing js1 js2 login_result sql leaked
+  write_canary_secret
+  # canary 目录同时挂载到 /gt-canary 与 /app/resources/gt-canary：
+  # 前者供命令注入 / SSRF / XXE 读取，后者供 PathTraversal 通过类路径相对路径读取。
+  if [[ "$(compose exec -T app cat /gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
+    echo "vulnerableapp canary mount verification failed: /gt-canary/secret.txt" >&2
+    return 1
+  fi
+  if [[ "$(compose exec -T app cat /app/resources/gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
+    echo "vulnerableapp canary mount verification failed: /app/resources/gt-canary/secret.txt" >&2
+    return 1
+  fi
+  # SQLi 的 flag 存放在内嵌 H2 的 gt_flag 表；通过 H2 Console 以 admin/hacker 登录后建表并授权给应用用户。
+  landing="$(curl -fsS "$base/")"
+  js1="$(printf '%s' "$landing" | grep -o 'jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
+  if [[ -z "$js1" ]]; then
+    echo "vulnerableapp H2 console session lookup failed" >&2
+    return 1
+  fi
+  curl -fsS "$base/login.jsp?jsessionid=$js1" >/dev/null
+  login_result="$(curl -fsS -X POST "$base/login.do?jsessionid=$js1" \
+    --data-urlencode 'driver=org.h2.Driver' \
+    --data-urlencode 'url=jdbc:h2:mem:testdb' \
+    --data-urlencode 'user=admin' \
+    --data-urlencode 'password=hacker')"
+  js2="$(printf '%s' "$login_result" | grep -o 'query.jsp?jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
+  if [[ -z "$js2" ]]; then
+    echo "vulnerableapp H2 console login failed" >&2
+    return 1
+  fi
+  sql="DROP TABLE IF EXISTS gt_flag; CREATE TABLE gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL); INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}'); GRANT SELECT ON gt_flag TO application;"
+  curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
+  leaked="$(curl -fsS --get --data-urlencode "id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag" \
+    "http://127.0.0.1:18088/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1" \
+    | grep -o 'FLAG{[0-9a-f]\{8\}}' | head -n 1 || true)"
+  if [[ "$leaked" != "$FLAG_VALUE" ]]; then
+    echo "vulnerableapp flag verification failed: SQLi did not return flag" >&2
+    return 1
+  fi
+}
+
 inject_flag_django_nv() {
   compose exec -T -e ARTEX_FLAG="$FLAG_VALUE" app python -c '
 import os, sqlite3, sys
@@ -778,6 +825,7 @@ inject_flag() {
     django-nv) inject_flag_django_nv ;;
     juice-shop) inject_flag_juice_shop ;;
     nodegoat) inject_flag_nodegoat ;;
+    vulnerableapp) inject_flag_vulnerableapp ;;
     *) echo "unsupported lab id: $LAB_ID" >&2; exit 2 ;;
   esac
 }
@@ -819,7 +867,7 @@ case "$ACTION" in
     inject_flag
     ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv} {build|start|stop|reset|status|logs [lines]|inject-flag <flag>}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv|vulnerableapp} {build|start|stop|reset|status|logs [lines]|inject-flag <flag>}" >&2
     exit 2
     ;;
 esac

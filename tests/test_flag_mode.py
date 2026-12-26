@@ -1657,6 +1657,20 @@ def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
     assert "DELETE FROM taskManager_project WHERE id = 5" in script
 
 
+def test_lab_script_supports_vulnerableapp_flag_injection():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
+        encoding="utf-8",
+    )
+    assert 'vulnerableapp) READY_PATH="/VulnerableApp/"; IMAGE="artex/vulnerableapp:pilot"' in script
+    assert 'vulnerableapp) PORT=18088 ;;' in script
+    assert "inject_flag_vulnerableapp()" in script
+    assert "GRANT SELECT ON gt_flag TO application" in script
+    assert "/app/resources/gt-canary/secret.txt" in script
+    assert "vulnerableapp) inject_flag_vulnerableapp ;;" in script
+
+
 def test_atomic_write_retries_windows_permission_error(tmp_path, monkeypatch):
     from loop import flag_experiments as fx
 

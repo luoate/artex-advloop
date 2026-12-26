@@ -167,6 +167,7 @@ t-...-5  bwapp  path_traversal
 | `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
 | `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
 | `django-nv` | SQLite `gt_flag` 表；注入时清理旧版 `taskManager_project` id=5 可见行，避免搜索页无 Payload 时直接列出 flag |
+| `vulnerableapp` | H2 `gt_flag` 表（通过 H2 Console 建表并 `GRANT SELECT ... TO application`，SQLi union 可查询）；`labs/vulnerableapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` 与 `/app/resources/gt-canary/secret.txt`（命令注入 / SSRF / XXE / 路径穿越） |
 
 ### 4.4 每靶场活动任务标记
 

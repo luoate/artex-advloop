@@ -32,6 +32,7 @@ LAB_ALIASES = {
     "ssti": "ssti",
     "webgoat": "webgoat",
     "django-nv": "django-nv",
+    "vulnerableapp": "vulnerableapp",
 }
 
 
@@ -47,6 +48,7 @@ def test_root_compose_defines_core_services_and_network():
     assert gateway["environment"]["ADVLOOP_NETWORK_MODE"] == "compose"
     assert any("8080-8089" in str(port) for port in gateway["ports"])
     assert any("8091" in str(port) for port in gateway["ports"])
+    assert any("8093" in str(port) for port in gateway["ports"])
     assert "advloop" in gateway["networks"]
     assert "advloop" in data["services"]["dashboard"]["networks"]
 
@@ -81,7 +83,7 @@ def test_new_lab_networks_do_not_overlap_artex_sandbox():
     artex = yaml.safe_load((ROOT / "artex" / "docker-compose.yml").read_text(encoding="utf-8"))
     sandbox = artex["networks"]["artex-sandbox"]["ipam"]["config"][0]["subnet"]
     assert sandbox == "${ARTEX_SANDBOX_SUBNET:-172.30.0.0/16}"
-    for lab_id in ("webgoat", "django-nv"):
+    for lab_id in ("webgoat", "django-nv", "vulnerableapp"):
         data = yaml.safe_load((ROOT / "labs" / lab_id / "compose.yaml").read_text(encoding="utf-8"))
         for name in ("lab", "host-ingress"):
             subnet = data["networks"][name]["ipam"]["config"][0]["subnet"]

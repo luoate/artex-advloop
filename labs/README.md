@@ -1,6 +1,6 @@
 # 靶场
 
-十个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
+十一个已接入靶场全部通过 Docker Compose 运行。每个靶场使用单独的 Compose 项目、内部网络和数据卷，并由本机 Nginx 入口发布 HTTP 服务；数据库端口不暴露到宿主机。
 
 | 靶场 | 地址 | 运行方式 | 网关端口 |
 | --- | --- | --- | --- |
@@ -14,10 +14,11 @@
 | Flask SSTI | http://127.0.0.1:18090 | Python Flask + Jinja2 | 8088 |
 | WebGoat | http://127.0.0.1:18091 | Java 11 + Spring Boot + 内嵌 HSQLDB | 8089 |
 | Django.nV | http://127.0.0.1:18092 | Python 3.12 + Django 5 + SQLite | 8091 |
+| VulnerableApp | http://127.0.0.1:18088 | Java 17 + Spring Boot + 内嵌 H2 | 8093 |
 
 应用代码位于仓库 `labs/<lab>/app/`；
-SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码。
-`scripts/labs-docker.sh` 是十个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
+SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 从源码构建，Juice Shop 使用官方发布包并叠加真值采集代码，VulnerableApp 使用官方镜像并按本地靶场镜像命名约定包装。
+`scripts/labs-docker.sh` 是十一个靶场统一的生命周期入口。Vulnado 保留自己的 Compose 文件、Dockerfile 和 PostgreSQL 服务，以维持单靶场隔离。迁移备份在忽略提交的 `.local/migrations/`。
 
 ## 配置化与候选靶场
 
@@ -61,7 +62,7 @@ bash scripts/labs-docker.sh sqli-labs stop
 bash scripts/labs-docker.sh sqli-labs reset
 ```
 
-十个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
+十一个靶场都使用相同命令结构。启动会等待应用和入口健康检查。普通关闭保留命名卷，重置会删除指定靶场的数据卷后重新初始化并启动。首次运行会导入迁移前保存的 SQL/SQLite 快照。
 
 ## 真值机制
 
@@ -268,3 +269,14 @@ bash scripts/labs-docker.sh django-nv start
 - 注入点：登录后 `GET /taskManager/search/?q=...` 将 `q` 直接拼入 SQLite 原始 SQL。
 - 真值：`connection.execute_wrapper` 按 `X-GT-Request-ID` 将每条 SQL 追加写入
   `labs/django-nv/gt/sql.jsonl`，由 `JsonlQueryLogProvider` 读取。
+
+## VulnerableApp（Java + Spring Boot + H2）
+
+```bash
+bash scripts/labs-docker.sh vulnerableapp start
+```
+
+- 使用固定版本官方镜像 `sasanlabs/owasp-vulnerableapp:2.2.311`，`labs/vulnerableapp/Dockerfile` 仅按本地靶场镜像命名约定包装；入口 `http://127.0.0.1:18088/VulnerableApp/`，经网关 `8093` 访问。
+- 覆盖 SQLi、XSS、命令注入、SSRF、XXE、路径穿越、文件上传、开放重定向、反序列化等攻击类型，入口路径见 `labs/vulnerableapp/profile.json`。
+- Flag 注入：共享 canary 目录挂载到 `/gt-canary` 与 `/app/resources/gt-canary`，供命令注入、SSRF、XXE 与路径穿越读取；SQLi 的 flag 写入内嵌 H2 的 `gt_flag` 表，由 `labs-docker.sh` 通过 H2 Console（`admin / hacker`，`jdbc:h2:mem:testdb`）建表并授权给应用用户。
+- 注入后脚本会通过 SQLi 接口校验 flag 可被查询返回（`id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag`）。

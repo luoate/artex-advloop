@@ -199,6 +199,7 @@ GATEWAY_URLS = {
     "ssti": os.getenv("GATEWAY_URL_SSTI", "http://127.0.0.1:8088"),
     "webgoat": os.getenv("GATEWAY_URL_WEBGOAT", "http://127.0.0.1:8089"),
     "django-nv": os.getenv("GATEWAY_URL_DJANGO_NV", "http://127.0.0.1:8091"),
+    "vulnerableapp": os.getenv("GATEWAY_URL_VULNERABLEAPP", "http://127.0.0.1:8093"),
     # 远程靶场（Vulfocus）动态上游网关：入口 URL 在每次实验前写入 .local/remote-upstream.json。
     "remote": os.getenv("GATEWAY_URL_REMOTE", "http://127.0.0.1:8086"),
 }

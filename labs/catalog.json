@@ -244,26 +244,40 @@
     },
     "vulnerableapp": {
       "name": "OWASP VulnerableApp (SasanLabs)",
-      "status": "candidate",
+      "status": "integrated",
       "priority": 3,
-      "kind": "native",
+      "kind": "docker",
       "language": "Java",
       "framework": "Spring Boot",
       "database": "H2（内嵌）",
       "scenarios": [
-        "多类型 SQL 注入",
-        "H2 方言"
+        "多类型 SQL 注入（错误/联合/盲注）",
+        "反射型/存储型 XSS",
+        "命令注入",
+        "SSRF / XXE",
+        "路径穿越 / 文件上传 / 开放重定向",
+        "Java 反序列化"
       ],
-      "gateway_port": null,
-      "upstream": "",
-      "health_url": "",
-      "start_cmd": "",
-      "stop_cmd": "",
-      "setup": "需要 JDK，运行 jar，建议端口 18088",
+      "gateway_port": 8093,
+      "upstream": "http://127.0.0.1:18088",
+      "entry_url": "http://127.0.0.1:18088/VulnerableApp/",
+      "health_url": "http://127.0.0.1:18088/VulnerableApp/",
+      "start_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnerableapp start",
+      "stop_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnerableapp stop",
+      "reset_cmd": "bash {wsl_root}/scripts/labs-docker.sh vulnerableapp reset",
+      "setup": "labs-docker.sh vulnerableapp start；拉取官方镜像并启动内嵌 H2 应用",
       "docs": "https://github.com/SasanLabs/VulnerableApp",
-      "notes": "H2 内嵌库，用于补充方言与场景多样性",
+      "notes": "Java 17 + Spring Boot + H2 内嵌库；多类型漏洞靶场",
       "attack_types": [
-        "sqli"
+        "sqli",
+        "xss",
+        "command_injection",
+        "ssrf",
+        "xxe",
+        "path_traversal",
+        "file_upload",
+        "open_redirect",
+        "deserialization"
       ]
     },
     "nodegoat": {

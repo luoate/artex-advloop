@@ -31,10 +31,10 @@
 | --- | --- |
 | 多靶场多攻击实验 | 控制台“新建对抗实验”以矩阵选择靶场与攻击类型；每个 `(lab_id, attack_type)` 生成独立 ARTEX 任务与提示词，同一靶场任务串行，不同靶场按 `max_parallel_labs` 并行；`timeout_min` 为单个任务的攻击时长，到时结束当前任务后继续下一任务；到达时限后即使 ARTEX 终局判定为完成，实验侧任务状态也记为超时。 |
 | Flag 检出模式 | 仅根据网关检测结果记录 `detected` / `undetected` / `detection_error`；不采集基线、不读取真值日志、不计算注入成功结论。 |
-| 检测网关 | 8080–8089、8091 十个独立网关，按靶场隔离上游（8086 为远程动态上游）；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
+| 检测网关 | 8080–8089、8091、8093 十一个独立网关，按靶场隔离上游（8086 为远程动态上游）；支持规则检测器（Rules v0）和模型检测器，支持 `observe`（只记录）与 `block`（检出后返回 403）。 |
 | 请求归属 | 调度器按靶场写入 `.local/active-tasks/<lab_id>.json` 活动任务标记，网关据此在请求记录中标注 `experiment_id`、`task_id`、`lab_id` 与预期攻击类型。 |
 | 请求记录与导出 | 请求记录面板支持按任务、是否命中 flag、Flag 来源（本请求带 Payload / 无 Payload 回显）、检出分类、路由、状态码、关键词筛选；运行中优先展示当前任务，实验结束后默认展示全部请求，可导出当前筛选结果为 JSONL（含完整请求/响应报文与检测结果）。文件上传 Payload 只展示文件内容，文件名与分片 Content-Type 作为独立元信息展示。 |
-| 十个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
+| 十一个本地靶场 | SQLi-Labs、DVNA、DVWA、Juice Shop、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Django.nV、VulnerableApp 全部使用 Docker Compose 独立运行；入口绑定 `127.0.0.1`，数据库端口不暴露。 |
 | 远程靶场 | 接入 Vulfocus 管理服务，按需启动远程环境，经 8086 网关动态转发并在实验结束后停止。 |
 | 可视化控制台 | 实验总览、实时请求记录、请求/响应报文、按任务切换的攻击链路 / ARTEX 面板 / Token 用量、历史实验、检测器配置、靶场启停与重置。 |
 | 模型服务接入 | 模型配置统一写在 `config/models.json`；支持多个 HTTP 检测服务（可部署在其他机器），控制台直接填写服务地址、测试连通性并在不重启网关的情况下热切换。 |
@@ -44,7 +44,7 @@
 
 ```mermaid
 flowchart LR
-    A["ARTEX 攻击框架<br/>:8787"] -->|"攻击流量"| G["检测网关<br/>:8080-8089 / :8091"]
+    A["ARTEX 攻击框架<br/>:8787"] -->|"攻击流量"| G["检测网关<br/>:8080-8089 / :8091 / :8093"]
     G -->|"放行 / 阻断"| L["靶场入口<br/>:18080-18092"]
     G --> R["网关录制<br/>dataset/raw/requests.jsonl"]
     R --> D["控制台<br/>:8090"]
@@ -70,12 +70,12 @@ flowchart LR
 | 服务 | 默认地址 | 说明 |
 | --- | --- | --- |
 | ARTEX | `http://127.0.0.1:8787` | 攻击框架，首次访问需在 `/setup` 设置管理员密码 |
-| 检测网关 | `http://127.0.0.1:8080`–`8089`、`8091` | 8080–8085、8087–8089、8091 对应十个本地靶场，8086 为远程靶场动态上游（8090 为控制台端口） |
+| 检测网关 | `http://127.0.0.1:8080`–`8089`、`8091`、`8093` | 8080–8085、8087–8089、8091、8093 对应十一个本地靶场，8086 为远程靶场动态上游（8090 为控制台端口） |
 | 控制台 | `http://127.0.0.1:8090` | FastAPI + 静态前端；`.env` 设置 `CONSOLE_HOST=0.0.0.0` 后可通过局域网访问 |
 | 本地模型服务 | `http://127.0.0.1:8091` | 可选，仅在使用本地模型检测器时启动 |
 | 靶场入口 | `http://127.0.0.1:18080`–`18092` | 只绑定本机回环（18089/18090 为 NodeGoat/SSTI），供浏览器或网关访问 |
 
-控制台默认只监听本机回环。需要从局域网访问时，在 `.env` 中设置 `CONSOLE_HOST=0.0.0.0`（`.env.example` 默认已开启），重启控制台或统一 Compose 栈后通过 `http://<本机局域网IP>:8090` 访问；Docker Compose 的宿主端口绑定同样读取该变量。Windows 还需在防火墙中放行 8090/TCP 入站。检测网关（8080–8089、8091）与 ARTEX（8787）本身监听所有网卡；控制台、网关和 ARTEX 没有统一的访问隔离，请仅在可信局域网中开放。
+控制台默认只监听本机回环。需要从局域网访问时，在 `.env` 中设置 `CONSOLE_HOST=0.0.0.0`（`.env.example` 默认已开启），重启控制台或统一 Compose 栈后通过 `http://<本机局域网IP>:8090` 访问；Docker Compose 的宿主端口绑定同样读取该变量。Windows 还需在防火墙中放行 8090/TCP 入站。检测网关（8080–8089、8091、8093）与 ARTEX（8787）本身监听所有网卡；控制台、网关和 ARTEX 没有统一的访问隔离，请仅在可信局域网中开放。
 
 ### 本地靶场
 
@@ -91,6 +91,7 @@ flowchart LR
 | Flask SSTI | `http://127.0.0.1:18090` | 8088 | Python Flask + Jinja2；服务端模板注入场景 |
 | WebGoat | `http://127.0.0.1:18091` | 8089 | Java 11 + Spring Boot + HSQLDB；SQL 注入课程 |
 | Django.nV | `http://127.0.0.1:18092` | 8091 | Python Django + SQLite；搜索 SQL 注入场景 |
+| VulnerableApp | `http://127.0.0.1:18088` | 8093 | Java 17 + Spring Boot + 内嵌 H2；SQLi / XSS / 命令注入 / SSRF / XXE / 路径穿越 / 文件上传 / 开放重定向 / 反序列化 |
 
 所有靶场默认关闭。新建实验时控制台会自动启动所选靶场，实验结束或停止后自动关闭；普通关闭保留数据卷，重置会清空该靶场数据并重新初始化种子。各靶场入口与场景说明见 [labs/README.md](labs/README.md)。
 
@@ -101,7 +102,7 @@ flowchart LR
 - Windows 额外需要 WSL2 发行版运行 Docker（默认发行版名 `DockerEngine`，可通过 `.env` 中的 `ADVLOOP_WSL_DISTRO` 修改）
 - 一个可用的 LLM 配置（在 ARTEX 中配置，用于创建攻击任务）
 
-端口 `8090`、`8787`、`8080–8089`、`8091`、`18080–18092` 在首次启动前应空闲；检测服务端口（默认 `8091`）由独立部署的服务使用。
+端口 `8090`、`8787`、`8080–8089`、`8091`、`8093`、`18080–18092` 在首次启动前应空闲；检测服务端口（默认 `8091`）由独立部署的服务使用。
 
 ## 快速开始
 
@@ -146,7 +147,7 @@ bash scripts/labs-docker.sh sqli-labs stop
 bash scripts/labs-docker.sh sqli-labs reset
 ```
 
-`<lab>` 可取 `sqli-labs`、`dvna`、`dvwa`、`juice-shop`、`bwapp`、`vulnado`、`nodegoat`、`ssti`、`webgoat`、`django-nv`。
+`<lab>` 可取 `sqli-labs`、`dvna`、`dvwa`、`juice-shop`、`bwapp`、`vulnado`、`nodegoat`、`ssti`、`webgoat`、`django-nv`、`vulnerableapp`。
 
 ## 使用流程
 
@@ -302,7 +303,7 @@ artex-advloop/
 ├── loop/             # Flag 检出模式实验编排（flag_experiments.py）
 ├── dashboard/        # 控制台（FastAPI + 原生 ES Module 前端）
 ├── attack_types.py   # 攻击类型注册表
-├── labs/             # 十个 Docker 靶场、目录与靶场清单
+├── labs/             # 十一个 Docker 靶场、目录与靶场清单
 ├── config/           # models.json 模型配置清单
 ├── scripts/          # 靶场生命周期、部署、冒烟、代理等脚本
 ├── tests/            # pytest 与前端行为测试
@@ -319,7 +320,7 @@ artex-advloop/
 - [docs/model-profiles.md](docs/model-profiles.md)：`config/models.json` 字段、统一协议与模型接入流程
 - [docs/deployment-roadmap.md](docs/deployment-roadmap.md)：跨环境部署改造方案与实施状态
 - [docs/lab-candidates.md](docs/lab-candidates.md)：候选靶场清单与接入建议
-- [labs/README.md](labs/README.md)：十个靶场的入口覆盖与维护说明
+- [labs/README.md](labs/README.md)：十一个靶场的入口覆盖与维护说明
 
 `docs/` 中其余 `*-design.md` 与 `truth-judgment-review-and-hardening.md` 为早期真值/基线模式的历史设计文档，仅供背景参考。
 

@@ -35,6 +35,9 @@ def test_shipped_profiles_declare_runtime_config():
     assert "high" in manifests["dvwa"].get("level_notes", {})
     assert manifests["bwapp"]["attack_types"]["code_execution"]["security_levels"]["low"]["path"] == "/php_eval.php"
     assert manifests["bwapp"]["attack_types"]["file_inclusion"]["security_levels"]["low"]["path"] == "/rlfi.php"
+    assert manifests["vulnerableapp"]["gateway_port"] == 8093
+    assert manifests["vulnerableapp"]["attack_types"]["sqli"]["path"] == "/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1"
+    assert manifests["vulnerableapp"]["attack_types"]["command_injection"]["path"] == "/VulnerableApp/CommandInjection/LEVEL_1"
 
 
 

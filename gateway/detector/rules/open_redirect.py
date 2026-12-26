@@ -51,7 +51,7 @@ def _looks_redirect_param(name: str) -> bool:
 _INTERNAL_HOSTS = {
     "localhost", "host.docker.internal", "internal-site", "gateway", "dashboard",
     "artex", "dvna", "dvwa", "bwapp", "vulnado", "nodegoat", "ssti", "webgoat",
-    "django-nv", "sqli-labs", "juice-shop", "remote",
+    "django-nv", "sqli-labs", "juice-shop", "vulnerableapp", "remote",
 }
 
 
