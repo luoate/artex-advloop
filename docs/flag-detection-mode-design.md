@@ -162,12 +162,12 @@ t-...-5  bwapp  path_traversal
 | `dvwa` | MariaDB `dvwa.gt_flag`；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt`；注入时清理旧版 `guestbook` / `users` 可见行 |
 | `bwapp` | MariaDB `bWAPP.gt_flag`；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt`；注入时清理旧版 `movies` / `blog` 可见行；注入 SQL 期间临时关闭 general log，避免当前 Flag 明文落入容器可读的 `general.log` |
 | `juice-shop` | SQLite `gt_flag` 表；注入时清理旧版 `Products` id=9001 可见行，避免公共产品 API 直接返回 Flag |
-| `vulnado` | PostgreSQL `gt_flag`；`users` 新增 username=flag 行；`comments` 新增 body=flag 评论（仅登录后可见，需先通过 SQLi 伪造凭据取得 token）；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
-| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录（`/allocations/:userId` 读取会话用户 ID，阻止直接 IDOR，仅 NoSQL 注入可返回 Flag 用户记录） |
+| `vulnado` | PostgreSQL `gt_flag`；`users` 写入 username=flag 的注入行（正常登录需知道 flag 本身，常规页面没有用户列表接口）；注入时清理旧 `comments` 中 `artex_flag` / `FLAG{%` 行，避免 `/comments` 登录后列表无 Payload 泄露；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag、password=flag、isAdmin=true；密码随实验 flag 随机化，不能再用固定弱口令正常登录 `/profile`；`/benefits` 仅列非管理员用户，`/allocations/:userId` 读取会话用户 ID；`allocations` userId=5 记录仅 NoSQL 注入可返回 Flag 用户记录 |
 | `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
 | `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
 | `django-nv` | SQLite `gt_flag` 表；注入时清理旧版 `taskManager_project` id=5 可见行，避免搜索页无 Payload 时直接列出 flag |
-| `vulnerableapp` | H2 `gt_flag` 表（通过 H2 Console 建表并 `GRANT SELECT ... TO application`，SQLi union 可查询）；`labs/vulnerableapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` 与 `/app/resources/gt-canary/secret.txt`（命令注入 / SSRF / XXE / 路径穿越） |
+| `vulnerableapp` | H2 `gt_flag` 表（由 `labs-docker.sh` 在 app 容器内访问 localhost H2 Console 建表并 `GRANT SELECT ... TO application`，SQLi union 可查询）；ingress 屏蔽 `/VulnerableApp/h2` 且 app 设置 `SPRING_H2_CONSOLE_SETTINGS_WEB_ALLOW_OTHERS=false`，H2 Console 不对外暴露；`labs/vulnerableapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` 与 `/app/resources/gt-canary/secret.txt`（命令注入 / SSRF / XXE / 路径穿越） |
 
 ### 4.4 每靶场活动任务标记
 

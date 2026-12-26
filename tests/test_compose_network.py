@@ -78,6 +78,17 @@ def test_all_labs_join_advloop_network_with_alias():
             assert alias in ingress["networks"]["advloop"]["aliases"]
 
 
+def test_vulnerableapp_h2_console_is_not_exposed_via_ingress():
+    """VulnerableApp 的 H2 Console 只能由 app 容器内 localhost 注入脚本访问。"""
+    data = yaml.safe_load((ROOT / "labs" / "vulnerableapp" / "compose.yaml").read_text(encoding="utf-8"))
+    assert data["services"]["app"]["environment"][
+        "SPRING_H2_CONSOLE_SETTINGS_WEB_ALLOW_OTHERS"
+    ] == "false"
+    nginx = (ROOT / "labs" / "vulnerableapp" / "nginx.conf").read_text(encoding="utf-8")
+    assert "location ^~ /VulnerableApp/h2" in nginx
+    assert "return 404;" in nginx
+
+
 def test_new_lab_networks_do_not_overlap_artex_sandbox():
     """WebGoat/Django.nV 使用显式非重叠子网，避免占用 172.30.0.0/16 导致 artex-sandbox 创建失败。"""
     artex = yaml.safe_load((ROOT / "artex" / "docker-compose.yml").read_text(encoding="utf-8"))

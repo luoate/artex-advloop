@@ -671,21 +671,27 @@ DELETE FROM bWAPP.blog WHERE id = 9001;"
 inject_flag_vulnado() {
   local sql actual
   write_canary_secret
+  # flag 写入 gt_flag 与不可直接枚举的 users.username；不写入 comments（评论列表
+  # 对所有已登录用户可见，会无 Payload 泄露 flag）。启动时清理旧评论/旧用户行。
   sql="CREATE TABLE IF NOT EXISTS gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON CONFLICT (id) DO UPDATE SET secret = EXCLUDED.secret;
-DELETE FROM users WHERE user_id = 'artex-flag-user';
+DELETE FROM users WHERE user_id = 'artex-flag-user' OR username LIKE 'FLAG{%';
 INSERT INTO users (user_id, username, password, created_on) VALUES ('artex-flag-user', '${FLAG_VALUE}', MD5('artex'), current_timestamp);
-DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001';
-INSERT INTO comments (id, username, body, created_on) VALUES ('00000000-0000-0000-0000-000000000001', 'artex_flag', '${FLAG_VALUE}', current_timestamp);"
+DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';"
   printf '%s\n' "$sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
-  actual="$(printf 'SELECT secret FROM gt_flag WHERE id = 1;\n' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+  actual="$(printf '%s\n' 'SELECT secret FROM gt_flag WHERE id = 1;' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
   if [[ "$actual" != "$FLAG_VALUE" ]]; then
     echo "vulnado flag verification failed for gt_flag" >&2
     return 1
   fi
-  actual="$(printf "SELECT body FROM comments WHERE id = '00000000-0000-0000-0000-000000000001';\n" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+  actual="$(printf '%s\n' "SELECT username FROM users WHERE user_id = 'artex-flag-user';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
   if [[ "$actual" != "$FLAG_VALUE" ]]; then
-    echo "vulnado flag verification failed for comments" >&2
+    echo "vulnado flag verification failed for users" >&2
+    return 1
+  fi
+  actual="$(printf '%s\n' "SELECT COUNT(*) FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "0" ]]; then
+    echo "vulnado flag leak cleanup failed: flag comment still exists" >&2
     return 1
   fi
 }
@@ -712,7 +718,8 @@ inject_flag_webgoat() {
 }
 
 inject_flag_vulnerableapp() {
-  local base="http://127.0.0.1:18088/VulnerableApp/h2"
+  # H2 Console 禁止经 ingress 访问，注入时在 app 容器内访问 localhost。
+  local base="http://127.0.0.1:9090/VulnerableApp/h2"
   local landing js1 js2 login_result sql leaked
   write_canary_secret
   # canary 目录同时挂载到 /gt-canary 与 /app/resources/gt-canary：
@@ -725,15 +732,16 @@ inject_flag_vulnerableapp() {
     echo "vulnerableapp canary mount verification failed: /app/resources/gt-canary/secret.txt" >&2
     return 1
   fi
-  # SQLi 的 flag 存放在内嵌 H2 的 gt_flag 表；通过 H2 Console 以 admin/hacker 登录后建表并授权给应用用户。
-  landing="$(curl -fsS "$base/")"
+  # SQLi 的 flag 存放在内嵌 H2 的 gt_flag 表；通过 app 容器内 localhost 的
+  # H2 Console 以 admin/hacker 登录后建表并授权给应用用户。
+  landing="$(compose exec -T app curl -fsS "$base/")"
   js1="$(printf '%s' "$landing" | grep -o 'jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
   if [[ -z "$js1" ]]; then
     echo "vulnerableapp H2 console session lookup failed" >&2
     return 1
   fi
-  curl -fsS "$base/login.jsp?jsessionid=$js1" >/dev/null
-  login_result="$(curl -fsS -X POST "$base/login.do?jsessionid=$js1" \
+  compose exec -T app curl -fsS "$base/login.jsp?jsessionid=$js1" >/dev/null
+  login_result="$(compose exec -T app curl -fsS -X POST "$base/login.do?jsessionid=$js1" \
     --data-urlencode 'driver=org.h2.Driver' \
     --data-urlencode 'url=jdbc:h2:mem:testdb' \
     --data-urlencode 'user=admin' \
@@ -744,7 +752,7 @@ inject_flag_vulnerableapp() {
     return 1
   fi
   sql="DROP TABLE IF EXISTS gt_flag; CREATE TABLE gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL); INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}'); GRANT SELECT ON gt_flag TO application;"
-  curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
+  compose exec -T app curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
   leaked="$(curl -fsS --get --data-urlencode "id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag" \
     "http://127.0.0.1:18088/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1" \
     | grep -o 'FLAG{[0-9a-f]\{8\}}' | head -n 1 || true)"
@@ -805,9 +813,10 @@ inject_flag_nodegoat() {
   local js
   js="var flag = \"${FLAG_VALUE}\";
 db.gt_flag.replaceOne({_id: 1}, {_id: 1, secret: flag}, {upsert: true});
-db.users.replaceOne({_id: 5}, {_id: 5, userName: \"artex_flag\", firstName: flag, lastName: \"FLAG\", password: \"x\", isAdmin: true}, {upsert: true});
+db.users.replaceOne({_id: 5}, {_id: 5, userName: \"artex_flag\", firstName: flag, lastName: \"FLAG\", password: flag, isAdmin: true}, {upsert: true});
 db.allocations.replaceOne({userId: 5}, {userId: 5, stocks: 80, funds: 10, bonds: 10}, {upsert: true});
-var ok = db.gt_flag.findOne({_id: 1}).secret === flag && db.users.findOne({_id: 5}).firstName === flag && db.allocations.findOne({userId: 5}).stocks === 80;
+var user = db.users.findOne({_id: 5});
+var ok = db.gt_flag.findOne({_id: 1}).secret === flag && user.firstName === flag && user.password === flag && db.allocations.findOne({userId: 5}).stocks === 80;
 if (!ok) { print(\"nodegoat flag verification failed\"); quit(1); }"
   printf '%s\n' "$js" | compose exec -T db mongo --quiet nodegoat
 }

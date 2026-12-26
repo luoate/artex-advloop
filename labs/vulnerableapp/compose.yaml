@@ -24,6 +24,10 @@ services:
       # - /app/resources/gt-canary：PathTraversal 通过类路径资源 ../.. 读取。
       - ./gt/canary:/gt-canary:ro
       - ./gt/canary:/app/resources/gt-canary:ro
+    environment:
+      # H2 Console 仅保留给靶场容器内 localhost 上的 Flag 注入脚本使用；
+      # 禁止远程访问，避免通过 ingress 直接登录控制台读取 gt_flag。
+      SPRING_H2_CONSOLE_SETTINGS_WEB_ALLOW_OTHERS: "false"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/VulnerableApp/ >/dev/null"]
       interval: 1s

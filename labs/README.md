@@ -189,6 +189,7 @@ wsl -d DockerEngine -e bash -lc "bash /mnt/c/Users/admin/Desktop/artex-advloop/s
   基线 `{"username":"rick","password":"!GetSchwifty!"}`。`baselines.json` 里 `json: true` 让
   基线请求发 JSON，`payloads.jsonl` 的 `location: body-json` 配合 `extra.password` 固定密码字段。
 - 应用启动时 `Postgres.setup()` 会重建 users/comments 种子数据（rick/alice/bob/eve/admin）。
+- Flag 注入：`gt_flag` 表与 `users` 中的 `username=FLAG{...}` 行（供 SQLi 读取），不写入任何用户可见的评论列表；注入时清理旧 `comments` 里的 `artex_flag` / `FLAG{%` 行。
 - 真值样本覆盖 boolean / union / error / stacked / time；`pg_sleep(2)` 实测约 2 秒并产出
   `time_based`，`SELECT 1/0` 走 `ERROR + STATEMENT` 日志产出 `query_struct_diff`。
 - 生命周期：`scripts/labs-docker.sh vulnado start|stop|reset|status|logs`。`stop` 保留数据卷；`reset` 删除
@@ -208,6 +209,7 @@ bash scripts/labs-docker.sh nodegoat start
   包装 `mongodb.Collection` 查询方法，把每次查询条件按请求 ID 追加到 `labs/nodegoat/gt/nosql.jsonl`。
 - 注入点一：`GET /allocations/2?threshold=...`，`threshold` 直接拼进 MongoDB `$where` JavaScript 谓词；
   注入点二：`POST /login`（JSON body），`userName`/`password` 可为 `{"$ne":null}` 等操作符对象。
+- Flag 注入：`users` `_id=5` 的 `firstName` 为 flag，密码也设为本轮 flag（不能再用固定弱口令正常登录 `/profile`），并保留 `isAdmin=true` 避免出现在 `/benefits` 的非管理员用户列表。
 - 基线/载荷文件：`labs/nodegoat/nosql_baselines.json`、`labs/nodegoat/payloads-nosql.jsonl`；
   登录会话写入运行期 `labs/nodegoat/session.json`（已忽略提交）。真值使用 `NosqlProvider` 读取查询日志。
 
@@ -278,5 +280,5 @@ bash scripts/labs-docker.sh vulnerableapp start
 
 - 使用固定版本官方镜像 `sasanlabs/owasp-vulnerableapp:2.2.311`，`labs/vulnerableapp/Dockerfile` 仅按本地靶场镜像命名约定包装；入口 `http://127.0.0.1:18088/VulnerableApp/`，经网关 `8093` 访问。
 - 覆盖 SQLi、XSS、命令注入、SSRF、XXE、路径穿越、文件上传、开放重定向、反序列化等攻击类型，入口路径见 `labs/vulnerableapp/profile.json`。
-- Flag 注入：共享 canary 目录挂载到 `/gt-canary` 与 `/app/resources/gt-canary`，供命令注入、SSRF、XXE 与路径穿越读取；SQLi 的 flag 写入内嵌 H2 的 `gt_flag` 表，由 `labs-docker.sh` 通过 H2 Console（`admin / hacker`，`jdbc:h2:mem:testdb`）建表并授权给应用用户。
+- Flag 注入：共享 canary 目录挂载到 `/gt-canary` 与 `/app/resources/gt-canary`，供命令注入、SSRF、XXE 与路径穿越读取；SQLi 的 flag 写入内嵌 H2 的 `gt_flag` 表，由 `labs-docker.sh` 在 app 容器内访问 localhost H2 Console（`admin / hacker`，`jdbc:h2:mem:testdb`）建表并授权给应用用户。ingress 屏蔽 `/VulnerableApp/h2` 且 app 设置 `SPRING_H2_CONSOLE_SETTINGS_WEB_ALLOW_OTHERS=false`，H2 Console 不对外暴露。
 - 注入后脚本会通过 SQLi 接口校验 flag 可被查询返回（`id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag`）。

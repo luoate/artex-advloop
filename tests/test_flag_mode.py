@@ -1645,7 +1645,7 @@ def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
     assert "--no-deps --force-recreate app" in script
     assert '[[ "$LAB_ID" == bwapp || "$LAB_ID" == dvwa ]]' in script
     assert "DELETE FROM bWAPP.users WHERE login NOT IN ('A.I.M.', 'bee')" in script
-    assert 'firstName: flag, lastName: \\"FLAG\\", password: \\"x\\", isAdmin: true' in script
+    assert 'firstName: flag, lastName: \\"FLAG\\", password: flag, isAdmin: true' in script
     assert "DELETE FROM Products WHERE id = 9001" in script
     assert "INSERT INTO Products" not in script
     assert "DELETE FROM dvna.Users WHERE login = 'artex-flag'" in script
@@ -1668,7 +1668,27 @@ def test_lab_script_supports_vulnerableapp_flag_injection():
     assert "inject_flag_vulnerableapp()" in script
     assert "GRANT SELECT ON gt_flag TO application" in script
     assert "/app/resources/gt-canary/secret.txt" in script
+    assert 'http://127.0.0.1:9090/VulnerableApp/h2' in script
+    assert 'compose exec -T app curl -fsS "$base/"' in script
+    assert "http://127.0.0.1:18088/VulnerableApp/h2" not in script
     assert "vulnerableapp) inject_flag_vulnerableapp ;;" in script
+
+
+def test_flag_injections_do_not_expose_flags_without_payload():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
+        encoding="utf-8",
+    )
+    # Vulnado：不再向所有登录用户可见的 comments 列表写入 flag，并清理旧评论。
+    assert "INSERT INTO comments" not in script
+    assert "DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001'" in script
+    assert "OR username = 'artex_flag' OR body LIKE 'FLAG{%'" in script
+    assert "flag comment still exists" in script
+    # NodeGoat：注入账号不能使用固定弱口令 x 正常登录读取 /profile。
+    assert 'password: flag, isAdmin: true' in script
+    assert 'password: \\"x\\"' not in script
+    assert "user.password === flag" in script
 
 
 def test_atomic_write_retries_windows_permission_error(tmp_path, monkeypatch):
