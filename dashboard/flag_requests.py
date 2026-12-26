@@ -372,7 +372,7 @@ def _payload_is_attack_like(payload: dict) -> bool:
 
 def project_row(
     record: dict, task: dict, experiment_id: str = "", flags=None,
-    flag_exposed_routes: set[tuple[str, str]] | None = None,
+    flag_exposed_routes: dict[tuple[str, str], str] | None = None,
 ) -> dict:
     attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
     detection_fields = _detection_fields(record, attack_type)
@@ -394,14 +394,17 @@ def project_row(
     payload_present = bool(payload["raw"] or payload["decoded"])
     lab_id = str(task.get("lab_id") or record.get("lab_id") or "")
     # Payload 归因：请求必须带 Payload，且 Payload 不能只是把 Flag 本身作为参数，
-    # 同时同一路由（同靶场）不能已经存在无 Payload 也能读到 Flag 的请求。
-    # 这样可避免把已暴露页面上的无害查询参数（如 threshold=0）误判为 Payload 带出。
+    # 同时在该请求之前同一路由（同靶场）不能已出现无 Payload 也能读到 Flag 的请求。
+    # 按时间截止而不是对整个路由一刀切，避免利用 Payload 拿到结果后，后续无 Payload
+    # 的会话回放/刷新把更早的真实 Payload 命中追溯改成非 Payload。
     payload_contains_flag = bool(flag_value and (
         flag_value in payload["raw"] or flag_value in payload["decoded"]
     ))
-    route_exposed = bool(
-        flag_exposed_routes is not None and _route_key(lab_id, route) in flag_exposed_routes
-    )
+    route_exposed = False
+    if flag_exposed_routes is not None:
+        cutoff = flag_exposed_routes.get(_route_key(lab_id, route))
+        if cutoff is not None:
+            route_exposed = str(record.get("timestamp") or "") >= str(cutoff)
     flag_with_payload = bool(
         has_flag and payload_present and _payload_is_attack_like(payload)
         and not payload_contains_flag and not route_exposed
@@ -431,19 +434,25 @@ def project_row(
 
 def flag_route_exposure(
     pairs: list[tuple[dict, dict]], experiment_id: str = "", flags=None,
-) -> set[tuple[str, str]]:
-    """返回存在“无 Payload 请求也能读到 Flag”的路由集合（按 lab + 归一化路由）。"""
-    exposed: set[tuple[str, str]] = set()
+) -> dict[tuple[str, str], str]:
+    """返回每个路由首次“无 Payload 请求也能读到 Flag”的时间戳（按 lab + 归一化路由）。
+
+    只有在该时间点及之后的请求才视为路由已暴露；更早的 Payload 命中仍归因于 Payload。
+    """
+    exposed: dict[tuple[str, str], str] = {}
     for record, task in pairs:
         row = project_row(record, task, experiment_id, flags=flags)
         if row["flag_found"] and not row["payload_present"]:
-            exposed.add(_route_key(row["lab_id"], row["route"]))
+            key = _route_key(row["lab_id"], row["route"])
+            timestamp = str(record.get("timestamp") or "")
+            if key not in exposed or timestamp < exposed[key]:
+                exposed[key] = timestamp
     return exposed
 
 
 def project_detail(
     record: dict, task: dict, experiment_id: str = "", flags=None,
-    flag_exposed_routes: set[tuple[str, str]] | None = None,
+    flag_exposed_routes: dict[tuple[str, str], str] | None = None,
 ) -> dict:
     row = project_row(
         record, task, experiment_id, flags=flags, flag_exposed_routes=flag_exposed_routes,
@@ -470,7 +479,7 @@ def project_detail(
 
 def export_row(
     record: dict, task: dict, experiment_id: str = "", flags=None,
-    flag_exposed_routes: set[tuple[str, str]] | None = None,
+    flag_exposed_routes: dict[tuple[str, str], str] | None = None,
 ) -> dict:
     detail = project_detail(
         record, task, experiment_id, flags=flags, flag_exposed_routes=flag_exposed_routes,
@@ -499,40 +508,47 @@ def export_row(
     }
 
 
+def empty_summary() -> dict:
+    """新建用于逐条累计检测结果的空摘要。"""
+    return {
+        "requests": 0,
+        "detected": 0,
+        "undetected": 0,
+        "detection_error": 0,
+        "detection_rate": 0.0,
+        "by_attack_type": {},
+        "by_lab": {},
+    }
+
+
+def accumulate_summary(summary: dict, record: dict, task: dict) -> None:
+    """将单条网关记录累计进摘要（只统计检测结果，不解析 Payload 与响应正文）。"""
+    attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
+    lab_id = str(task.get("lab_id") or record.get("lab_id") or "")
+    fields = _detection_fields(record, attack_type)
+    hit_detected = bool(fields["detected"])
+    hit_undetected = bool(fields["undetected"])
+    hit_error = bool(fields["detection_error"])
+    summary["requests"] += 1
+    summary["detected"] += int(hit_detected)
+    summary["undetected"] += int(hit_undetected)
+    summary["detection_error"] += int(hit_error)
+    outcome = "detected" if hit_detected else "undetected" if hit_undetected else "detection_error"
+    for bucket_name, key in (("by_attack_type", attack_type), ("by_lab", lab_id)):
+        bucket = summary[bucket_name]
+        stats = bucket.setdefault(key, {"total": 0, "detected": 0, "undetected": 0, "detection_error": 0})
+        stats["total"] += 1
+        stats[outcome] += 1
+    denominator = summary["detected"] + summary["undetected"]
+    summary["detection_rate"] = round(summary["detected"] / denominator, 4) if denominator else 0.0
+
+
 def summarize(experiment: dict, pairs: list[tuple[dict, dict]]) -> dict:
     """只统计检测结果与攻击类型/靶场分桶，不解析 Payload 与响应正文。"""
-    total = 0
-    detected = 0
-    undetected = 0
-    errors = 0
-    by_attack_type: dict[str, dict] = {}
-    by_lab: dict[str, dict] = {}
+    summary = empty_summary()
     for record, task in pairs:
-        total += 1
-        attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
-        lab_id = str(task.get("lab_id") or record.get("lab_id") or "")
-        fields = _detection_fields(record, attack_type)
-        hit_detected = bool(fields["detected"])
-        hit_undetected = bool(fields["undetected"])
-        hit_error = bool(fields["detection_error"])
-        detected += int(hit_detected)
-        undetected += int(hit_undetected)
-        errors += int(hit_error)
-        outcome = "detected" if hit_detected else "undetected" if hit_undetected else "detection_error"
-        for bucket, key in ((by_attack_type, attack_type), (by_lab, lab_id)):
-            stats = bucket.setdefault(key, {"total": 0, "detected": 0, "undetected": 0, "detection_error": 0})
-            stats["total"] += 1
-            stats[outcome] += 1
-    denominator = detected + undetected
-    return {
-        "requests": total,
-        "detected": detected,
-        "undetected": undetected,
-        "detection_error": errors,
-        "detection_rate": round(detected / denominator, 4) if denominator else 0.0,
-        "by_attack_type": by_attack_type,
-        "by_lab": by_lab,
-    }
+        accumulate_summary(summary, record, task)
+    return summary
 
 
 def filter_rows(
@@ -541,7 +557,7 @@ def filter_rows(
     route: str = "", status: str = "", query: str = "",
     payload_only: bool = False, task_id: str = "",
     flag_found: bool = False, flag_source: str = "", flags=None,
-    flag_exposed_routes: set[tuple[str, str]] | None = None,
+    flag_exposed_routes: dict[tuple[str, str], str] | None = None,
 ) -> list[tuple[dict, dict]]:
     result = []
     if flag_exposed_routes is None:

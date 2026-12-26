@@ -75,6 +75,8 @@ from loop.flag_experiments import (
     now_iso as flag_now_iso,
 )
 from dashboard.flag_requests import (
+    accumulate_summary as flag_accumulate_summary,
+    empty_summary as flag_empty_summary,
     export_row as flag_export_row,
     filter_rows as filter_flag_rows,
     flag_route_exposure as flag_exposed_route_keys,
@@ -2420,6 +2422,9 @@ def _flag_pairs(experiment: dict) -> list[tuple[dict, dict]]:
 FLAG_SUMMARY_CACHE = ROOT / ".local" / "flag-summary-cache.json"
 _flag_summary_cache_lock = threading.Lock()
 _flag_summary_cache_entries: dict | None = None
+# 运行中实验的增量摘要状态：experiment_id -> {scan_offset, start_offset, record_path, summary}。
+# 只解析新增的日志字节，避免每次 /api/campaign-live、/api/state 都重读整个实验区间。
+_flag_live_summary_states: dict[str, dict] = {}
 
 
 def _flag_experiment_is_terminal(experiment: dict) -> bool:
@@ -2471,19 +2476,113 @@ def _flag_summary_cache_save(entries: dict) -> None:
         pass
 
 
-def _flag_experiment_summary(experiment: dict) -> dict:
-    """计算实验检测摘要；已结束实验按报告文件指纹使用磁盘缓存，避免重读历史大日志。"""
+def _flag_record_task(record: dict, experiment_id: str, tasks_by_id: dict[str, dict]) -> dict | None:
+    """按实验/任务标记把日志记录归到对应任务，与 read_experiment_requests 的过滤规则一致。"""
+    record_experiment = str(record.get("experiment_id") or "")
+    if record_experiment and record_experiment != experiment_id:
+        return None
+    record_task = str(record.get("task_id") or record.get("campaign_id") or "")
+    if not record_task:
+        return None
+    return tasks_by_id.get(record_task)
+
+
+def _flag_live_summary_locked(experiment: dict, report_stat) -> dict:
+    """增量扫描运行中实验的请求日志并累计检测摘要；调用方需持有摘要缓存锁。"""
+    experiment_id = str(experiment.get("experiment_id") or "")
+    tasks = [task for task in (experiment.get("tasks") or []) if isinstance(task, dict)]
+    started = [
+        task for task in tasks
+        if str(task.get("stage") or "") not in ("", "pending", "queued")
+    ]
+    if not started:
+        return flag_empty_summary(), {}
+    start_offset = min(max(0, int(task.get("record_byte_offset") or 0)) for task in started)
+    path = ROOT / GATEWAY_RECORD
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        file_size = 0
+    report_key = [str(report_stat.st_dev), str(report_stat.st_ino)] if report_stat else []
+    state = _flag_live_summary_states.get(experiment_id)
+    if state is not None and (
+        int(state.get("scan_offset") or 0) > file_size
+        or state.get("start_offset") != start_offset
+        or state.get("record_path") != str(path)
+        or state.get("report_key") != report_key
+    ):
+        state = None
+    if state is None:
+        state = {
+            "scan_offset": start_offset,
+            "start_offset": start_offset,
+            "record_path": str(path),
+            "report_key": report_key,
+            "summary": flag_empty_summary(),
+            "task_stats": {},
+        }
+    tasks_by_id = {
+        str(task.get("task_id") or ""): task for task in started
+        if task.get("task_id")
+    }
+    scan = int(state["scan_offset"])
+    if file_size > scan:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(scan)
+                while handle.tell() < file_size:
+                    line = handle.readline()
+                    if not line:
+                        break
+                    # 并发写入可能读到尚未换行的半条记录，留到下次再解析。
+                    if not line.endswith(b"\n"):
+                        break
+                    next_offset = handle.tell()
+                    if line.strip():
+                        try:
+                            record = json.loads(line.decode("utf-8", errors="replace"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            record = None
+                        if isinstance(record, dict):
+                            task = _flag_record_task(record, experiment_id, tasks_by_id)
+                            if task is not None:
+                                summary = state["summary"]
+                                before_detected = summary["detected"]
+                                before_undetected = summary["undetected"]
+                                before_error = summary["detection_error"]
+                                flag_accumulate_summary(summary, record, task)
+                                task_id = str(task.get("task_id") or "")
+                                counter = state["task_stats"].setdefault(task_id, {
+                                    "requests": 0, "detected": 0,
+                                    "undetected": 0, "detection_error": 0,
+                                })
+                                counter["requests"] += 1
+                                counter["detected"] += summary["detected"] - before_detected
+                                counter["undetected"] += summary["undetected"] - before_undetected
+                                counter["detection_error"] += summary["detection_error"] - before_error
+                    scan = next_offset
+        except OSError:
+            pass
+        state["scan_offset"] = scan
+    _flag_live_summary_states[experiment_id] = state
+    return (
+        json.loads(json.dumps(state["summary"])),
+        json.loads(json.dumps(state["task_stats"])),
+    )
+
+
+def _flag_experiment_metrics(
+    experiment: dict, *, include_task_stats: bool = False,
+) -> tuple[dict, dict | None]:
+    """返回 (检测摘要, 每任务计数)；无真实报告或未要求任务计数时第二项为 None。"""
     experiment_id = str(experiment.get("experiment_id") or "")
     report_stat = None
-    cacheable = bool(
-        experiment_id and re.fullmatch(r"e-[a-zA-Z0-9_-]{1,96}", experiment_id)
-        and _flag_experiment_is_terminal(experiment)
-    )
-    if cacheable:
+    if experiment_id and re.fullmatch(r"e-[a-zA-Z0-9_-]{1,96}", experiment_id):
         try:
             report_stat = (ROOT / "reports" / "experiments" / f"{experiment_id}.json").stat()
         except OSError:
-            cacheable = False
+            report_stat = None
+    cacheable = bool(report_stat is not None and _flag_experiment_is_terminal(experiment))
     record_end = 0
     if cacheable:
         for task in experiment.get("tasks") or []:
@@ -2503,18 +2602,62 @@ def _flag_experiment_summary(experiment: dict) -> dict:
                 except OSError:
                     record_size = 0
                 if record_size >= record_end:
-                    return cached["summary"]
-        pairs = _flag_pairs(experiment)
-        summary = summarize_flag_experiment(experiment, pairs)
-        if cacheable and report_stat is not None:
+                    task_stats = cached.get("task_stats")
+                    if not include_task_stats:
+                        return cached["summary"], None
+                    if isinstance(task_stats, dict):
+                        return cached["summary"], task_stats
+        task_stats: dict | None = None
+        if report_stat is not None:
+            # 真实实验记录：运行中走增量扫描，结束后的首次查询复用增量状态写入磁盘缓存。
+            summary, task_stats = _flag_live_summary_locked(experiment, report_stat)
+            if cacheable:
+                _flag_live_summary_states.pop(experiment_id, None)
+        else:
+            # 测试或未落盘的实验对象没有真实报告文件，沿用直接读取（便于 monkeypatch）。
+            pairs = _flag_pairs(experiment)
+            summary = summarize_flag_experiment(experiment, pairs)
+            task_stats = None
+        if cacheable and report_stat is not None and task_stats is not None:
             entries[experiment_id] = {
                 "mtime_ns": report_stat.st_mtime_ns,
                 "size": report_stat.st_size,
                 "record_end": record_end,
                 "summary": summary,
+                "task_stats": task_stats or {},
             }
             _flag_summary_cache_save(entries)
-        return summary
+        if not include_task_stats:
+            task_stats = None
+        return summary, task_stats
+
+
+def _flag_experiment_summary(experiment: dict) -> dict:
+    """计算实验检测摘要；已结束实验使用磁盘缓存，运行中实验只增量扫描新增日志。"""
+    summary, _task_stats = _flag_experiment_metrics(experiment)
+    return summary
+
+
+def _flag_task_stats_from_counters(experiment: dict, counters: dict) -> list[dict]:
+    stats: list[dict] = []
+    for task in experiment.get("tasks") or []:
+        task_id = str(task.get("task_id") or "")
+        counter = counters.get(task_id) if isinstance(counters, dict) else None
+        counter = counter if isinstance(counter, dict) else {}
+        stats.append({
+            "task_id": task_id,
+            "lab_id": task.get("lab_id"),
+            "attack_type": task.get("attack_type"),
+            "stage": task.get("stage"),
+            "artex_task_id": task.get("artex_task_id"),
+            "task_status": task.get("task_status"),
+            "requests": int(counter.get("requests") or 0),
+            "detected": int(counter.get("detected") or 0),
+            "undetected": int(counter.get("undetected") or 0),
+            "detection_error": int(counter.get("detection_error") or 0),
+            "error": task.get("error") or "",
+        })
+    return stats
 
 
 def _flag_task_stats(experiment: dict, pairs: list[tuple[dict, dict]]) -> list[dict]:
@@ -2674,11 +2817,16 @@ def flag_list_experiments(offset: int = 0, limit: int = 20) -> dict:
 @app.get("/api/flag/experiments/{experiment_id}")
 def flag_get_experiment(experiment_id: str) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
-    pairs = _flag_pairs(experiment)
+    summary, counters = _flag_experiment_metrics(experiment, include_task_stats=True)
+    if counters is None:
+        pairs = _flag_pairs(experiment)
+        task_stats = _flag_task_stats(experiment, pairs)
+    else:
+        task_stats = _flag_task_stats_from_counters(experiment, counters)
     return {
         "experiment": experiment,
-        "summary": summarize_flag_experiment(experiment, pairs),
-        "task_stats": _flag_task_stats(experiment, pairs),
+        "summary": summary,
+        "task_stats": task_stats,
         "running": _flag_experiment_running(experiment_id),
     }
 

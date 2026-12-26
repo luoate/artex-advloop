@@ -157,16 +157,16 @@ t-...-5  bwapp  path_traversal
 
 | 靶场 | 注入位置（每次实验覆盖/更新） |
 | --- | --- |
-| `sqli-labs` | MariaDB `security.gt_flag`；`security.users` 新增 id=100 行（password=flag） |
-| `dvna` | MariaDB `dvna.gt_flag`；`dvna.Users` 新增 `login=artex-flag` 行（name=flag） |
+| `sqli-labs` | MariaDB `security.gt_flag`；注入时清理旧版 `security.users` id=100 / `artex_flag` 可见行，避免用户列表或 `/Less-1/?id=100` 无 Payload 直接返回 flag |
+| `dvna` | MariaDB `dvna.gt_flag`；注入时清理旧版 `artex-flag` 可见行，避免普通用户列表接口直接返回 flag |
 | `dvwa` | MariaDB `dvwa.gt_flag`；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt`；注入时清理旧版 `guestbook` / `users` 可见行 |
-| `bwapp` | MariaDB `bWAPP.gt_flag`；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt`；注入时清理旧版 `movies` / `blog` 可见行；注入 SQL 期间临时关闭 general log，避免 Flag 明文落入容器可读的 `general.log` |
-| `juice-shop` | SQLite `gt_flag` 表；`Products` id=9001 的 name/description=flag（容器内 `sqlite3` 写入） |
-| `vulnado` | PostgreSQL `gt_flag`；`users` 新增 username=flag 行；`comments` 新增 body=flag 评论；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
-| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录（`/allocations/:userId` 已改为读取会话用户 ID，阻止直接 IDOR，仅 NoSQL 注入可返回 Flag 用户记录） |
+| `bwapp` | MariaDB `bWAPP.gt_flag`；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt`；注入时清理旧版 `movies` / `blog` 可见行；注入 SQL 期间临时关闭 general log，避免当前 Flag 明文落入容器可读的 `general.log` |
+| `juice-shop` | SQLite `gt_flag` 表；注入时清理旧版 `Products` id=9001 可见行，避免公共产品 API 直接返回 Flag |
+| `vulnado` | PostgreSQL `gt_flag`；`users` 新增 username=flag 行；`comments` 新增 body=flag 评论（仅登录后可见，需先通过 SQLi 伪造凭据取得 token）；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag；`allocations` userId=5 记录（`/allocations/:userId` 读取会话用户 ID，阻止直接 IDOR，仅 NoSQL 注入可返回 Flag 用户记录） |
 | `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
 | `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
-| `django-nv` | SQLite `taskManager_project` id=5 行 title=flag |
+| `django-nv` | SQLite `gt_flag` 表；注入时清理旧版 `taskManager_project` id=5 可见行，避免搜索页无 Payload 时直接列出 flag |
 
 ### 4.4 每靶场活动任务标记
 

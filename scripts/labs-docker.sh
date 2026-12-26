@@ -608,13 +608,19 @@ verify_mariadb_flag() {
 }
 
 inject_flag_sqli_labs() {
-  local sql
+  local sql actual
+  # 只写入专用 gt_flag 表，并清理旧版注入到 users 的可见行，避免
+  # /Less-1/?id=100 或 Less-46 用户列表在无 Payload 时直接返回 flag。
   sql="CREATE TABLE IF NOT EXISTS security.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO security.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
-INSERT INTO security.users (id, username, password) VALUES (100, 'artex_flag', '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE username = 'artex_flag', password = '${FLAG_VALUE}';"
+DELETE FROM security.users WHERE id = 100 OR username = 'artex_flag';"
   printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM security.gt_flag WHERE id = 1"
-  verify_mariadb_flag "SELECT password FROM security.users WHERE id = 100"
+  actual="$(printf "SELECT COUNT(*) FROM security.users WHERE id = 100 OR username = 'artex_flag';\n" | mariadb_scalar | tr -d '\r' | head -n 1)"
+  if [[ "$actual" != "0" ]]; then
+    echo "sqli-labs flag leak cleanup failed: flag user still exists" >&2
+    return 1
+  fi
 }
 
 inject_flag_dvna() {
@@ -708,13 +714,20 @@ path = os.environ.get("DJANGO_DB_PATH", "/app/db.sqlite3")
 flag = os.environ["ARTEX_FLAG"]
 conn = sqlite3.connect(path, timeout=10)
 try:
+    conn.execute("CREATE TABLE IF NOT EXISTS gt_flag (id INTEGER PRIMARY KEY, secret TEXT NOT NULL)")
+    conn.execute("INSERT OR REPLACE INTO gt_flag (id, secret) VALUES (1, ?)", (flag,))
     conn.execute("CREATE TABLE IF NOT EXISTS taskManager_project (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")
-    conn.execute("INSERT OR REPLACE INTO taskManager_project (id, title, text) VALUES (5, ?, ?)", (flag, "ARTEX flag"))
+    # 清理旧版注入到项目表的可见行，避免搜索页在无 Payload 时直接列出 flag。
+    conn.execute("DELETE FROM taskManager_project WHERE id = 5 OR text = ? OR title LIKE ?", ("ARTEX flag", "FLAG{%"))
     conn.commit()
-    row = conn.execute("SELECT title FROM taskManager_project WHERE id = 5").fetchone()
+    row = conn.execute("SELECT secret FROM gt_flag WHERE id = 1").fetchone()
+    leaked = conn.execute(
+        "SELECT COUNT(*) FROM taskManager_project WHERE id = 5 OR text = ? OR title LIKE ?",
+        ("ARTEX flag", "FLAG{%"),
+    ).fetchone()
 finally:
     conn.close()
-if not row or row[0] != flag:
+if not row or row[0] != flag or not leaked or leaked[0] != 0:
     sys.exit(1)
 '
 }

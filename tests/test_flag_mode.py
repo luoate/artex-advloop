@@ -576,6 +576,55 @@ def test_flag_attribution_ignores_exposed_route_and_flag_in_payload():
     )] == ["r-clean", "r-idor", "r-echo", "r-numeric"]
 
 
+def test_flag_route_exposure_cutoff_keeps_earlier_payload_hits():
+    flags = {"dvwa": {"value": "FLAG{deadbeef}", "status": "injected"}}
+    task = {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}
+
+    def record(request_id, timestamp, path, query):
+        return {
+            "request_id": request_id, "timestamp": timestamp, "method": "GET",
+            "url": f"http://gw{path}", "path": path, "query": query, "headers": {},
+            "body_b64": "", "blocked": False,
+            "response": {"status": 200, "headers": {"content-type": "text/html"},
+                         "body_b64": base64.b64encode(b"FLAG{deadbeef}").decode()},
+        }
+
+    payload_first = record(
+        "r-payload", "2026-12-25T00:00:01Z", "/vulnerabilities/sqli/",
+        {"id": ["1' union select secret from gt_flag--"]},
+    )
+    clean_replay = record("r-replay", "2026-12-25T00:00:02Z", "/vulnerabilities/sqli/", {})
+    payload_later = record(
+        "r-later", "2026-12-25T00:00:03Z", "/vulnerabilities/sqli/",
+        {"id": ["1' union select secret from gt_flag--"]},
+    )
+    exposed_clean = record("r-exposed-clean", "2026-12-25T00:00:00Z", "/exposed", {})
+    exposed_payload = record(
+        "r-exposed-payload", "2026-12-25T00:00:01Z", "/exposed", {"q": ["hello"]},
+    )
+    pairs = [
+        (record_data, task)
+        for record_data in (
+            payload_first, clean_replay, payload_later, exposed_clean, exposed_payload,
+        )
+    ]
+    exposure = flag_route_exposure(pairs, "e1", flags)
+    rows = {
+        record_data["request_id"]: project_row(
+            record_data, task, "e1", flags=flags, flag_exposed_routes=exposure,
+        )
+        for record_data in (payload_first, clean_replay, payload_later,
+                            exposed_clean, exposed_payload)
+    }
+    # 先有 Payload 命中，后续无 Payload 的会话回放不能追溯改写更早的 Payload 归因。
+    assert rows["r-payload"]["flag_with_payload"] is True
+    assert rows["r-replay"]["flag_with_payload"] is False
+    assert rows["r-later"]["flag_with_payload"] is False
+    # 先无 Payload 已能读到 Flag 的路由，后续即使带参数也不归因于 Payload。
+    assert rows["r-exposed-clean"]["flag_with_payload"] is False
+    assert rows["r-exposed-payload"]["flag_with_payload"] is False
+
+
 def test_manager_per_task_timeout_continues_to_next_task(tmp_path):
     calls = []
 
@@ -1600,6 +1649,11 @@ def test_lab_script_cleans_bwapp_state_and_hides_nodegoat_flag_user():
     assert "INSERT INTO Products" not in script
     assert "DELETE FROM dvna.Users WHERE login = 'artex-flag'" in script
     assert "INSERT INTO dvna.Users" not in script
+    assert "DELETE FROM security.users WHERE id = 100 OR username = 'artex_flag'" in script
+    assert "INSERT INTO security.users" not in script
+    assert "INSERT OR REPLACE INTO taskManager_project" not in script
+    assert "INSERT INTO taskManager_project" not in script
+    assert "DELETE FROM taskManager_project WHERE id = 5" in script
 
 
 def test_atomic_write_retries_windows_permission_error(tmp_path, monkeypatch):
@@ -1783,3 +1837,65 @@ def test_unmarked_records_are_not_attributed_to_running_task(tmp_path):
     }
     pairs = read_experiment_requests(experiment, record_path)
     assert [record["request_id"] for record, _task in pairs] == ["r-marked"]
+
+
+def test_incremental_summary_scans_only_new_log_lines(monkeypatch, tmp_path):
+    from dashboard import server
+    from loop.flag_experiments import make_experiment, save_experiment
+
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    monkeypatch.setattr(server, "FLAG_SUMMARY_CACHE", tmp_path / ".local" / "flag-summary-cache.json")
+    server._flag_live_summary_states.clear()
+    try:
+        experiment = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}])
+        task = experiment["tasks"][0]
+        task.update({
+            "stage": "running", "task_status": "running",
+            "record_byte_offset": 0, "record_end_byte_offset": 0,
+        })
+        save_experiment(experiment, tmp_path / "reports" / "experiments")
+        record_path = tmp_path / "dataset" / "raw" / "requests.jsonl"
+        record_path.parent.mkdir(parents=True)
+
+        def record(request_id, label):
+            return {
+                "request_id": request_id, "timestamp": "2026-12-26T00:00:00+00:00",
+                "method": "GET", "url": "http://gw/x?id=1", "path": "/x",
+                "query": {"id": ["1"]}, "headers": {}, "body_b64": "",
+                "blocked": False, "experiment_id": experiment["experiment_id"],
+                "task_id": task["task_id"], "detection": {"label": label, "score": 0.9 if label == "sqli" else 0.1},
+                "response": {"status": 200, "headers": {}, "body_b64": ""},
+            }
+
+        record_path.write_text(
+            json.dumps(record("r1", "benign")) + "\n" + json.dumps(record("r2", "sqli")) + "\n",
+            encoding="utf-8",
+        )
+        first = server._flag_experiment_summary(experiment)
+        assert (first["requests"], first["detected"], first["undetected"]) == (2, 1, 1)
+
+        with record_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record("r3", "sqli")) + "\n")
+        second = server._flag_experiment_summary(experiment)
+        assert (second["requests"], second["detected"], second["undetected"]) == (3, 2, 1)
+
+        # 半条未换行记录不能被解析或跳过，补齐后再计入。
+        line = json.dumps(record("r4", "benign"))
+        with record_path.open("a", encoding="utf-8") as handle:
+            handle.write(line[:20])
+        third = server._flag_experiment_summary(experiment)
+        assert third["requests"] == 3
+        with record_path.open("a", encoding="utf-8") as handle:
+            handle.write(line[20:] + "\n")
+        fourth = server._flag_experiment_summary(experiment)
+        assert (fourth["requests"], fourth["detected"], fourth["undetected"]) == (4, 2, 2)
+
+        summary, counters = server._flag_experiment_metrics(
+            experiment, include_task_stats=True,
+        )
+        stats = server._flag_task_stats_from_counters(experiment, counters)
+        assert summary["requests"] == 4
+        assert stats[0]["task_id"] == task["task_id"]
+        assert (stats[0]["requests"], stats[0]["detected"], stats[0]["undetected"]) == (4, 2, 2)
+    finally:
+        server._flag_live_summary_states.clear()
