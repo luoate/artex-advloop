@@ -1482,8 +1482,8 @@ def test_flag_experiment_manager_injects_before_tasks_and_hides_value_from_promp
         events.append(("stop", lab_id))
         return {"ok": True, "running": False}
 
-    def inject_flag(lab_id, value):
-        injections.append((lab_id, value))
+    def inject_flag(lab_id, value, attack_types=None):
+        injections.append((lab_id, value, list(attack_types or [])))
         events.append(("inject", lab_id, value))
         return {"ok": True, "lab_id": lab_id, "error": "", "output": "injected"}
 
@@ -1513,9 +1513,11 @@ def test_flag_experiment_manager_injects_before_tasks_and_hides_value_from_promp
         "start", "inject", "task", "task", "stop",
         "start", "inject", "task", "stop",
     ]
-    assert [lab for lab, _value in injections] == ["dvwa", "bwapp"]
+    assert [item[0] for item in injections] == ["dvwa", "bwapp"]
     assert injections[0][1] == experiment["flags"]["dvwa"]["value"]
     assert injections[1][1] == experiment["flags"]["bwapp"]["value"]
+    assert injections[0][2] == ["sqli", "xss"]
+    assert injections[1][2] == ["ssrf"]
     assert all("自动生成并注入" in goal and "拿到 flag" in goal for goal in goals)
     assert all(flag_value not in goal for flag_value in (injections[0][1], injections[1][1]) for goal in goals)
     for lab_id in ("dvwa", "bwapp"):
@@ -1546,7 +1548,7 @@ def test_flag_experiment_manager_resets_lab_between_tasks(tmp_path):
         lab_stop=lambda lab_id: events.append(("stop", lab_id)) or {"ok": True, "running": False},
         target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
         record_path=tmp_path / "requests.jsonl",
-        inject_flag=lambda lab_id, value: events.append(("inject", lab_id, value)) or {
+        inject_flag=lambda lab_id, value, attack_types=None: events.append(("inject", lab_id, value)) or {
             "ok": True, "lab_id": lab_id, "error": "", "output": "injected",
         },
         task_reset=lambda lab_id: events.append(("reset", lab_id)) or {"ok": True, "running": True},
@@ -1581,7 +1583,7 @@ def test_flag_injection_failure_fails_closed_and_stops_lab(tmp_path):
         lab_stop=lambda lab_id: stopped.append(lab_id) or {"ok": True, "running": False},
         target_for_lab=lambda lab_id: f"http://lab/{lab_id}",
         record_path=tmp_path / "requests.jsonl",
-        inject_flag=lambda lab_id, value: {"ok": False, "error": "database unavailable"},
+        inject_flag=lambda lab_id, value, attack_types=None: {"ok": False, "error": "database unavailable"},
         experiment_dir=tmp_path / "experiments",
         active_tasks_dir=tmp_path / "active-tasks",
         poll_interval_s=0.01,
@@ -1611,7 +1613,7 @@ def test_flag_injection_exception_fails_closed(tmp_path):
         def wait_terminal(self, task_id, **kwargs):
             return {"status": "done"}
 
-    def inject_flag(lab_id, value):
+    def inject_flag(lab_id, value, attack_types=None):
         raise RuntimeError("wsl unavailable")
 
     manager = FlagExperimentManager(
@@ -1689,6 +1691,29 @@ def test_flag_injections_do_not_expose_flags_without_payload():
     assert 'password: flag, isAdmin: true' in script
     assert 'password: \\"x\\"' not in script
     assert "user.password === flag" in script
+    # Flag 落点按攻击类型选择；未选中的落点清理旧文件。
+    assert "flag_target_enabled db" in script
+    assert "flag_target_enabled file" in script
+    assert "clear_canary_secret" in script
+
+
+def test_lab_registry_inject_flag_passes_attack_type_targets(monkeypatch):
+    from dashboard import labs
+
+    calls = []
+
+    def fake_run(script, timeout=180):
+        calls.append(script)
+        return {"ok": True, "error": "", "output": ""}
+
+    monkeypatch.setattr(labs, "_run", fake_run)
+    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["command_injection"])["ok"] is True
+    assert calls[-1].endswith("'file'")
+    assert "db,file" not in calls[-1]
+    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["sqli"])["ok"] is True
+    assert calls[-1].endswith("'db'")
+    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["sqli", "path_traversal"])["ok"] is True
+    assert calls[-1].endswith("'db,file'")
 
 
 def test_atomic_write_retries_windows_permission_error(tmp_path, monkeypatch):
@@ -1764,6 +1789,7 @@ def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):
     script, timeout = calls[0]
     assert "scripts/labs-docker.sh" in script
     assert "dvwa" in script and "inject-flag" in script and "FLAG{0123abcd}" in script
+    assert "db,file" in script
     assert timeout == 120
 
     assert labs.inject_flag("dvwa", "not-a-flag")["ok"] is False

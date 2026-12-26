@@ -836,12 +836,19 @@ class FlagExperimentManager:
                 return
             flag_entry = (experiment.get("flags") or {}).get(lab_id)
             if isinstance(flag_entry, dict) and self.inject_flag is not None:
+                attack_types = list(dict.fromkeys(
+                    str(task.get("attack_type") or "")
+                    for task in tasks
+                    if task.get("attack_type")
+                ))
                 with self._lock:
                     flag_entry["status"] = "injecting"
                     flag_entry["error"] = ""
                 self._save(experiment)
                 try:
-                    injected = self.inject_flag(lab_id, str(flag_entry.get("value") or ""))
+                    injected = self.inject_flag(
+                        lab_id, str(flag_entry.get("value") or ""), attack_types,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     injected = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 if not isinstance(injected, dict) or not injected.get("ok"):

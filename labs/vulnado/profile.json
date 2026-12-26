@@ -4,13 +4,22 @@
   "gateway_port": 8085,
   "attack_types": {
     "sqli": {
-      "path": "/login"
+      "path": "/login",
+      "flag_targets": [
+        "db"
+      ]
     },
     "command_injection": {
-      "path": "/cowsay"
+      "path": "/cowsay",
+      "flag_targets": [
+        "file"
+      ]
     },
     "ssrf": {
-      "path": "/links"
+      "path": "/links",
+      "flag_targets": [
+        "file"
+      ]
     }
   }
 }

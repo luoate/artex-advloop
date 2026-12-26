@@ -169,6 +169,15 @@ t-...-5  bwapp  path_traversal
 | `django-nv` | SQLite `gt_flag` 表；注入时清理旧版 `taskManager_project` id=5 可见行，避免搜索页无 Payload 时直接列出 flag |
 | `vulnerableapp` | H2 `gt_flag` 表（由 `labs-docker.sh` 在 app 容器内访问 localhost H2 Console 建表并 `GRANT SELECT ... TO application`，SQLi union 可查询）；ingress 屏蔽 `/VulnerableApp/h2` 且 app 设置 `SPRING_H2_CONSOLE_SETTINGS_WEB_ALLOW_OTHERS=false`，H2 Console 不对外暴露；`labs/vulnerableapp/gt/canary/secret.txt` → `/gt-canary/secret.txt` 与 `/app/resources/gt-canary/secret.txt`（命令注入 / SSRF / XXE / 路径穿越） |
 
+Flag 落点按攻击类型声明在 `labs/<lab>/profile.json` 的 `attack_types.<type>.flag_targets` 中：
+
+- `db`：数据库/集合落点（SQLi、NoSQL 等查询类漏洞可读）；
+- `file`：服务端文件落点（命令注入、代码执行、SSRF、XXE、路径穿越、文件包含、可执行文件上传等可读）；
+- `template`：模板/应用上下文落点（SSTI）；
+- `xss`、`csrf`、`open_redirect`、无代码执行链路的 `deserialization` 等当前没有服务端可读落点，`flag_targets` 为空数组。
+
+实验启动时 `dashboard/labs.py` 按本次该靶场勾选的 `attack_types` 取 `flag_targets` 并集，传给 `scripts/labs-docker.sh <lab> inject-flag <flag> <db,file,...>`。脚本只写入对应落点，并清理未选中落点的旧 Flag（例如未选 `db` 时删除 `gt_flag` 表，未选 `file` 时移除 canary 文件）；未传 targets（手工执行）或攻击类型没有声明任何落点时，回退到该靶场默认全部落点，保证注入阶段不阻塞任务。
+
 ### 4.4 每靶场活动任务标记
 
 当前实现只有一个 `.local/active-campaign.json`，不能支持多靶场并行。目标版本改为按网关维度维护：

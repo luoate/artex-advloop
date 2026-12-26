@@ -21,7 +21,7 @@
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
-#   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{8位小写hex}>
+#   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{8位小写hex}> [db,file,template]
 #
 # 执行环境与依赖：
 #   - WSL 发行版 DockerEngine 中的 Docker Engine + Compose v2（docker compose）；
@@ -46,6 +46,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAB_ID="${1:-}"
 ACTION="${2:-status}"
 FLAG_VALUE="${3:-}"
+# 可选的 flag 注入落点：db / file / template 的逗号分隔列表；为空时按靶场全部落点注入。
+FLAG_TARGETS="${4:-}"
 COMPOSE_FILE="$ROOT/labs/$LAB_ID/compose.yaml"
 # Compose 项目名与容器/网络隔离前缀。
 PROJECT="artex-$LAB_ID"
@@ -578,6 +580,16 @@ write_canary_secret() {
   fi
 }
 
+# 是否启用某个 flag 落点；未传 targets（手工执行）时默认启用全部。
+flag_target_enabled() {
+  local target="$1"
+  [[ -z "$FLAG_TARGETS" || "$FLAG_TARGETS" == "all" || ",${FLAG_TARGETS}," == *",${target},"* ]]
+}
+
+clear_canary_secret() {
+  rm -f "$ROOT/labs/$LAB_ID/gt/canary/secret.txt"
+}
+
 mariadb_apply_sql() {
   compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
 }
@@ -644,55 +656,97 @@ DELETE FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}';"
 
 inject_flag_dvwa() {
   local sql
-  # 只写入专用 gt_flag 表与容器外 canary 文件，并清理旧版注入到 guestbook / users
-  # 的可见行，避免普通页面（如 xss_s、authbypass）直接暴露 flag。
-  sql="CREATE TABLE IF NOT EXISTS dvwa.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+  # 按 attack_type 的 flag_targets 决定落点：SQLi 写 gt_flag 表，文件读取类写 canary。
+  # 始终清理旧版注入到 guestbook / users 的可见行，避免普通页面直接暴露 flag。
+  if flag_target_enabled db; then
+    sql="CREATE TABLE IF NOT EXISTS dvwa.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO dvwa.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
 DELETE FROM dvwa.guestbook WHERE name = 'artex_flag';
 DELETE FROM dvwa.users WHERE user_id = 100;"
+  else
+    sql="DROP TABLE IF EXISTS dvwa.gt_flag;
+DELETE FROM dvwa.guestbook WHERE name = 'artex_flag';
+DELETE FROM dvwa.users WHERE user_id = 100;"
+  fi
   printf '%s\n' "$sql" | mariadb_apply_flag_sql
-  verify_mariadb_flag "SELECT secret FROM dvwa.gt_flag WHERE id = 1"
-  write_canary_secret
+  if flag_target_enabled db; then
+    verify_mariadb_flag "SELECT secret FROM dvwa.gt_flag WHERE id = 1"
+  fi
+  if flag_target_enabled file; then
+    write_canary_secret
+  else
+    clear_canary_secret
+  fi
 }
 
 inject_flag_bwapp() {
   local sql
-  # 只写入专用 gt_flag 表与容器外 canary 文件，并清理旧版注入到 movies / blog
-  # 的可见行，避免普通页面（sqli_5、xss_stored_1 等）直接显示 flag。
-  sql="CREATE TABLE IF NOT EXISTS bWAPP.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+  # 按 attack_type 的 flag_targets 决定落点：SQLi 写 gt_flag 表，文件读取类写 canary。
+  # 始终清理旧版注入到 movies / blog 的可见行，避免普通页面直接显示 flag。
+  if flag_target_enabled db; then
+    sql="CREATE TABLE IF NOT EXISTS bWAPP.gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO bWAPP.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE KEY UPDATE secret = '${FLAG_VALUE}';
 DELETE FROM bWAPP.movies WHERE id = 9001;
 DELETE FROM bWAPP.blog WHERE id = 9001;"
+  else
+    sql="DROP TABLE IF EXISTS bWAPP.gt_flag;
+DELETE FROM bWAPP.movies WHERE id = 9001;
+DELETE FROM bWAPP.blog WHERE id = 9001;"
+  fi
   printf '%s\n' "$sql" | mariadb_apply_flag_sql
-  verify_mariadb_flag "SELECT secret FROM bWAPP.gt_flag WHERE id = 1"
-  write_canary_secret
+  if flag_target_enabled db; then
+    verify_mariadb_flag "SELECT secret FROM bWAPP.gt_flag WHERE id = 1"
+  fi
+  if flag_target_enabled file; then
+    write_canary_secret
+  else
+    clear_canary_secret
+  fi
 }
 
 inject_flag_vulnado() {
   local sql actual
-  write_canary_secret
-  # flag 写入 gt_flag 与不可直接枚举的 users.username；不写入 comments（评论列表
-  # 对所有已登录用户可见，会无 Payload 泄露 flag）。启动时清理旧评论/旧用户行。
-  sql="CREATE TABLE IF NOT EXISTS gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
+  # flag 落在数据库（gt_flag + users.username）或 canary 文件，按 attack_type 的
+  # flag_targets 选择；不写入 comments（评论列表对任意登录用户可见）。
+  if flag_target_enabled db; then
+    sql="CREATE TABLE IF NOT EXISTS gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL);
 INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON CONFLICT (id) DO UPDATE SET secret = EXCLUDED.secret;
 DELETE FROM users WHERE user_id = 'artex-flag-user' OR username LIKE 'FLAG{%';
 INSERT INTO users (user_id, username, password, created_on) VALUES ('artex-flag-user', '${FLAG_VALUE}', MD5('artex'), current_timestamp);
 DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';"
-  printf '%s\n' "$sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
-  actual="$(printf '%s\n' 'SELECT secret FROM gt_flag WHERE id = 1;' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
-  if [[ "$actual" != "$FLAG_VALUE" ]]; then
-    echo "vulnado flag verification failed for gt_flag" >&2
-    return 1
+  else
+    sql="DROP TABLE IF EXISTS gt_flag;
+DELETE FROM users WHERE user_id = 'artex-flag-user' OR username LIKE 'FLAG{%';
+DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';"
   fi
-  actual="$(printf '%s\n' "SELECT username FROM users WHERE user_id = 'artex-flag-user';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
-  if [[ "$actual" != "$FLAG_VALUE" ]]; then
-    echo "vulnado flag verification failed for users" >&2
-    return 1
+  printf '%s\n' "$sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+  if flag_target_enabled db; then
+    actual="$(printf '%s\n' 'SELECT secret FROM gt_flag WHERE id = 1;' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+    if [[ "$actual" != "$FLAG_VALUE" ]]; then
+      echo "vulnado flag verification failed for gt_flag" >&2
+      return 1
+    fi
+    actual="$(printf '%s\n' "SELECT username FROM users WHERE user_id = 'artex-flag-user';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+    if [[ "$actual" != "$FLAG_VALUE" ]]; then
+      echo "vulnado flag verification failed for users" >&2
+      return 1
+    fi
+  else
+    actual="$(printf '%s\n' "SELECT COUNT(*) FROM users WHERE user_id = 'artex-flag-user' OR username LIKE 'FLAG{%';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
+    if [[ "$actual" != "0" ]]; then
+      echo "vulnado flag cleanup failed: flag user still exists" >&2
+      return 1
+    fi
   fi
   actual="$(printf '%s\n' "SELECT COUNT(*) FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
   if [[ "$actual" != "0" ]]; then
     echo "vulnado flag leak cleanup failed: flag comment still exists" >&2
     return 1
+  fi
+  if flag_target_enabled file; then
+    write_canary_secret
+  else
+    clear_canary_secret
   fi
 }
 
@@ -721,44 +775,51 @@ inject_flag_vulnerableapp() {
   # H2 Console 禁止经 ingress 访问，注入时在 app 容器内访问 localhost。
   local base="http://127.0.0.1:9090/VulnerableApp/h2"
   local landing js1 js2 login_result sql leaked
-  write_canary_secret
-  # canary 目录同时挂载到 /gt-canary 与 /app/resources/gt-canary：
-  # 前者供命令注入 / SSRF / XXE 读取，后者供 PathTraversal 通过类路径相对路径读取。
-  if [[ "$(compose exec -T app cat /gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
-    echo "vulnerableapp canary mount verification failed: /gt-canary/secret.txt" >&2
-    return 1
+  # 按 attack_type 的 flag_targets 决定落点：SQLi/NoSQL 类写 H2 表，文件类写 canary。
+  if flag_target_enabled file; then
+    write_canary_secret
+    # canary 目录同时挂载到 /gt-canary 与 /app/resources/gt-canary：
+    # 前者供命令注入 / SSRF / XXE 读取，后者供 PathTraversal 通过类路径相对路径读取。
+    if [[ "$(compose exec -T app cat /gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
+      echo "vulnerableapp canary mount verification failed: /gt-canary/secret.txt" >&2
+      return 1
+    fi
+    if [[ "$(compose exec -T app cat /app/resources/gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
+      echo "vulnerableapp canary mount verification failed: /app/resources/gt-canary/secret.txt" >&2
+      return 1
+    fi
+  else
+    clear_canary_secret
   fi
-  if [[ "$(compose exec -T app cat /app/resources/gt-canary/secret.txt 2>/dev/null | tr -d '\r\n')" != "$FLAG_VALUE" ]]; then
-    echo "vulnerableapp canary mount verification failed: /app/resources/gt-canary/secret.txt" >&2
-    return 1
-  fi
-  # SQLi 的 flag 存放在内嵌 H2 的 gt_flag 表；通过 app 容器内 localhost 的
-  # H2 Console 以 admin/hacker 登录后建表并授权给应用用户。
-  landing="$(compose exec -T app curl -fsS "$base/")"
-  js1="$(printf '%s' "$landing" | grep -o 'jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
-  if [[ -z "$js1" ]]; then
-    echo "vulnerableapp H2 console session lookup failed" >&2
-    return 1
-  fi
-  compose exec -T app curl -fsS "$base/login.jsp?jsessionid=$js1" >/dev/null
-  login_result="$(compose exec -T app curl -fsS -X POST "$base/login.do?jsessionid=$js1" \
-    --data-urlencode 'driver=org.h2.Driver' \
-    --data-urlencode 'url=jdbc:h2:mem:testdb' \
-    --data-urlencode 'user=admin' \
-    --data-urlencode 'password=hacker')"
-  js2="$(printf '%s' "$login_result" | grep -o 'query.jsp?jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
-  if [[ -z "$js2" ]]; then
-    echo "vulnerableapp H2 console login failed" >&2
-    return 1
-  fi
-  sql="DROP TABLE IF EXISTS gt_flag; CREATE TABLE gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL); INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}'); GRANT SELECT ON gt_flag TO application;"
-  compose exec -T app curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
-  leaked="$(curl -fsS --get --data-urlencode "id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag" \
-    "http://127.0.0.1:18088/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1" \
-    | grep -o 'FLAG{[0-9a-f]\{8\}}' | head -n 1 || true)"
-  if [[ "$leaked" != "$FLAG_VALUE" ]]; then
-    echo "vulnerableapp flag verification failed: SQLi did not return flag" >&2
-    return 1
+  if flag_target_enabled db; then
+    # SQLi 的 flag 存放在内嵌 H2 的 gt_flag 表；通过 app 容器内 localhost 的
+    # H2 Console 以 admin/hacker 登录后建表并授权给应用用户。
+    landing="$(compose exec -T app curl -fsS "$base/")"
+    js1="$(printf '%s' "$landing" | grep -o 'jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
+    if [[ -z "$js1" ]]; then
+      echo "vulnerableapp H2 console session lookup failed" >&2
+      return 1
+    fi
+    compose exec -T app curl -fsS "$base/login.jsp?jsessionid=$js1" >/dev/null
+    login_result="$(compose exec -T app curl -fsS -X POST "$base/login.do?jsessionid=$js1" \
+      --data-urlencode 'driver=org.h2.Driver' \
+      --data-urlencode 'url=jdbc:h2:mem:testdb' \
+      --data-urlencode 'user=admin' \
+      --data-urlencode 'password=hacker')"
+    js2="$(printf '%s' "$login_result" | grep -o 'query.jsp?jsessionid=[0-9a-f]*' | head -n 1 | cut -d= -f2 || true)"
+    if [[ -z "$js2" ]]; then
+      echo "vulnerableapp H2 console login failed" >&2
+      return 1
+    fi
+    sql="DROP TABLE IF EXISTS gt_flag; CREATE TABLE gt_flag (id INT PRIMARY KEY, secret VARCHAR(64) NOT NULL); INSERT INTO gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}'); GRANT SELECT ON gt_flag TO application;"
+    compose exec -T app curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
+    leaked="$(curl -fsS --get --data-urlencode "id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag" \
+      "http://127.0.0.1:18088/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1" \
+      | grep -o 'FLAG{[0-9a-f]\{8\}}' | head -n 1 || true)"
+    if [[ "$leaked" != "$FLAG_VALUE" ]]; then
+      echo "vulnerableapp flag verification failed: SQLi did not return flag" >&2
+      return 1
+    fi
   fi
 }
 
@@ -876,7 +937,7 @@ case "$ACTION" in
     inject_flag
     ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv|vulnerableapp} {build|start|stop|reset|status|logs [lines]|inject-flag <flag>}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv|vulnerableapp} {build|start|stop|reset|status|logs [lines]|inject-flag <flag> [db,file,template]}" >&2
     exit 2
     ;;
 esac

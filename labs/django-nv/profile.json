@@ -4,7 +4,10 @@
   "gateway_port": 8091,
   "attack_types": {
     "sqli": {
-      "path": "/taskManager/search/"
+      "path": "/taskManager/search/",
+      "flag_targets": [
+        "db"
+      ]
     }
   }
 }

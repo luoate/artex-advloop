@@ -4,7 +4,10 @@
   "gateway_port": 8087,
   "attack_types": {
     "nosql": {
-      "path": "/allocations/2"
+      "path": "/allocations/2",
+      "flag_targets": [
+        "db"
+      ]
     }
   }
 }

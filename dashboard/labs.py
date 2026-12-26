@@ -587,11 +587,46 @@ def stop_for_experiment(lab_id: str) -> dict:
     return result
 
 
-def inject_flag(lab_id: str, flag: str) -> dict:
+# Flag 注入落点类型：db=数据库/集合，file=服务端可读文件（canary），
+# template=模板/应用上下文。清单中每个攻击类型通过 flag_targets 声明可用落点。
+FLAG_TARGET_VALUES = frozenset({"db", "file", "template"})
+
+
+def attack_flag_targets(
+    lab_id: str, attack_types: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """按攻击类型解析需要注入的 Flag 落点，保持清单声明顺序去重。
+
+    attack_types 为空时返回该靶场清单中全部攻击类型允许的并集。
+    """
+    sections = lab_attack_types(lab_id)
+    selected = [str(item) for item in attack_types] if attack_types else list(sections)
+    targets: list[str] = []
+    for kind in selected:
+        section = sections.get(kind)
+        if not isinstance(section, dict):
+            continue
+        raw_targets = section.get("flag_targets")
+        if not isinstance(raw_targets, list):
+            continue
+        for target in raw_targets:
+            if (
+                isinstance(target, str)
+                and target in FLAG_TARGET_VALUES
+                and target not in targets
+            ):
+                targets.append(target)
+    return targets
+
+
+def inject_flag(
+    lab_id: str, flag: str, attack_types: list[str] | tuple[str, ...] | None = None,
+) -> dict:
     """把实验唯一 flag 注入已启动的本地靶场，失败返回 ok=False。
 
     实际注入逻辑位于 ``scripts/labs-docker.sh inject-flag``：数据库类靶场写入
-    SQL 表/业务行，文件类漏洞写入共享 canary 文件，SSTI/WebGoat 等写应用读取位置。
+    SQL 表/业务行，文件类漏洞写入共享 canary 文件，模板类写入应用读取位置。
+    ``attack_types`` 决定注入哪些落点（由 profile.json 的 flag_targets 声明）；
     注入命令会校验写入结果，避免命令成功但 flag 未落盘时继续启动任务。
     """
     spec = CATALOG.get(lab_id)
@@ -602,10 +637,13 @@ def inject_flag(lab_id: str, flag: str) -> dict:
     value = str(flag or "").strip()
     if not re.fullmatch(r"FLAG\{[0-9a-f]{8}\}", value):
         return {"ok": False, "error": "flag 格式非法", "lab_id": lab_id}
+    targets = attack_flag_targets(lab_id, attack_types)
     script = (
         f"bash {_quote(_wsl_root() + '/scripts/labs-docker.sh')} "
         f"{_quote(lab_id)} inject-flag {_quote(value)}"
     )
+    if targets:
+        script += f" {_quote(','.join(targets))}"
     result = _run(script, timeout=120)
     result.update({"lab_id": lab_id, "ok": bool(result.get("ok"))})
     return result

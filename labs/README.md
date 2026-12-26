@@ -24,6 +24,8 @@ SQLi-Labs、DVNA、DVWA、bWAPP、Vulnado、NodeGoat、Flask SSTI、WebGoat、Dj
 
 所有靶场（含尚未接入的候选靶场）统一登记在 [`labs/catalog.json`](catalog.json)，
 记录包含技术栈、数据库、场景、网关端口与真值接入方式。所有靶场服务默认关闭。
+每个已接入靶场的 `profile.json` 还在各攻击类型下声明 `flag_targets`（`db` / `file` / `template`），
+实验启动时按所选攻击类型取并集注入对应的 Flag 落点；`xss`、`csrf`、`open_redirect` 等没有服务端可读落点的类型为空数组。
 创建实验时选择已接入靶场，系统会自动启动；一轮 campaign 结束或被停止后会自动关闭。
 控制台「环境与设置」对每个已接入靶场提供一个启动/关闭开关和一个重置按钮：
 

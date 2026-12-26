@@ -4,7 +4,10 @@
   "gateway_port": 8089,
   "attack_types": {
     "sqli": {
-      "path": "/WebGoat/SqlInjection/assignment5a"
+      "path": "/WebGoat/SqlInjection/assignment5a",
+      "flag_targets": [
+        "db"
+      ]
     }
   }
 }

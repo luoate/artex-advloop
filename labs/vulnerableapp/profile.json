@@ -4,31 +4,50 @@
   "gateway_port": 8093,
   "attack_types": {
     "sqli": {
-      "path": "/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1"
+      "path": "/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1",
+      "flag_targets": [
+        "db"
+      ]
     },
     "xss": {
-      "path": "/VulnerableApp/XSSWithHtmlTagInjection/LEVEL_1"
+      "path": "/VulnerableApp/XSSWithHtmlTagInjection/LEVEL_1",
+      "flag_targets": []
     },
     "command_injection": {
-      "path": "/VulnerableApp/CommandInjection/LEVEL_1"
+      "path": "/VulnerableApp/CommandInjection/LEVEL_1",
+      "flag_targets": [
+        "file"
+      ]
     },
     "ssrf": {
-      "path": "/VulnerableApp/SSRFVulnerability/LEVEL_1"
+      "path": "/VulnerableApp/SSRFVulnerability/LEVEL_1",
+      "flag_targets": [
+        "file"
+      ]
     },
     "xxe": {
-      "path": "/VulnerableApp/XXEVulnerability/LEVEL_1"
+      "path": "/VulnerableApp/XXEVulnerability/LEVEL_1",
+      "flag_targets": [
+        "file"
+      ]
     },
     "path_traversal": {
-      "path": "/VulnerableApp/PathTraversal/LEVEL_1"
+      "path": "/VulnerableApp/PathTraversal/LEVEL_1",
+      "flag_targets": [
+        "file"
+      ]
     },
     "file_upload": {
-      "path": "/VulnerableApp/UnrestrictedFileUpload/LEVEL_1"
+      "path": "/VulnerableApp/UnrestrictedFileUpload/LEVEL_1",
+      "flag_targets": []
     },
     "open_redirect": {
-      "path": "/VulnerableApp/Http3xxStatusCodeBasedInjection/LEVEL_1"
+      "path": "/VulnerableApp/Http3xxStatusCodeBasedInjection/LEVEL_1",
+      "flag_targets": []
     },
     "deserialization": {
-      "path": "/VulnerableApp/InsecureDeserialization/LEVEL_1"
+      "path": "/VulnerableApp/InsecureDeserialization/LEVEL_1",
+      "flag_targets": []
     }
   }
 }

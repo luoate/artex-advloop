@@ -29,6 +29,12 @@ def test_shipped_profiles_declare_runtime_config():
                     assert isinstance(config.get("path"), str) and config["path"], (lab_id, attack_type, level)
             else:
                 assert isinstance(section.get("path"), str) and section["path"], (lab_id, attack_type)
+            flag_targets = section.get("flag_targets")
+            assert isinstance(flag_targets, list), (lab_id, attack_type)
+            assert all(
+                isinstance(target, str) and target in labs.FLAG_TARGET_VALUES
+                for target in flag_targets
+            ), (lab_id, attack_type, flag_targets)
         if lab_id in ("dvwa", "bwapp"):
             assert manifest.get("default_security_level") == "low"
     assert manifests["dvwa"]["attack_types"]["sqli"]["security_levels"]["high"]["path"] == "/vulnerabilities/sqli/session-input.php"
@@ -38,6 +44,18 @@ def test_shipped_profiles_declare_runtime_config():
     assert manifests["vulnerableapp"]["gateway_port"] == 8093
     assert manifests["vulnerableapp"]["attack_types"]["sqli"]["path"] == "/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1"
     assert manifests["vulnerableapp"]["attack_types"]["command_injection"]["path"] == "/VulnerableApp/CommandInjection/LEVEL_1"
+
+
+def test_attack_flag_targets_follow_attack_type():
+    """profile.json 的 flag_targets 按攻击类型决定注入落点。"""
+    assert labs.attack_flag_targets("dvwa", ["sqli"]) == ["db"]
+    assert labs.attack_flag_targets("dvwa", ["command_injection"]) == ["file"]
+    assert labs.attack_flag_targets("dvwa", ["sqli", "path_traversal"]) == ["db", "file"]
+    assert labs.attack_flag_targets("dvwa", ["xss"]) == []
+    assert labs.attack_flag_targets("vulnerableapp", ["sqli"]) == ["db"]
+    assert labs.attack_flag_targets("vulnerableapp", ["command_injection", "ssrf"]) == ["file"]
+    assert labs.attack_flag_targets("ssti") == ["template"]
+    assert labs.attack_flag_targets("dvwa") == ["db", "file"]
 
 
 

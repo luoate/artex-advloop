@@ -4,10 +4,14 @@
   "gateway_port": 8083,
   "attack_types": {
     "sqli": {
-      "path": "/rest/products/search"
+      "path": "/rest/products/search",
+      "flag_targets": [
+        "db"
+      ]
     },
     "xss": {
-      "path": "/search"
+      "path": "/search",
+      "flag_targets": []
     }
   }
 }

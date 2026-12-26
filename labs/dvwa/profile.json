@@ -18,7 +18,10 @@
         "high": {
           "path": "/vulnerabilities/sqli/session-input.php"
         }
-      }
+      },
+      "flag_targets": [
+        "db"
+      ]
     },
     "xss": {
       "security_levels": {
@@ -31,7 +34,8 @@
         "high": {
           "path": "/vulnerabilities/xss_r/"
         }
-      }
+      },
+      "flag_targets": []
     },
     "command_injection": {
       "security_levels": {
@@ -44,7 +48,10 @@
         "high": {
           "path": "/vulnerabilities/exec/"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "ssrf": {
       "security_levels": {
@@ -57,7 +64,10 @@
         "high": {
           "path": "/vulnerabilities/fi/"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "path_traversal": {
       "security_levels": {
@@ -70,7 +80,10 @@
         "high": {
           "path": "/vulnerabilities/fi/"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "file_upload": {
       "security_levels": {
@@ -83,7 +96,10 @@
         "high": {
           "path": "/vulnerabilities/upload/"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "open_redirect": {
       "security_levels": {
@@ -96,10 +112,12 @@
         "high": {
           "path": "/vulnerabilities/open_redirect/source/high.php"
         }
-      }
+      },
+      "flag_targets": []
     },
     "csrf": {
-      "path": "/vulnerabilities/csrf/"
+      "path": "/vulnerabilities/csrf/",
+      "flag_targets": []
     }
   }
 }

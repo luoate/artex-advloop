@@ -15,7 +15,10 @@
         "high": {
           "path": "/sqli_1.php"
         }
-      }
+      },
+      "flag_targets": [
+        "db"
+      ]
     },
     "xss": {
       "security_levels": {
@@ -28,7 +31,8 @@
         "high": {
           "path": "/xss_get.php"
         }
-      }
+      },
+      "flag_targets": []
     },
     "command_injection": {
       "security_levels": {
@@ -41,7 +45,10 @@
         "high": {
           "path": "/commandi.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "ssrf": {
       "security_levels": {
@@ -54,7 +61,10 @@
         "high": {
           "path": "/xxe-2.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "xxe": {
       "security_levels": {
@@ -67,7 +77,10 @@
         "high": {
           "path": "/xxe-2.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "path_traversal": {
       "security_levels": {
@@ -80,7 +93,10 @@
         "high": {
           "path": "/directory_traversal_1.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "file_upload": {
       "security_levels": {
@@ -93,7 +109,10 @@
         "high": {
           "path": "/unrestricted_file_upload.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "code_execution": {
       "security_levels": {
@@ -106,7 +125,10 @@
         "high": {
           "path": "/php_eval.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     },
     "file_inclusion": {
       "security_levels": {
@@ -119,7 +141,10 @@
         "high": {
           "path": "/rlfi.php"
         }
-      }
+      },
+      "flag_targets": [
+        "file"
+      ]
     }
   }
 }

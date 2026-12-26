@@ -4,7 +4,10 @@
   "gateway_port": 8080,
   "attack_types": {
     "sqli": {
-      "path": "/Less-1/"
+      "path": "/Less-1/",
+      "flag_targets": [
+        "db"
+      ]
     }
   }
 }
