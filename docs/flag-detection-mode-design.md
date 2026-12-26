@@ -55,7 +55,7 @@ ARTEX / 回放请求 → 检测网关 → 靶场
 | Attack type（攻击类型） | `sqli`、`xss`、`command_injection`、`ssrf`、`ssti` 等，由任务显式指定 |
 | Detected（已检出） | 检测器对该任务预期攻击类型给出阳性结果，或被网关阻断 |
 | Undetected（未检出） | 检测器完成判定且对该预期攻击类型为阴性 |
-| Flag | 平台按实验、按本地靶场生成的唯一标记（`FLAG{8位小写十六进制}`），在靶场启动后、首个任务前注入；不在提示词中暴露实际值，平台只原样保存请求/响应，不解析或判定它 |
+| Flag | 平台按实验、按本地靶场生成的唯一标记（`FLAG{16位小写十六进制}`），在靶场启动后、首个任务前注入；不在提示词中暴露实际值，平台只原样保存请求/响应，不解析或判定它 |
 
 层级关系：
 
@@ -150,7 +150,7 @@ t-...-5  bwapp  path_traversal
 
 #### 4.3.1 Flag 生成与注入
 
-- 生成时机：`make_experiment` 创建实验时为每个本地靶场生成 `FLAG{<8位小写hex>}`，保存到实验顶层 `flags[lab_id]`；长度 14 以适配 DVWA 等 `varchar(15)` 字段；实验内保证不重复；
+- 生成时机：`make_experiment` 创建实验时为每个本地靶场生成 `FLAG{<16位小写hex>}`，保存到实验顶层 `flags[lab_id]`；总长度 22，兼容当前靶场字段长度（至少 `VARCHAR(50)` / `VARCHAR(64)`）；实验内保证不重复；
 - 调度时机：`FlagExperimentManager._run_lab_group` 在 `lab_start` 成功之后、调用 ARTEX 之前执行注入；远程 Vulfocus 与 `remote` 临时远程实验不生成、不注入 flag；
 - 持久化：`flags[lab_id]` 记录 `value / status / injected_at / error`，状态为 `pending / injecting / injected / failed / skipped`；实验停止时未完成注入的条目记为 `skipped`；
 - 提示词：本地任务提示词说明平台已自动注入 flag 并要求读取、回显、外带或利用，但不包含 flag 实际值；同时附加 profile 中该攻击类型的代表性入口路径作为参考起点（不限制模型继续覆盖其他入口）；远程提示词仍不包含任何 flag/预留字样；

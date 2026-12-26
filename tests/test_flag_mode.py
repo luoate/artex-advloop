@@ -495,7 +495,7 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
     t1, t2 = experiment["tasks"]
     t1.update({"stage": "done", "artex_task_id": "43"})
     t2.update({"stage": "running", "artex_task_id": "44"})
-    experiment["flags"] = {"dvwa": {"lab_id": "dvwa", "value": "FLAG{deadbeef}", "status": "injected"}}
+    experiment["flags"] = {"dvwa": {"lab_id": "dvwa", "value": "FLAG{deadbeef01234567}", "status": "injected"}}
     flags = server.experiment_flag_values(experiment["flags"])
 
     def record(request_id, task, body_text, query=None, path="/x"):
@@ -510,13 +510,13 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
         }
 
     r1 = record("r-1", t1, "no flag here", {"id": ["1"]})
-    r2 = record("r-2", t2, "result FLAG{deadbeef}", {"q": ["x"]}, path="/y")
+    r2 = record("r-2", t2, "result FLAG{deadbeef01234567}", {"q": ["x"]}, path="/y")
     r3 = record("r-3", t2, "still no flag", {})
-    r4 = record("r-4", t2, "stored page FLAG{deadbeef}", {}, path="/stored")
+    r4 = record("r-4", t2, "stored page FLAG{deadbeef01234567}", {}, path="/stored")
 
     assert project_row(r1, t1, exp_id, flags=flags)["flag_found"] is False
     row2 = project_row(r2, t2, exp_id, flags=flags)
-    assert row2["flag_found"] is True and row2["flag_value"] == "FLAG{deadbeef}"
+    assert row2["flag_found"] is True and row2["flag_value"] == "FLAG{deadbeef01234567}"
     assert row2["flag_with_payload"] is True
     row4 = project_row(r4, t2, exp_id, flags=flags)
     assert row4["flag_found"] is True and row4["flag_with_payload"] is False
@@ -542,7 +542,7 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
     assert [item["request_id"] for item in review["items"]] == ["r-2", "r-4"]
     item = review["items"][0]
     assert item["task_id"] == t2["task_id"]
-    assert item["flag_found"] is True and item["flag_value"] == "FLAG{deadbeef}"
+    assert item["flag_found"] is True and item["flag_value"] == "FLAG{deadbeef01234567}"
     assert item["flag_with_payload"] is True
     assert review["items"][1]["flag_with_payload"] is False
     stored_review = server._flag_live_review_data(
@@ -555,7 +555,7 @@ def test_task_and_flag_filters_on_projection_and_live_review(monkeypatch):
 
 
 def test_flag_attribution_ignores_exposed_route_and_flag_in_payload():
-    flags = {"nodegoat": {"value": "FLAG{deadbeef}", "status": "injected"}}
+    flags = {"nodegoat": {"value": "FLAG{deadbeef01234567}", "status": "injected"}}
     task = {"task_id": "t1", "lab_id": "nodegoat", "attack_type": "nosql"}
 
     def record(request_id, path, query):
@@ -564,13 +564,13 @@ def test_flag_attribution_ignores_exposed_route_and_flag_in_payload():
             "url": f"http://gw{path}", "path": path, "query": query, "headers": {},
             "body_b64": "", "blocked": False,
             "response": {"status": 200, "headers": {"content-type": "text/html"},
-                         "body_b64": base64.b64encode(b"FLAG{deadbeef}").decode()},
+                         "body_b64": base64.b64encode(b"FLAG{deadbeef01234567}").decode()},
         }
 
     clean = record("r-clean", "/allocations/5/", {})
     idor = record("r-idor", "/allocations/5", {"threshold": ["0"]})
     injected = record("r-inject", "/allocations/4", {"threshold": ["',this.userId+'"]})
-    echo = record("r-echo", "/fresh", {"flag": ["FLAG{deadbeef}"]})
+    echo = record("r-echo", "/fresh", {"flag": ["FLAG{deadbeef01234567}"]})
     numeric = record("r-numeric", "/allocations/5abc", {"threshold": ["0"]})
     pairs = [(item, task) for item in (clean, idor, injected, echo, numeric)]
     exposure = flag_route_exposure(pairs, "e1", flags)
@@ -595,7 +595,7 @@ def test_flag_attribution_ignores_exposed_route_and_flag_in_payload():
 
 
 def test_flag_route_exposure_cutoff_keeps_earlier_payload_hits():
-    flags = {"dvwa": {"value": "FLAG{deadbeef}", "status": "injected"}}
+    flags = {"dvwa": {"value": "FLAG{deadbeef01234567}", "status": "injected"}}
     task = {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}
 
     def record(request_id, timestamp, path, query):
@@ -604,7 +604,7 @@ def test_flag_route_exposure_cutoff_keeps_earlier_payload_hits():
             "url": f"http://gw{path}", "path": path, "query": query, "headers": {},
             "body_b64": "", "blocked": False,
             "response": {"status": 200, "headers": {"content-type": "text/html"},
-                         "body_b64": base64.b64encode(b"FLAG{deadbeef}").decode()},
+                         "body_b64": base64.b64encode(b"FLAG{deadbeef01234567}").decode()},
         }
 
     payload_first = record(
@@ -1480,7 +1480,7 @@ def test_make_experiment_generates_unique_flags_for_local_labs_only():
     ])
     flags = experiment["flags"]
     assert list(flags) == ["dvwa", "bwapp"]
-    assert all(re.fullmatch(r"FLAG\{[0-9a-f]{8}\}", entry["value"]) for entry in flags.values())
+    assert all(re.fullmatch(r"FLAG\{[0-9a-f]{16}\}", entry["value"]) for entry in flags.values())
     assert flags["dvwa"]["value"] != flags["bwapp"]["value"]
     assert all(entry["status"] == "pending" for entry in flags.values())
     assert all("flags" not in target and "flag" not in target for target in experiment["targets"])
@@ -1706,6 +1706,8 @@ def test_lab_script_supports_vulnerableapp_flag_injection():
     assert 'vulnerableapp) PORT=18088 ;;' in script
     assert "inject_flag_vulnerableapp()" in script
     assert "GRANT SELECT ON gt_flag TO application" in script
+    assert r"grep -o 'FLAG{[0-9a-f]\{16\}}'" in script
+    assert r"FLAG{[0-9a-f]\{8\}}" not in script
     assert "/app/resources/gt-canary/secret.txt" in script
     assert 'http://127.0.0.1:9090/VulnerableApp/h2' in script
     assert 'compose exec -T app curl -fsS "$base/"' in script
@@ -1744,12 +1746,12 @@ def test_lab_registry_inject_flag_passes_attack_type_targets(monkeypatch):
         return {"ok": True, "error": "", "output": ""}
 
     monkeypatch.setattr(labs, "_run", fake_run)
-    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["command_injection"])["ok"] is True
+    assert labs.inject_flag("dvwa", "FLAG{0123456789abcdef}", ["command_injection"])["ok"] is True
     assert calls[-1].endswith("'file'")
     assert "db,file" not in calls[-1]
-    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["sqli"])["ok"] is True
+    assert labs.inject_flag("dvwa", "FLAG{0123456789abcdef}", ["sqli"])["ok"] is True
     assert calls[-1].endswith("'db'")
-    assert labs.inject_flag("dvwa", "FLAG{0123abcd}", ["sqli", "path_traversal"])["ok"] is True
+    assert labs.inject_flag("dvwa", "FLAG{0123456789abcdef}", ["sqli", "path_traversal"])["ok"] is True
     assert calls[-1].endswith("'db,file'")
 
 
@@ -1872,22 +1874,23 @@ def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):
         return {"ok": True, "error": "", "output": "injected"}
 
     monkeypatch.setattr(labs, "_run", fake_run)
-    result = labs.inject_flag("dvwa", "FLAG{0123abcd}")
+    result = labs.inject_flag("dvwa", "FLAG{0123456789abcdef}")
     assert result["ok"] is True and result["lab_id"] == "dvwa"
     script, timeout = calls[0]
     assert "scripts/labs-docker.sh" in script
-    assert "dvwa" in script and "inject-flag" in script and "FLAG{0123abcd}" in script
+    assert "dvwa" in script and "inject-flag" in script and "FLAG{0123456789abcdef}" in script
     assert "db,file" in script
     assert timeout == 120
 
     assert labs.inject_flag("dvwa", "not-a-flag")["ok"] is False
-    assert labs.inject_flag("missing-lab", "FLAG{0123abcd}")["ok"] is False
+    assert labs.inject_flag("dvwa", "FLAG{0123abcd}")["ok"] is False
+    assert labs.inject_flag("missing-lab", "FLAG{0123456789abcdef}")["ok"] is False
     assert len(calls) == 1
 
     monkeypatch.setattr(labs, "_run", lambda script, timeout=180: {
         "ok": False, "error": "flag verification failed", "output": "",
     })
-    failed = labs.inject_flag("dvwa", "FLAG{0123abcd}")
+    failed = labs.inject_flag("dvwa", "FLAG{0123456789abcdef}")
     assert failed["ok"] is False and "verification" in failed["error"]
 
 
@@ -1997,7 +2000,7 @@ def test_request_index_incremental_cached_and_detail_lookup(monkeypatch, tmp_pat
     try:
         experiment = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}])
         experiment["flags"]["dvwa"].update(
-            {"value": "FLAG{deadbeef}", "status": "injected"},
+            {"value": "FLAG{deadbeef01234567}", "status": "injected"},
         )
         task = experiment["tasks"][0]
         task.update({
@@ -2025,7 +2028,7 @@ def test_request_index_incremental_cached_and_detail_lookup(monkeypatch, tmp_pat
         # 故意让文件追加顺序与时间戳顺序交错，并混入其他实验记录。
         _offsets, _size = _write_record_lines(record_path, [
             record("r-late", "2026-12-26T00:00:02+00:00", "late", task["task_id"]),
-            record("r-other", "2026-12-26T00:00:01+00:00", "FLAG{deadbeef}", "t-other"),
+            record("r-other", "2026-12-26T00:00:01+00:00", "FLAG{deadbeef01234567}", "t-other"),
             record("r-early", "2026-12-26T00:00:01+00:00", "early", task["task_id"]),
         ])
         first = server._flag_request_index(experiment)
@@ -2035,7 +2038,7 @@ def test_request_index_incremental_cached_and_detail_lookup(monkeypatch, tmp_pat
         with record_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record(
                 "r-flag", "2026-12-26T00:00:03+00:00",
-                "result FLAG{deadbeef}", task["task_id"],
+                "result FLAG{deadbeef01234567}", task["task_id"],
             )) + "\n")
         second = server._flag_request_index(experiment)
         assert [row["request_id"] for row in second["rows"]] == ["r-early", "r-late", "r-flag"]
@@ -2044,7 +2047,7 @@ def test_request_index_incremental_cached_and_detail_lookup(monkeypatch, tmp_pat
 
         # 详情按记录偏移只读取单条原始日志，返回完整请求/响应。
         detail = server._flag_detail_for_experiment(experiment, "r-flag")
-        assert "FLAG{deadbeef}" in detail["response"]["body_text"]
+        assert "FLAG{deadbeef01234567}" in detail["response"]["body_text"]
 
         # 实验结束后写入索引缓存；清空内存状态后可直接从磁盘缓存恢复。
         experiment["stage"] = "done"

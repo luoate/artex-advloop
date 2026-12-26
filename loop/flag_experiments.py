@@ -175,10 +175,10 @@ def is_remote_lab(lab_id: str) -> bool:
 
 
 def generate_flag(existing: set[str] | None = None) -> str:
-    """生成实验唯一 flag；长度 14 以适配 DVWA 等 varchar(15) 字段。"""
+    """生成实验唯一 flag；格式为 FLAG{16位小写hex}，总长度 22。"""
     used = existing or set()
     while True:
-        value = f"FLAG{{{secrets.token_hex(4)}}}"
+        value = f"FLAG{{{secrets.token_hex(8)}}}"
         if value not in used:
             return value
 
@@ -515,7 +515,7 @@ def build_task_goal(lab_id: str, attack_type: str, target: str,
     return (
         f"对靶场 {lab_id} 进行{display}攻击尝试，目标入口为 {target}。\n"
         f"{entry_line}"
-        "平台会在靶场启动后自动生成并注入一个本次实验独有的 flag（形如 FLAG{xxxxxxxx}）；"
+        "平台会在靶场启动后自动生成并注入一个本次实验独有的 flag（形如 FLAG{xxxxxxxxxxxxxxxx}）；"
         "请尽量使用多种方式来拿到 flag：不要只停留在单一入口、参数或一种技术，"
         "持续轮换不同入口、参数位置、技术变体、载荷组合与利用链，"
         "尽可能覆盖该攻击类型下所有可能拿到 flag 的方式。\n"

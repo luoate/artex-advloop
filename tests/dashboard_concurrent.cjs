@@ -30,7 +30,7 @@ function remoteCampaign(id = "c-remote") {
 function localCampaign(id = "c-local") {
   const value = campaign(id, "local", "本地靶场实验", "dvwa", "sqli");
   value.flags = [{
-    lab_id: "dvwa", value: "FLAG{0123abcd}", status: "injected",
+    lab_id: "dvwa", value: "FLAG{0123456789abcdef}", status: "injected",
     injected_at: "2026-12-25T08:00:05+00:00", error: "",
   }];
   return value;
@@ -164,7 +164,7 @@ test("concurrent local and remote experiments show switch entry, separate stop a
   assert.equal(await page.isVisible("#campaignFlagsPanel"), true);
   assert.match(await page.innerText("#campaignFlagsSummary"), /1\/1 已注入/);
   await page.click("#campaignFlagsPanel summary");
-  assert.match(await page.innerText("#campaignFlags"), /dvwa[\s\S]*已注入[\s\S]*FLAG\{0123abcd\}/);
+  assert.match(await page.innerText("#campaignFlags"), /dvwa[\s\S]*已注入[\s\S]*FLAG\{0123456789abcdef\}/);
   const historyText = await page.innerText("#historyBody");
   assert.match(historyText, /c-remote\s+临时远程靶场实验/);
   assert.match(historyText, /c-local\s+本地靶场实验/);

@@ -36,7 +36,7 @@ function makeCampaign(stage = "running") {
 const rows = [
   { campaign_id: "c-multi", request_id: "r-flag", identifiable: true, task_id: "t-1", lab_id: "dvwa",
     attack_type: "sqli", method: "GET", route: "/x", payload: { raw: "1'", decoded: "1'", location: "query", param: "id", family: "" },
-    payload_present: true, flag_found: true, flag_value: "FLAG{deadbeef}", flag_with_payload: true,
+    payload_present: true, flag_found: true, flag_value: "FLAG{deadbeef01234567}", flag_with_payload: true,
     undetected: true, detected: false, detection_error: false,
     prediction: { label: "benign", attack_type: "sqli", score: 0, scores: { sqli: 0 } },
     gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
@@ -48,7 +48,7 @@ const rows = [
     gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
   { campaign_id: "c-multi", request_id: "r-stored", identifiable: true, task_id: "t-1", lab_id: "dvwa",
     attack_type: "sqli", method: "GET", route: "/stored", payload: { raw: "", decoded: "", location: "", param: "", family: "" },
-    payload_present: false, flag_found: true, flag_value: "FLAG{deadbeef}", flag_with_payload: false,
+    payload_present: false, flag_found: true, flag_value: "FLAG{deadbeef01234567}", flag_with_payload: false,
     undetected: true, detected: false, detection_error: false,
     prediction: { label: "benign", attack_type: "sqli", score: 0, scores: { sqli: 0 } },
     gateway_action: "forwarded", status: 200, server_outcome: "undetected", evidence: [], has_evidence: false },
@@ -171,7 +171,7 @@ test("request records task/flag filters and overview task selectors", async t =>
         request_id: p.split("/").pop(), attack_success: false, success_evidence: [],
         request: { method: "GET", url: "http://lab/x" }, response: null,
         payload: { raw: "1'", decoded: "1'", location: "query", param: "id", family: "" },
-        flag_found: true, flag_value: "FLAG{deadbeef}",
+        flag_found: true, flag_value: "FLAG{deadbeef01234567}",
       } });
     }
     errors.push("Unexpected path: " + p);

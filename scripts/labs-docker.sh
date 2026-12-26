@@ -21,7 +21,7 @@
 #
 # 用法：
 #   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|clear-task-state|status|logs [行数]>
-#   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{8位小写hex}> [db,file,template]
+#   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{16位小写hex}> [db,file,template]
 #
 # 执行环境与依赖：
 #   - WSL 发行版 DockerEngine 中的 Docker Engine + Compose v2（docker compose）；
@@ -563,8 +563,8 @@ start_services() {
 # 注入失败返回非 0，由调度层将任务标记失败且不启动 ARTEX。
 
 require_flag_value() {
-  if [[ ! "$FLAG_VALUE" =~ ^FLAG\{[0-9a-f]{8}\}$ ]]; then
-    echo "invalid flag value; expected FLAG{8 lowercase hex chars}" >&2
+  if [[ ! "$FLAG_VALUE" =~ ^FLAG\{[0-9a-f]{16}\}$ ]]; then
+    echo "invalid flag value; expected FLAG{16 lowercase hex chars}" >&2
     exit 2
   fi
 }
@@ -835,7 +835,7 @@ inject_flag_vulnerableapp() {
     compose exec -T app curl -fsS -X POST "$base/query.do?jsessionid=$js2" --data-urlencode "sql=$sql" >/dev/null
     leaked="$(curl -fsS --get --data-urlencode "id=-1 UNION SELECT 1, secret, 'x' FROM gt_flag" \
       "http://127.0.0.1:18088/VulnerableApp/UnionBasedSQLInjectionVulnerability/LEVEL_1" \
-      | grep -o 'FLAG{[0-9a-f]\{8\}}' | head -n 1 || true)"
+      | grep -o 'FLAG{[0-9a-f]\{16\}}' | head -n 1 || true)"
     if [[ "$leaked" != "$FLAG_VALUE" ]]; then
       echo "vulnerableapp flag verification failed: SQLi did not return flag" >&2
       return 1

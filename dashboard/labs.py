@@ -656,7 +656,7 @@ def inject_flag(
     if spec.status != "integrated" or not spec.start_cmd or not spec.stop_cmd:
         return {"ok": False, "error": "该靶场尚未接入自动启停流程，无法注入 flag", "lab_id": lab_id}
     value = str(flag or "").strip()
-    if not re.fullmatch(r"FLAG\{[0-9a-f]{8}\}", value):
+    if not re.fullmatch(r"FLAG\{[0-9a-f]{16}\}", value):
         return {"ok": False, "error": "flag 格式非法", "lab_id": lab_id}
     targets = attack_flag_targets(lab_id, attack_types)
     script = (
