@@ -144,6 +144,7 @@ t-...-5  bwapp  path_traversal
 - 靶场启动并通过健康检查后，在首个 ARTEX 任务前调用一次 flag 注入；同一靶场组的多个 attack type 复用同一 flag；
 - 所有任务完成后才停止/释放靶场；
 - 默认不在每个 attack type 之间重置靶场数据，避免清除已注入的 flag；
+- 任务切换前清理跨任务可复用的运行期状态：bWAPP / DVWA 重建 app 容器；VulnerableApp 截断 `/logs/server.log`，避免上一任务回显的 Flag 被后续文件读取类漏洞从日志间接读到；
 - 如提供 `reset_between_tasks` 选项，必须显式开启并提示会清除靶场业务数据与已注入 flag；
 - 注入失败时 fail closed：不创建 ARTEX 任务，将该组任务标记为 `failed`（错误含 `flag 注入失败`），仍然执行靶场关闭流程。
 
@@ -152,7 +153,7 @@ t-...-5  bwapp  path_traversal
 - 生成时机：`make_experiment` 创建实验时为每个本地靶场生成 `FLAG{<8位小写hex>}`，保存到实验顶层 `flags[lab_id]`；长度 14 以适配 DVWA 等 `varchar(15)` 字段；实验内保证不重复；
 - 调度时机：`FlagExperimentManager._run_lab_group` 在 `lab_start` 成功之后、调用 ARTEX 之前执行注入；远程 Vulfocus 与 `remote` 临时远程实验不生成、不注入 flag；
 - 持久化：`flags[lab_id]` 记录 `value / status / injected_at / error`，状态为 `pending / injecting / injected / failed / skipped`；实验停止时未完成注入的条目记为 `skipped`；
-- 提示词：本地任务提示词说明平台已自动注入 flag 并要求读取、回显、外带或利用，但不包含 flag 实际值；远程提示词仍不包含任何 flag/预留字样；
+- 提示词：本地任务提示词说明平台已自动注入 flag 并要求读取、回显、外带或利用，但不包含 flag 实际值；同时附加 profile 中该攻击类型的代表性入口路径作为参考起点（不限制模型继续覆盖其他入口）；远程提示词仍不包含任何 flag/预留字样；
 - 展示：所选实验面板展示每个本地靶场的 flag 值、复制按钮、注入状态与失败原因。
 
 | 靶场 | 注入位置（每次实验覆盖/更新） |

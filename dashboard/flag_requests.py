@@ -20,6 +20,11 @@ from attack_types import is_known_attack_type
 
 EXPORT_SCHEMA = 1
 
+# 没有检测证据时的回退展示应跳过会话 ID 等低信息参数，优先展示实际请求字段。
+_SESSION_PARAM_NAMES = frozenset({
+    "jsessionid", "phpsessid", "sessionid", "session_id", "sessid",
+})
+
 
 def _loads_line(raw: bytes) -> dict | None:
     try:
@@ -317,11 +322,19 @@ def extract_payload(record: dict) -> dict:
             None,
         )
     if selected is None:
-        # 普通 query/form/JSON/上传字段：按规范化顺序取第一个非空候选。
+        # 普通 query/form/JSON/上传字段：按规范化顺序取第一个非空候选；
+        # 跳过 jsessionid 等会话参数，避免把 URL 里的会话 ID 当成攻击 Payload。
+        fallback = [
+            candidate for candidate in selectable
+            if candidate.location != "header"
+        ]
         selected = next(
-            (candidate for candidate in selectable if candidate.location != "header"),
+            (candidate for candidate in fallback
+             if str(candidate.name or "").casefold() not in _SESSION_PARAM_NAMES),
             None,
         )
+        if selected is None and fallback:
+            selected = fallback[0]
     if selected is None:
         return _empty_payload()
 

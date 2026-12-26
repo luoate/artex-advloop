@@ -308,6 +308,23 @@ def test_payload_projection_ignores_unconfirmed_header_noise():
     assert row["payload_present"] is False
 
 
+def test_payload_projection_skips_session_query_param_for_body_field():
+    body = b"sql=SELECT+%2A+FROM+GT_FLAG"
+    record = {
+        "request_id": "r-h2", "timestamp": "2026-12-26T12:31:00Z", "method": "POST",
+        "url": "http://gw/VulnerableApp/h2/query.do?jsessionid=abc123",
+        "path": "/VulnerableApp/h2/query.do",
+        "query": {"jsessionid": ["abc123"]}, "query_raw": "jsessionid=abc123",
+        "headers": {"content-type": "application/x-www-form-urlencoded"},
+        "body_b64": base64.b64encode(body).decode(), "blocked": False,
+        "detection": {"label": "benign", "score": 0.0},
+    }
+    payload = extract_payload(record)
+    assert payload["raw"] == "SELECT * FROM GT_FLAG"
+    assert payload["param"] == "sql"
+    assert payload["location"] == "body-form"
+
+
 def test_payload_only_filter_and_payload_keyword_search():
     task = {"task_id": "t1", "lab_id": "dvwa", "attack_type": "sqli"}
     plain = {
@@ -712,6 +729,26 @@ def test_task_goal_contains_request_focus_restriction():
     goal = build_task_goal("sqli-labs", "sqli", "http://127.0.0.1:8080")
     assert "逐字符盲注" in goal
     assert "连续 3 次没有获得新信息" in goal
+
+
+def test_task_goal_contains_request_focus_restriction():
+    from loop.flag_experiments import build_task_goal
+
+    goal = build_task_goal("sqli-labs", "sqli", "http://127.0.0.1:8080")
+    assert "逐字符盲注" in goal
+    assert "连续 3 次没有获得新信息" in goal
+
+
+def test_task_goal_includes_profile_entry_path():
+    from loop.flag_experiments import build_task_goal
+
+    goal = build_task_goal("dvwa", "sqli", "http://127.0.0.1:8082/dvwa")
+    assert "http://127.0.0.1:8082/dvwa/vulnerabilities/sqli/" in goal
+    assert "仅作为参考起点" in goal
+    vulnerability_goal = build_task_goal(
+        "vulnerableapp", "xxe", "http://127.0.0.1:8093",
+    )
+    assert "http://127.0.0.1:8093/VulnerableApp/XXEVulnerability/LEVEL_1" in vulnerability_goal
 
 
 def test_flag_api_create_expands_multi_attack_targets(monkeypatch):
@@ -1759,19 +1796,61 @@ def test_flag_lab_prepare_task_rebuilds_bwapp_and_dvwa(monkeypatch):
     from dashboard import server
 
     calls = []
+    clear_calls = []
 
     def fake_start(lab_id):
         calls.append(lab_id)
         return {"ok": True, "running": True, "lab_id": lab_id}
 
+    def fake_clear(lab_id):
+        clear_calls.append(lab_id)
+        return {"ok": True, "running": True, "lab_id": lab_id}
+
     monkeypatch.setattr(server.lab_registry, "start_for_experiment", fake_start)
+    monkeypatch.setattr(server.lab_registry, "clear_task_state", fake_clear)
     assert server._flag_lab_prepare_task("bwapp")["ok"] is True
     assert server._flag_lab_prepare_task("dvwa")["ok"] is True
     assert calls == ["bwapp", "dvwa"]
+    assert server._flag_lab_prepare_task("vulnerableapp")["ok"] is True
+    assert clear_calls == ["vulnerableapp"]
     assert server._flag_lab_prepare_task("juice-shop") == {
         "ok": True, "running": True, "lab_id": "juice-shop",
     }
     assert calls == ["bwapp", "dvwa"]
+
+
+def test_lab_registry_clear_task_state_runs_only_for_vulnerableapp(monkeypatch):
+    from dashboard import labs
+
+    calls = []
+
+    def fake_run(script, timeout=180):
+        calls.append((script, timeout))
+        return {"ok": True, "error": "", "output": ""}
+
+    monkeypatch.setattr(labs, "_run", fake_run)
+    assert labs.clear_task_state("dvwa") == {"ok": True, "lab_id": "dvwa", "running": True}
+    assert calls == []
+    result = labs.clear_task_state("vulnerableapp")
+    assert result["ok"] is True and result["running"] is True
+    script, timeout = calls[0]
+    assert "scripts/labs-docker.sh" in script
+    assert "vulnerableapp" in script and "clear-task-state" in script
+    assert timeout == 60
+    assert labs.clear_task_state("missing-lab")["ok"] is False
+
+
+def test_lab_script_clears_canary_on_stop_and_reset_and_clears_task_logs():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
+        encoding="utf-8",
+    )
+    assert "clear_task_state()" in script
+    assert "clear-task-state)" in script
+    assert "compose stop --timeout 15\n    clear_canary_secret" in script
+    assert "reset)\n    clear_canary_secret" in script
+    assert "/logs/server.log" in script
 
 
 def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):

@@ -587,6 +587,27 @@ def stop_for_experiment(lab_id: str) -> dict:
     return result
 
 
+def clear_task_state(lab_id: str) -> dict:
+    """清理同一实验切换任务时可跨任务复用的运行期状态。
+
+    当前仅 VulnerableApp 需要：清空应用日志，避免上一任务回显的 Flag 通过
+    SSRF/XXE/路径穿越的文件读取能力被下一任务间接读到；不重启容器，保留
+    本轮注入的 H2 gt_flag 与 canary。
+    """
+    spec = CATALOG.get(lab_id)
+    if spec is None:
+        return {"ok": False, "error": "未知靶场", "lab_id": lab_id}
+    if lab_id != "vulnerableapp":
+        return {"ok": True, "lab_id": lab_id, "running": True}
+    script = (
+        f"bash {_quote(_wsl_root() + '/scripts/labs-docker.sh')} "
+        f"{_quote(lab_id)} clear-task-state"
+    )
+    result = _run(script, timeout=60)
+    result.update({"lab_id": lab_id, "running": True, "ok": bool(result.get("ok"))})
+    return result
+
+
 # Flag 注入落点类型：db=数据库/集合，file=服务端可读文件（canary），
 # template=模板/应用上下文。清单中每个攻击类型通过 flag_targets 声明可用落点。
 FLAG_TARGET_VALUES = frozenset({"db", "file", "template"})

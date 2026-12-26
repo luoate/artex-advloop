@@ -20,7 +20,7 @@
 #     vulnerableapp -> 18088（/VulnerableApp/）
 #
 # 用法：
-#   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|status|logs [行数]>
+#   scripts/labs-docker.sh <lab-id> <build|start|stop|reset|clear-task-state|status|logs [行数]>
 #   scripts/labs-docker.sh <lab-id> inject-flag <FLAG{8位小写hex}> [db,file,template]
 #
 # 执行环境与依赖：
@@ -590,6 +590,18 @@ clear_canary_secret() {
   rm -f "$ROOT/labs/$LAB_ID/gt/canary/secret.txt"
 }
 
+# 清理跨任务可复用的运行期状态（目前仅 VulnerableApp）：
+# 上一任务回显 Flag 的异常日志可能落到 /logs/server.log，后续 SSRF/XXE/路径穿越
+# 可直接读取该文件间接拿到 Flag；切换任务前截断日志，避免跨任务污染。
+clear_task_state() {
+  case "$LAB_ID" in
+    vulnerableapp)
+      compose exec -T app sh -c 'rm -f /logs/server.log.*; : > /logs/server.log' \
+        >/dev/null 2>&1 || true
+      ;;
+  esac
+}
+
 mariadb_apply_sql() {
   compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
 }
@@ -903,8 +915,9 @@ inject_flag() {
 # 动作分发：
 # - build：仅构建镜像；
 # - start：构建并启动服务，准备会话；
-# - stop：优雅停止容器（15 秒超时），保留数据卷；
+# - stop：优雅停止容器（15 秒超时），保留数据卷，并清理 canary flag 文件；
 # - reset：删除容器与数据卷后重新启动（Juice Shop 因命名卷为 external，单独 down 并删除 artex-juice-shop-data）；
+# - clear-task-state：清理实验任务间可复用的运行期状态（VulnerableApp 应用日志）；
 # - status：显示 compose 服务状态；
 # - logs [行数]：显示最近日志，默认 80 行；
 # 未知动作或靶场 ID 输出 usage 并以 2 退出。
@@ -917,8 +930,10 @@ case "$ACTION" in
     ;;
   stop)
     compose stop --timeout 15
+    clear_canary_secret
     ;;
   reset)
+    clear_canary_secret
     if [[ "$LAB_ID" == juice-shop ]]; then
       compose down --remove-orphans
       docker volume rm artex-juice-shop-data >/dev/null 2>&1 || true
@@ -926,6 +941,9 @@ case "$ACTION" in
       compose down --volumes --remove-orphans
     fi
     start_services
+    ;;
+  clear-task-state)
+    clear_task_state
     ;;
   status)
     compose ps
@@ -937,7 +955,7 @@ case "$ACTION" in
     inject_flag
     ;;
   *)
-    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv|vulnerableapp} {build|start|stop|reset|status|logs [lines]|inject-flag <flag> [db,file,template]}" >&2
+    echo "usage: $0 {sqli-labs|dvna|dvwa|juice-shop|bwapp|vulnado|nodegoat|ssti|webgoat|django-nv|vulnerableapp} {build|start|stop|reset|clear-task-state|status|logs [lines]|inject-flag <flag> [db,file,template]}" >&2
     exit 2
     ;;
 esac
