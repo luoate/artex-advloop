@@ -57,6 +57,20 @@ def _read_record_range(path: Path, start: int, end: int | None) -> list[dict]:
     return records
 
 
+def read_record_at_offset(record_path: str | Path, offset: int) -> dict | None:
+    """按字节偏移读取网关日志中的单条完整记录（用于请求详情按需加载）。"""
+    path = Path(record_path)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, int(offset or 0)))
+            line = handle.readline()
+    except (OSError, ValueError):
+        return None
+    if not line:
+        return None
+    return _loads_line(line)
+
+
 def _record_matches_task(record: dict, experiment_id: str, task: dict) -> bool:
     """只把带有本任务标记的网关记录归入该任务。
 
@@ -551,6 +565,110 @@ def summarize(experiment: dict, pairs: list[tuple[dict, dict]]) -> dict:
     return summary
 
 
+def row_search_blob(row: dict, record: dict | None = None) -> str:
+    """生成单条投影行的关键词检索文本（列表缓存复用同一口径）。"""
+    payload = row.get("payload") or {}
+    parts = [
+        str(row.get("request_id") or ""),
+        str(row.get("route") or ""),
+        str(row.get("attack_type") or ""),
+    ]
+    if record is not None:
+        parts.extend((
+            json.dumps(record.get("query") or {}, ensure_ascii=False),
+            json.dumps(record.get("headers") or {}, ensure_ascii=False),
+        ))
+    parts.extend((
+        str(payload.get("raw") or ""),
+        str(payload.get("decoded") or ""),
+        str(payload.get("param") or ""),
+        str(payload.get("location") or ""),
+        str(payload.get("family") or ""),
+        str(payload.get("filename") or ""),
+        str(payload.get("file_content_type") or ""),
+        str(row.get("flag_value") or ""),
+    ))
+    return " ".join(parts).casefold()
+
+
+def route_exposure_from_rows(rows: list[dict]) -> dict[tuple[str, str], str]:
+    """基于已投影的列表行计算各路由首次无 Payload 命中 Flag 的时间戳。"""
+    exposed: dict[tuple[str, str], str] = {}
+    for row in rows:
+        if not row.get("flag_found") or row.get("payload_present"):
+            continue
+        key = _route_key(str(row.get("lab_id") or ""), str(row.get("route") or ""))
+        timestamp = str(row.get("timestamp") or "")
+        if key not in exposed or timestamp < exposed[key]:
+            exposed[key] = timestamp
+    return exposed
+
+
+def apply_row_exposure(
+    row: dict, flag_exposed_routes: dict[tuple[str, str], str] | None,
+) -> dict:
+    """按路由暴露时间截止修正单行的 flag_with_payload；不修改缓存中的原始行。"""
+    if not row.get("flag_with_payload") or not flag_exposed_routes:
+        return row
+    key = _route_key(str(row.get("lab_id") or ""), str(row.get("route") or ""))
+    cutoff = flag_exposed_routes.get(key)
+    if cutoff is not None and str(row.get("timestamp") or "") >= str(cutoff):
+        return {**row, "flag_with_payload": False}
+    return row
+
+
+def filter_projected_rows(
+    rows: list[dict], *, detected: str = "",
+    lab_id: str = "", attack_type: str = "", route: str = "",
+    status: str = "", query: str = "", payload_only: bool = False,
+    task_id: str = "", flag_found: bool = False, flag_source: str = "",
+    flag_exposed_routes: dict[tuple[str, str], str] | None = None,
+) -> list[dict]:
+    """对已投影的列表行执行与 ``filter_rows`` 相同的筛选，避免重复解析原始记录。"""
+    result: list[dict] = []
+    needle = query.strip().casefold()
+    want_detected = None
+    if detected == "true":
+        want_detected = True
+    elif detected == "false":
+        want_detected = False
+    for raw_row in rows:
+        row = apply_row_exposure(raw_row, flag_exposed_routes)
+        if lab_id and row.get("lab_id") != lab_id:
+            continue
+        if task_id and row.get("task_id") != task_id:
+            continue
+        if attack_type and row.get("attack_type") != attack_type:
+            continue
+        if want_detected is True and not row.get("detected"):
+            continue
+        if want_detected is False and not row.get("undetected"):
+            continue
+        if route and row.get("route") != route:
+            continue
+        if status and str(row.get("status") if row.get("status") is not None else "none") != str(status):
+            continue
+        if payload_only and not row.get("payload_present"):
+            continue
+        if flag_found and not row.get("flag_found"):
+            continue
+        if flag_source == "payload" and not row.get("flag_with_payload"):
+            continue
+        if flag_source == "stored" and not (row.get("flag_found") and not row.get("flag_with_payload")):
+            continue
+        if needle:
+            blob = str(row.get("_search_blob") or row_search_blob(row))
+            if needle not in blob:
+                continue
+        result.append(row)
+    return result
+
+
+def public_projected_row(row: dict) -> dict:
+    """去掉列表缓存使用的内部检索字段，返回与 project_row 一致的公开结构。"""
+    return {key: value for key, value in row.items() if not str(key).startswith("_")}
+
+
 def filter_rows(
     pairs: list[tuple[dict, dict]], *, experiment_id: str,
     lab_id: str = "", attack_type: str = "", detected: str = "",
@@ -596,20 +714,7 @@ def filter_rows(
         if flag_source == "stored" and not (row["flag_found"] and not row["flag_with_payload"]):
             continue
         if needle:
-            payload = row.get("payload") or {}
-            blob = " ".join((
-                row["request_id"], row["route"], row["attack_type"],
-                json.dumps(record.get("query") or {}, ensure_ascii=False),
-                json.dumps(record.get("headers") or {}, ensure_ascii=False),
-                str(payload.get("raw") or ""),
-                str(payload.get("decoded") or ""),
-                str(payload.get("param") or ""),
-                str(payload.get("location") or ""),
-                str(payload.get("family") or ""),
-                str(payload.get("filename") or ""),
-                str(payload.get("file_content_type") or ""),
-                str(row.get("flag_value") or ""),
-            )).casefold()
+            blob = row_search_blob(row, record)
             if needle not in blob:
                 continue
         result.append((record, task))

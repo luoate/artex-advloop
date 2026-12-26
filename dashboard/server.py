@@ -28,6 +28,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
@@ -78,12 +79,17 @@ from dashboard.flag_requests import (
     accumulate_summary as flag_accumulate_summary,
     empty_summary as flag_empty_summary,
     export_row as flag_export_row,
+    filter_projected_rows as filter_flag_projected_rows,
     filter_rows as filter_flag_rows,
     flag_route_exposure as flag_exposed_route_keys,
     flag_values as experiment_flag_values,
     project_detail as flag_project_detail,
     project_row as flag_project_row,
+    public_projected_row as flag_public_projected_row,
     read_experiment_requests as read_flag_experiment_requests,
+    read_record_at_offset as read_flag_record_at_offset,
+    route_exposure_from_rows as flag_row_exposure_keys,
+    row_search_blob as flag_row_search_blob,
     summarize as summarize_flag_experiment,
 )
 
@@ -2110,6 +2116,7 @@ def delete_campaign(campaign_id: str) -> dict:
     if _flag_experiment_running(campaign_id):
         raise HTTPException(409, "实验正在运行，无法删除")
     delete_flag_experiment(campaign_id)
+    _flag_request_index_invalidate(campaign_id)
     return {"ok": True, "experiment_id": campaign_id}
 
 
@@ -2257,87 +2264,81 @@ def _flag_experiment_view(experiment: dict) -> dict:
     }
 
 
+def _flag_live_review_item(row: dict, experiment_id: str) -> dict:
+    pred = row.get("prediction") or {}
+    outcome = "detected" if row.get("detected") else (
+        "detection_error" if row.get("detection_error") else "undetected"
+    )
+    return {
+        "request_id": row.get("request_id") or "",
+        "campaign_id": experiment_id,
+        "identifiable": bool(row.get("request_id")),
+        "task_id": row.get("task_id") or "",
+        "lab_id": row.get("lab_id") or "",
+        "attack_type": row.get("attack_type") or "",
+        "method": row.get("method") or "",
+        "route": row.get("route") or "",
+        "payload": row.get("payload") or {
+            "raw": "", "decoded": "", "location": "", "param": "", "family": "",
+        },
+        "payload_present": bool(row.get("payload_present")),
+        "flag_found": bool(row.get("flag_found")),
+        "flag_value": row.get("flag_value") or "",
+        "flag_with_payload": bool(row.get("flag_with_payload")),
+        "undetected": bool(row.get("undetected")),
+        "detected": bool(row.get("detected")),
+        "detection_error": bool(row.get("detection_error")),
+        "request_label": "unknown",
+        "label_source": None,
+        "label_version": None,
+        "prediction": {
+            "label": pred.get("label"),
+            "attack_type": pred.get("attack_type") or row.get("attack_type") or "",
+            "score": pred.get("score"),
+            "scores": pred.get("scores") or {},
+            "detector_name": pred.get("detector_name") or "",
+            "detector_version": pred.get("detector_version") or "",
+        },
+        "gateway_action": row.get("gateway_action") or "unknown",
+        "status": row.get("status"),
+        "server_outcome": outcome,
+        "evidence": [],
+        "has_evidence": False,
+    }
+
+
 def _flag_live_review_data(
     experiment: dict, *, offset=0, limit=10, route="", q="", category="all",
     request_id="", payload_only=False, status="", task_id="", flag_found=False,
     flag_source="",
 ) -> dict:
     experiment_id = str(experiment.get("experiment_id") or "")
-    pairs = _flag_pairs(experiment)
-    flags = experiment_flag_values(experiment.get("flags") or {})
-    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
+    index_state = _flag_request_index(experiment)
+    all_rows = index_state["rows"]
+    exposure = index_state["exposure"]
     detected_filter = ""
     if category == "undetected":
         detected_filter = "false"
     elif category in ("detected", "success"):
         detected_filter = "true"
     # 先按任务与 Flag 筛选出统计口径，再应用分类/路由/状态/关键词筛选。
-    scoped_pairs = filter_flag_rows(
-        pairs, experiment_id=experiment_id, task_id=task_id,
-        flag_found=flag_found, flag_source=flag_source, flags=flags,
+    scoped_rows = filter_flag_projected_rows(
+        all_rows, task_id=task_id, flag_found=flag_found, flag_source=flag_source,
         flag_exposed_routes=exposure,
     )
-    filtered = filter_flag_rows(
-        scoped_pairs, experiment_id=experiment_id, detected=detected_filter,
-        route=route, status=status, query=q, payload_only=payload_only, flags=flags,
-        flag_exposed_routes=exposure,
+    filtered_rows = filter_flag_projected_rows(
+        scoped_rows, detected=detected_filter, route=route, status=status,
+        query=q, payload_only=payload_only, flag_exposed_routes=exposure,
     )
-    rows = []
-    for record, task in filtered:
-        row = flag_project_row(
-            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
-        )
-        pred = row.get("prediction") or {}
-        outcome = "detected" if row.get("detected") else (
-            "detection_error" if row.get("detection_error") else "undetected"
-        )
-        rows.append({
-            "request_id": row.get("request_id") or "",
-            "campaign_id": experiment_id,
-            "identifiable": bool(row.get("request_id")),
-            "task_id": row.get("task_id") or "",
-            "lab_id": row.get("lab_id") or "",
-            "attack_type": row.get("attack_type") or "",
-            "method": row.get("method") or "",
-            "route": row.get("route") or "",
-            "payload": row.get("payload") or {
-                "raw": "", "decoded": "", "location": "", "param": "", "family": "",
-            },
-            "payload_present": bool(row.get("payload_present")),
-            "flag_found": bool(row.get("flag_found")),
-            "flag_value": row.get("flag_value") or "",
-            "flag_with_payload": bool(row.get("flag_with_payload")),
-            "undetected": bool(row.get("undetected")),
-            "detected": bool(row.get("detected")),
-            "detection_error": bool(row.get("detection_error")),
-            "request_label": "unknown",
-            "label_source": None,
-            "label_version": None,
-            "prediction": {
-                "label": pred.get("label"),
-                "attack_type": pred.get("attack_type") or row.get("attack_type") or "",
-                "score": pred.get("score"),
-                "scores": pred.get("scores") or {},
-                "detector_name": pred.get("detector_name") or "",
-                "detector_version": pred.get("detector_version") or "",
-            },
-            "gateway_action": row.get("gateway_action") or "unknown",
-            "status": row.get("status"),
-            "server_outcome": outcome,
-            "evidence": [],
-            "has_evidence": False,
-        })
-    all_rows = []
-    for record, task in scoped_pairs:
-        all_rows.append(flag_project_row(
-            record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
-        ))
-    all_routes = sorted({r.get("route") or "unavailable" for r in all_rows})
-    all_statuses = sorted({str(r.get("status") if r.get("status") is not None else "none") for r in all_rows})
+    rows = [_flag_live_review_item(row, experiment_id) for row in filtered_rows]
+    all_routes = sorted({r.get("route") or "unavailable" for r in scoped_rows})
+    all_statuses = sorted({
+        str(r.get("status") if r.get("status") is not None else "none") for r in scoped_rows
+    })
     counts = {
-        "all": len(all_rows),
-        "undetected": sum(1 for r in all_rows if r.get("undetected")),
-        "detected": sum(1 for r in all_rows if r.get("detected")),
+        "all": len(scoped_rows),
+        "undetected": sum(1 for r in scoped_rows if r.get("undetected")),
+        "detected": sum(1 for r in scoped_rows if r.get("detected")),
     }
     offset = max(0, int(offset or 0))
     limit = max(1, min(100, int(limit or 10)))
@@ -2349,7 +2350,7 @@ def _flag_live_review_data(
     else:
         page_offset = min(offset, max(0, len(rows) - 1) // limit * limit) if rows else 0
     page = rows[page_offset:page_offset + limit]
-    summary_info = summarize_flag_experiment(experiment, pairs)
+    summary_info = _flag_experiment_summary(experiment)
     running_stage = str(experiment.get("stage") or "") in ("queued", "running")
     running_task = next((
         task for task in experiment.get("tasks") or []
@@ -2383,28 +2384,53 @@ def _flag_live_review_data(
     }
 
 
-def _flag_detail_view(experiment_id: str, request_id: str) -> dict:
-    experiment = load_flag_experiment(experiment_id)
-    if not experiment:
-        raise HTTPException(404, "找不到该实验")
+def _flag_detail_for_experiment(experiment: dict, request_id: str) -> dict:
+    experiment_id = str(experiment.get("experiment_id") or "")
     flags = experiment_flag_values(experiment.get("flags") or {})
+    index_state = _flag_request_index(experiment)
+    offset = index_state["offsets"].get(request_id)
+    row = next((
+        item for item in index_state["rows"]
+        if str(item.get("request_id") or "") == request_id
+    ), None)
+    if row is not None and offset is not None:
+        record = read_flag_record_at_offset(ROOT / GATEWAY_RECORD, offset)
+        if record is not None:
+            task = next((
+                item for item in experiment.get("tasks") or []
+                if isinstance(item, dict)
+                and str(item.get("task_id") or "") == str(row.get("task_id") or "")
+            ), None)
+            if task is not None:
+                return flag_project_detail(
+                    record, task, experiment_id, flags=flags,
+                    flag_exposed_routes=index_state["exposure"],
+                )
+    # 测试或索引不含偏移时沿用完整扫描（便于 monkeypatch）。
     pairs = _flag_pairs(experiment)
     exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
     for record, task in pairs:
         if str(record.get("request_id") or "") == request_id:
-            detail = flag_project_detail(
+            return flag_project_detail(
                 record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
             )
-            return {
-                **detail,
-                "campaign_id": experiment_id,
-                "prediction": detail.get("prediction") or {},
-                "request": {
-                    **detail.get("request", {}),
-                    "route": detail.get("route") or "",
-                },
-            }
     raise HTTPException(404, "找不到该请求")
+
+
+def _flag_detail_view(experiment_id: str, request_id: str) -> dict:
+    experiment = load_flag_experiment(experiment_id)
+    if not experiment:
+        raise HTTPException(404, "找不到该实验")
+    detail = _flag_detail_for_experiment(experiment, request_id)
+    return {
+        **detail,
+        "campaign_id": experiment_id,
+        "prediction": detail.get("prediction") or {},
+        "request": {
+            **detail.get("request", {}),
+            "route": detail.get("route") or "",
+        },
+    }
 
 
 # ============================ Flag 检出模式 ============================
@@ -2660,6 +2686,249 @@ def _flag_task_stats_from_counters(experiment: dict, counters: dict) -> list[dic
     return stats
 
 
+def _flag_report_stat(experiment_id: str):
+    if not experiment_id or not re.fullmatch(r"e-[a-zA-Z0-9_-]{1,96}", experiment_id):
+        return None
+    try:
+        return (ROOT / "reports" / "experiments" / f"{experiment_id}.json").stat()
+    except OSError:
+        return None
+
+
+FLAG_REQUEST_INDEX_VERSION = 2
+_FLAG_REQUEST_INDEX_MEMORY_LIMIT = 4
+# 请求记录索引：experiment_id -> {rows, offsets, exposure, scan_offset, ...}
+# 行数据只保存列表筛选/展示所需字段，详情按需通过记录字节偏移读取原始行。
+_flag_request_index_states: OrderedDict[str, dict] = OrderedDict()
+_flag_request_index_lock = threading.Lock()
+
+
+def _flag_request_index_path(experiment_id: str) -> Path:
+    return ROOT / ".local" / "flag-request-index" / f"{experiment_id}.json"
+
+
+def _flag_rows_from_pairs(
+    pairs: list[tuple[dict, dict]], experiment_id: str, flags,
+) -> list[dict]:
+    rows: list[dict] = []
+    for record, task in pairs:
+        row = flag_project_row(record, task, experiment_id, flags=flags)
+        row["_search_blob"] = flag_row_search_blob(row, record)
+        rows.append(row)
+    return rows
+
+
+def _flag_request_index_cache_valid(
+    data: object, experiment_id: str, report_stat, record_stat, record_path: Path,
+    record_end: int, record_key: list[str],
+) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if (data.get("version") != FLAG_REQUEST_INDEX_VERSION
+            or data.get("experiment_id") != experiment_id
+            or data.get("report_mtime_ns") != report_stat.st_mtime_ns
+            or data.get("report_size") != report_stat.st_size
+            or data.get("record_end") != record_end
+            or data.get("record_path") != str(record_path)
+            or data.get("record_key") != record_key):
+        return False
+    if record_stat is None or record_stat.st_size < record_end:
+        return False
+    return isinstance(data.get("rows"), list) and isinstance(data.get("offsets"), dict)
+
+
+def _flag_request_index_cache_load(
+    experiment_id: str, report_stat, record_stat, record_path: Path,
+    record_end: int, record_key: list[str],
+) -> dict | None:
+    try:
+        raw = json.loads(_flag_request_index_path(experiment_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not _flag_request_index_cache_valid(
+        raw, experiment_id, report_stat, record_stat, record_path, record_end, record_key,
+    ):
+        return None
+    rows = raw["rows"]
+    return {
+        "rows": rows,
+        "offsets": raw["offsets"],
+        "exposure": flag_row_exposure_keys(rows),
+        "scan_offset": int(record_end),
+        "dirty": False,
+    }
+
+
+def _flag_request_index_cache_save(
+    experiment_id: str, report_stat, record_path: Path, record_end: int,
+    record_key: list[str], rows: list[dict], offsets: dict,
+) -> None:
+    path = _flag_request_index_path(experiment_id)
+    payload = {
+        "version": FLAG_REQUEST_INDEX_VERSION,
+        "experiment_id": experiment_id,
+        "report_mtime_ns": report_stat.st_mtime_ns,
+        "report_size": report_stat.st_size,
+        "record_end": record_end,
+        "record_path": str(record_path),
+        "record_key": record_key,
+        "rows": rows,
+        "offsets": offsets,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.02)
+    except OSError:
+        pass
+
+
+def _flag_request_index_invalidate(experiment_id: str) -> None:
+    with _flag_request_index_lock:
+        _flag_request_index_states.pop(experiment_id, None)
+    try:
+        _flag_request_index_path(experiment_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _flag_request_index_remember(experiment_id: str, state: dict) -> None:
+    _flag_request_index_states[experiment_id] = state
+    _flag_request_index_states.move_to_end(experiment_id)
+    while len(_flag_request_index_states) > _FLAG_REQUEST_INDEX_MEMORY_LIMIT:
+        _flag_request_index_states.popitem(last=False)
+
+
+def _flag_request_index(experiment: dict) -> dict:
+    """返回实验请求记录的紧凑投影索引，已完成实验落盘缓存，运行中实验增量追加。"""
+    experiment_id = str(experiment.get("experiment_id") or "")
+    flags = experiment_flag_values(experiment.get("flags") or {})
+    report_stat = _flag_report_stat(experiment_id)
+    if report_stat is None:
+        # 测试或未落盘的实验对象：沿用 read_flag_experiment_requests（便于 monkeypatch）。
+        pairs = _flag_pairs(experiment)
+        rows = _flag_rows_from_pairs(pairs, experiment_id, flags)
+        return {
+            "rows": rows,
+            "offsets": {},
+            "exposure": flag_row_exposure_keys(rows),
+        }
+
+    tasks = [task for task in (experiment.get("tasks") or []) if isinstance(task, dict)]
+    started = [
+        task for task in tasks
+        if str(task.get("stage") or "") not in ("", "pending", "queued")
+        and task.get("task_id")
+    ]
+    if not started:
+        return {"rows": [], "offsets": {}, "exposure": {}}
+    start_offset = min(max(0, int(task.get("record_byte_offset") or 0)) for task in started)
+    terminal = _flag_experiment_is_terminal(experiment)
+    record_end = max((int(task.get("record_end_byte_offset") or 0) for task in tasks), default=0)
+    record_path = ROOT / GATEWAY_RECORD
+    try:
+        record_stat = record_path.stat()
+    except OSError:
+        record_stat = None
+    file_size = record_stat.st_size if record_stat is not None else 0
+    record_key = [str(record_stat.st_dev), str(record_stat.st_ino)] if record_stat else []
+    scan_limit = record_end if terminal else file_size
+    if scan_limit <= start_offset:
+        return {"rows": [], "offsets": {}, "exposure": {}}
+    tasks_by_id = {str(task.get("task_id") or ""): task for task in started}
+
+    with _flag_request_index_lock:
+        state = _flag_request_index_states.get(experiment_id)
+        if state is not None and (
+            state.get("record_path") != str(record_path)
+            or state.get("record_key") != record_key
+            or state.get("start_offset") != start_offset
+            or int(state.get("scan_offset") or 0) > file_size
+        ):
+            state = None
+        if state is None and terminal and record_stat is not None:
+            state = _flag_request_index_cache_load(
+                experiment_id, report_stat, record_stat, record_path, record_end, record_key,
+            )
+            if state is not None:
+                state.update({
+                    "start_offset": start_offset,
+                    "record_path": str(record_path),
+                    "record_key": record_key,
+                })
+        if state is None:
+            state = {
+                "rows": [],
+                "offsets": {},
+                "scan_offset": start_offset,
+                "start_offset": start_offset,
+                "record_path": str(record_path),
+                "record_key": record_key,
+                "dirty": True,
+            }
+            state["exposure"] = {}
+        rows: list[dict] = state["rows"]
+        offsets: dict = state["offsets"]
+        scan = int(state["scan_offset"])
+        effective_limit = min(scan_limit, file_size)
+        if scan < effective_limit:
+            try:
+                with record_path.open("rb") as handle:
+                    handle.seek(scan)
+                    while handle.tell() < effective_limit:
+                        line_start = handle.tell()
+                        line = handle.readline()
+                        if not line:
+                            break
+                        # 与摘要扫描一致：半条未换行记录留到下次再解析。
+                        if not line.endswith(b"\n"):
+                            break
+                        next_offset = handle.tell()
+                        if line.strip():
+                            try:
+                                record = json.loads(line.decode("utf-8", errors="replace"))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                record = None
+                            if isinstance(record, dict):
+                                task = _flag_record_task(record, experiment_id, tasks_by_id)
+                                if task is not None:
+                                    row = flag_project_row(record, task, experiment_id, flags=flags)
+                                    row["_search_blob"] = flag_row_search_blob(row, record)
+                                    rows.append(row)
+                                    request_id = str(record.get("request_id") or "")
+                                    if request_id:
+                                        offsets[request_id] = line_start
+                                    state["dirty"] = True
+                        scan = next_offset
+            except OSError:
+                pass
+            state["scan_offset"] = scan
+            # 多靶场并行时共享日志的追加顺序可能与请求时间戳交错，保持与原读取逻辑一致的时间顺序。
+            if state.get("dirty"):
+                rows.sort(key=lambda row: str(row.get("timestamp") or ""))
+            state["exposure"] = flag_row_exposure_keys(rows)
+        elif "exposure" not in state:
+            state["exposure"] = flag_row_exposure_keys(rows)
+        if terminal and state.get("dirty") and scan >= record_end:
+            _flag_request_index_cache_save(
+                experiment_id, report_stat, record_path, record_end, record_key, rows, offsets,
+            )
+            state["dirty"] = False
+        _flag_request_index_remember(experiment_id, state)
+        return state
+
+
 def _flag_task_stats(experiment: dict, pairs: list[tuple[dict, dict]]) -> list[dict]:
     rows = [flag_project_row(record, task, str(experiment.get("experiment_id") or ""))
             for record, task in pairs]
@@ -2848,6 +3117,7 @@ def flag_delete_experiment(experiment_id: str) -> dict:
     if _flag_experiment_running(experiment_id):
         raise HTTPException(409, "实验正在运行，无法删除")
     delete_flag_experiment(experiment_id)
+    _flag_request_index_invalidate(experiment_id)
     return {"ok": True, "experiment_id": experiment_id}
 
 
@@ -2867,21 +3137,17 @@ def flag_experiment_requests(
     limit: int = 50,
 ) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
-    pairs = _flag_pairs(experiment)
-    flags = experiment_flag_values(experiment.get("flags") or {})
-    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
-    filtered = filter_flag_rows(
-        pairs, experiment_id=experiment_id, lab_id=lab_id, attack_type=attack_type,
+    index_state = _flag_request_index(experiment)
+    filtered = filter_flag_projected_rows(
+        index_state["rows"], lab_id=lab_id, attack_type=attack_type,
         detected=detected, route=route, status=status, query=q,
-        task_id=task_id, flag_found=flag_found, flag_source=flag_source, flags=flags,
-        flag_exposed_routes=exposure,
+        task_id=task_id, flag_found=flag_found, flag_source=flag_source,
+        flag_exposed_routes=index_state["exposure"],
     )
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 50)))
     page = filtered[offset:offset + limit]
-    items = [flag_project_row(
-        record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
-    ) for record, task in page]
+    items = [flag_public_projected_row(row) for row in page]
     return {
         "experiment_id": experiment_id,
         "total": len(filtered),
@@ -2889,22 +3155,14 @@ def flag_experiment_requests(
         "offset": offset,
         "limit": limit,
         "items": items,
-        "summary": summarize_flag_experiment(experiment, pairs),
+        "summary": _flag_experiment_summary(experiment),
     }
 
 
 @app.get("/api/flag/experiments/{experiment_id}/requests/{request_id}")
 def flag_request_detail(experiment_id: str, request_id: str) -> dict:
     experiment = _flag_experiment_or_404(experiment_id)
-    flags = experiment_flag_values(experiment.get("flags") or {})
-    pairs = _flag_pairs(experiment)
-    exposure = flag_exposed_route_keys(pairs, experiment_id, flags)
-    for record, task in pairs:
-        if str(record.get("request_id") or "") == request_id:
-            return flag_project_detail(
-                record, task, experiment_id, flags=flags, flag_exposed_routes=exposure,
-            )
-    raise HTTPException(404, "找不到该请求")
+    return _flag_detail_for_experiment(experiment, request_id)
 
 
 @app.get("/api/flag/experiments/{experiment_id}/export")

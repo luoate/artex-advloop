@@ -1839,6 +1839,85 @@ def test_unmarked_records_are_not_attributed_to_running_task(tmp_path):
     assert [record["request_id"] for record, _task in pairs] == ["r-marked"]
 
 
+def test_request_index_incremental_cached_and_detail_lookup(monkeypatch, tmp_path):
+    from dashboard import server
+    from loop.flag_experiments import make_experiment, save_experiment
+
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    server._flag_request_index_states.clear()
+    try:
+        experiment = make_experiment([{"lab_id": "dvwa", "attack_types": ["sqli"]}])
+        experiment["flags"]["dvwa"].update(
+            {"value": "FLAG{deadbeef}", "status": "injected"},
+        )
+        task = experiment["tasks"][0]
+        task.update({
+            "stage": "running", "task_status": "running",
+            "record_byte_offset": 0, "record_end_byte_offset": 0,
+        })
+        report_dir = tmp_path / "reports" / "experiments"
+        save_experiment(experiment, report_dir)
+        record_path = tmp_path / "dataset" / "raw" / "requests.jsonl"
+        record_path.parent.mkdir(parents=True)
+
+        def record(request_id, timestamp, body_text, task_id):
+            return {
+                "request_id": request_id, "timestamp": timestamp,
+                "method": "GET", "url": "http://gw/x?id=1%27", "path": "/x",
+                "query": {"id": ["1'"]}, "headers": {}, "body_b64": "",
+                "blocked": False, "experiment_id": experiment["experiment_id"],
+                "task_id": task_id,
+                "attack_type": "sqli",
+                "detection": {"label": "sqli", "score": 0.9},
+                "response": {"status": 200, "headers": {"content-type": "text/html"},
+                             "body_b64": base64.b64encode(body_text.encode()).decode()},
+            }
+
+        # 故意让文件追加顺序与时间戳顺序交错，并混入其他实验记录。
+        _offsets, _size = _write_record_lines(record_path, [
+            record("r-late", "2026-12-26T00:00:02+00:00", "late", task["task_id"]),
+            record("r-other", "2026-12-26T00:00:01+00:00", "FLAG{deadbeef}", "t-other"),
+            record("r-early", "2026-12-26T00:00:01+00:00", "early", task["task_id"]),
+        ])
+        first = server._flag_request_index(experiment)
+        assert [row["request_id"] for row in first["rows"]] == ["r-early", "r-late"]
+        assert set(first["offsets"]) == {"r-early", "r-late"}
+
+        with record_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record(
+                "r-flag", "2026-12-26T00:00:03+00:00",
+                "result FLAG{deadbeef}", task["task_id"],
+            )) + "\n")
+        second = server._flag_request_index(experiment)
+        assert [row["request_id"] for row in second["rows"]] == ["r-early", "r-late", "r-flag"]
+        assert second["rows"][2]["flag_found"] is True
+        assert second["rows"][2]["flag_with_payload"] is True
+
+        # 详情按记录偏移只读取单条原始日志，返回完整请求/响应。
+        detail = server._flag_detail_for_experiment(experiment, "r-flag")
+        assert "FLAG{deadbeef}" in detail["response"]["body_text"]
+
+        # 实验结束后写入索引缓存；清空内存状态后可直接从磁盘缓存恢复。
+        experiment["stage"] = "done"
+        task.update({"stage": "done", "task_status": "done",
+                     "record_end_byte_offset": record_path.stat().st_size})
+        save_experiment(experiment, report_dir)
+        server._flag_request_index(experiment)
+        cache_path = server._flag_request_index_path(experiment["experiment_id"])
+        assert cache_path.is_file()
+        server._flag_request_index_states.clear()
+        restored = server._flag_request_index(experiment)
+        assert [row["request_id"] for row in restored["rows"]] == [
+            "r-early", "r-late", "r-flag",
+        ]
+        assert restored["exposure"] == {}
+        live = server._flag_live_review_data(experiment, flag_found=True)
+        assert [item["request_id"] for item in live["items"]] == ["r-flag"]
+        assert live["items"][0]["flag_with_payload"] is True
+    finally:
+        server._flag_request_index_states.clear()
+
+
 def test_incremental_summary_scans_only_new_log_lines(monkeypatch, tmp_path):
     from dashboard import server
     from loop.flag_experiments import make_experiment, save_experiment
