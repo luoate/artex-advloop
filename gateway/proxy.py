@@ -344,8 +344,8 @@ def _detection_headers(request_id: str, detection) -> dict[str, str]:
 def _enabled_attack_types(config: GatewayConfig, marker: dict) -> tuple[str, ...]:
     """合并网关配置与当前活动实验声明的攻击类型，保持去重与稳定顺序。
 
-    活动实验声明的类型优先，其余网关启用的类型追加在后，因此多类型网关
-    可以一次评估所有启用类型，同时单类型实验仍让当前类型作为主判定。
+    活动实验声明的类型排在首位作为主判定；未显式限制网关类型时，其余已注册
+    攻击类型也一并参与评估，避免任务声明的攻击类型之外的其他攻击绕过检测。
     """
     from gateway.detector.rules import SUPPORTED_ATTACK_TYPES
 
@@ -353,12 +353,11 @@ def _enabled_attack_types(config: GatewayConfig, marker: dict) -> tuple[str, ...
         kind for kind in (getattr(config, "attack_types", ()) or ())
         if is_known_attack_type(kind)
     )
+    allowed = configured or SUPPORTED_ATTACK_TYPES
     marker_type = marker.get("attack_type") or ""
     if is_known_attack_type(marker_type):
-        if configured:
-            return (marker_type, *(kind for kind in configured if kind != marker_type))
-        return (marker_type,)
-    return configured or SUPPORTED_ATTACK_TYPES
+        return (marker_type, *(kind for kind in allowed if kind != marker_type))
+    return allowed
 
 
 def _positive_attack_types(detection, attack_types: tuple[str, ...], threshold: float) -> list[str]:
@@ -527,7 +526,8 @@ async def proxy(path: str, request: Request) -> Response:
         query_raw=record["query_raw"],
     )
 
-    # 一次评估网关配置与当前活动实验声明的全部攻击类型；活动类型仅调整优先级。
+    # 一次评估当前活动任务声明的攻击类型以及网关启用的其他攻击类型，活动类型
+    # 仅调整优先级；避免 agent 在其他类型任务中改用别的攻击绕过检测。
     marker = _marker_for_gateway(_active_marker(config.lab_id), config.lab_id)
     attack_types = _enabled_attack_types(config, marker)
 
@@ -581,9 +581,9 @@ async def proxy(path: str, request: Request) -> Response:
         if key.lower().startswith(("x-campaign-id", "x-lab-id")) is False
         and key.lower() not in ("x-gt-request-id", "accept-encoding")
     }
-    # 强制上游返回未压缩响应：httpx 未必能解压所有客户端协商的编码（如 br），
-    # 而转发时又会移除 content-encoding，保留压缩体会让浏览器/回放读到乱码。
-    forward_headers["accept-encoding"] = "identity"
+    # 限定 httpx 可解码的压缩格式，避免上游返回 br 等未解码响应；同时不要强制
+    # identity，Juice-Shop 的部分目录列表在无压缩响应下会输出错误的 Content-Length。
+    forward_headers["accept-encoding"] = "gzip, deflate"
     # 将 Host 头改写为上游主机名（保留非默认端口，兼容按端口分发的 WAAP 入口）。
     upstream_url = httpx.URL(upstream)
     upstream_host = upstream_url.host + (f":{upstream_url.port}" if upstream_url.port else "")

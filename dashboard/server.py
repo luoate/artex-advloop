@@ -2156,8 +2156,7 @@ def _flag_task_items(experiment: dict) -> list[dict]:
 def _flag_experiment_view(experiment: dict) -> dict:
     """把 Flag 实验映射成旧实验总览使用的 campaign 形状（仅用于旧前端展示）。"""
     experiment_id = str(experiment.get("experiment_id") or "")
-    pairs = _flag_pairs(experiment)
-    summary = summarize_flag_experiment(experiment, pairs)
+    summary = _flag_experiment_summary(experiment)
     targets = experiment.get("targets") if isinstance(experiment.get("targets"), list) else []
     labs: list[str] = []
     attack_types: list[str] = []
@@ -2416,6 +2415,106 @@ def _flag_experiment_or_404(experiment_id: str) -> dict:
 
 def _flag_pairs(experiment: dict) -> list[tuple[dict, dict]]:
     return read_flag_experiment_requests(experiment, ROOT / GATEWAY_RECORD)
+
+
+FLAG_SUMMARY_CACHE = ROOT / ".local" / "flag-summary-cache.json"
+_flag_summary_cache_lock = threading.Lock()
+_flag_summary_cache_entries: dict | None = None
+
+
+def _flag_experiment_is_terminal(experiment: dict) -> bool:
+    """实验及其全部任务都已结束，后续请求记录区间不会再增长。"""
+    if str(experiment.get("stage") or "") not in ("done", "stopped", "failed"):
+        return False
+    for task in experiment.get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        if str(task.get("stage") or "") in ("", "pending", "queued", "running"):
+            return False
+    return True
+
+
+def _flag_summary_cache_load() -> dict:
+    """读取持久化的已完成实验检测摘要缓存（缺失或损坏时从空缓存开始）。"""
+    global _flag_summary_cache_entries
+    if _flag_summary_cache_entries is not None:
+        return _flag_summary_cache_entries
+    entries: dict = {}
+    try:
+        raw = json.loads(FLAG_SUMMARY_CACHE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("experiments"), dict):
+            entries = raw["experiments"]
+    except (OSError, ValueError):
+        entries = {}
+    _flag_summary_cache_entries = entries
+    return entries
+
+
+def _flag_summary_cache_save(entries: dict) -> None:
+    """原子写入检测摘要缓存；写盘失败只影响下次冷启动速度，不影响接口结果。"""
+    try:
+        FLAG_SUMMARY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = FLAG_SUMMARY_CACHE.with_name(FLAG_SUMMARY_CACHE.name + ".tmp")
+        tmp.write_text(
+            json.dumps({"version": 1, "experiments": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        for attempt in range(10):
+            try:
+                os.replace(tmp, FLAG_SUMMARY_CACHE)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.02)
+    except OSError:
+        pass
+
+
+def _flag_experiment_summary(experiment: dict) -> dict:
+    """计算实验检测摘要；已结束实验按报告文件指纹使用磁盘缓存，避免重读历史大日志。"""
+    experiment_id = str(experiment.get("experiment_id") or "")
+    report_stat = None
+    cacheable = bool(
+        experiment_id and re.fullmatch(r"e-[a-zA-Z0-9_-]{1,96}", experiment_id)
+        and _flag_experiment_is_terminal(experiment)
+    )
+    if cacheable:
+        try:
+            report_stat = (ROOT / "reports" / "experiments" / f"{experiment_id}.json").stat()
+        except OSError:
+            cacheable = False
+    record_end = 0
+    if cacheable:
+        for task in experiment.get("tasks") or []:
+            if isinstance(task, dict):
+                record_end = max(record_end, int(task.get("record_end_byte_offset") or 0))
+    with _flag_summary_cache_lock:
+        entries = _flag_summary_cache_load()
+        if cacheable and report_stat is not None:
+            cached = entries.get(experiment_id)
+            if (isinstance(cached, dict)
+                    and cached.get("mtime_ns") == report_stat.st_mtime_ns
+                    and cached.get("size") == report_stat.st_size
+                    and cached.get("record_end") == record_end
+                    and isinstance(cached.get("summary"), dict)):
+                try:
+                    record_size = (ROOT / GATEWAY_RECORD).stat().st_size
+                except OSError:
+                    record_size = 0
+                if record_size >= record_end:
+                    return cached["summary"]
+        pairs = _flag_pairs(experiment)
+        summary = summarize_flag_experiment(experiment, pairs)
+        if cacheable and report_stat is not None:
+            entries[experiment_id] = {
+                "mtime_ns": report_stat.st_mtime_ns,
+                "size": report_stat.st_size,
+                "record_end": record_end,
+                "summary": summary,
+            }
+            _flag_summary_cache_save(entries)
+        return summary
 
 
 def _flag_task_stats(experiment: dict, pairs: list[tuple[dict, dict]]) -> list[dict]:

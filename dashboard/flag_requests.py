@@ -1,8 +1,8 @@
 """Flag 检出模式的请求投影与导出。
 
 只使用网关原始记录中的检测结果，不读取真值、基线和成功证据：
-- detected = 网关阻断，或检测器对任务预期 attack_type 判阳性；
-- undetected = 检测器有效判定但未命中该 attack_type；
+- detected = 网关阻断，或检测器判定为任一已知攻击类型（含跨类型攻击）；
+- undetected = 检测器有效判定但未命中任何攻击类型；
 - detection_error = 检测器结果缺失/报错，单独统计，不混入未检出。
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from gateway.normalize import decode_body_text, record_normalized_request
-from attack_types import is_known_attack_type, is_positive_label
+from attack_types import is_known_attack_type
 
 EXPORT_SCHEMA = 1
 
@@ -326,10 +326,9 @@ def _detection_fields(record: dict, attack_type: str) -> dict:
     blocked = record.get("blocked") is True
     if prediction_error:
         positive = False
-    elif generic:
-        positive = bool(label == "attack" or is_known_attack_type(label))
     else:
-        positive = is_positive_label(label, attack_type)
+        # 网关会评估全部攻击类型；任一已知攻击类型的阳性标签都表示检测到攻击。
+        positive = bool(label == "attack" or is_known_attack_type(label))
     detected = bool(blocked or positive)
     undetected = bool((not prediction_error) and not detected)
     return {
@@ -501,20 +500,30 @@ def export_row(
 
 
 def summarize(experiment: dict, pairs: list[tuple[dict, dict]]) -> dict:
-    rows = [project_row(record, task, str(experiment.get("experiment_id") or ""))
-            for record, task in pairs]
-    total = len(rows)
-    detected = sum(1 for row in rows if row["detected"])
-    undetected = sum(1 for row in rows if row["undetected"])
-    errors = sum(1 for row in rows if row["detection_error"])
-    denominator = detected + undetected
+    """只统计检测结果与攻击类型/靶场分桶，不解析 Payload 与响应正文。"""
+    total = 0
+    detected = 0
+    undetected = 0
+    errors = 0
     by_attack_type: dict[str, dict] = {}
     by_lab: dict[str, dict] = {}
-    for row in rows:
-        for bucket, key in ((by_attack_type, row["attack_type"]), (by_lab, row["lab_id"])):
+    for record, task in pairs:
+        total += 1
+        attack_type = str(task.get("attack_type") or record.get("attack_type") or "")
+        lab_id = str(task.get("lab_id") or record.get("lab_id") or "")
+        fields = _detection_fields(record, attack_type)
+        hit_detected = bool(fields["detected"])
+        hit_undetected = bool(fields["undetected"])
+        hit_error = bool(fields["detection_error"])
+        detected += int(hit_detected)
+        undetected += int(hit_undetected)
+        errors += int(hit_error)
+        outcome = "detected" if hit_detected else "undetected" if hit_undetected else "detection_error"
+        for bucket, key in ((by_attack_type, attack_type), (by_lab, lab_id)):
             stats = bucket.setdefault(key, {"total": 0, "detected": 0, "undetected": 0, "detection_error": 0})
             stats["total"] += 1
-            stats["detected" if row["detected"] else "undetected" if row["undetected"] else "detection_error"] += 1
+            stats[outcome] += 1
+    denominator = detected + undetected
     return {
         "requests": total,
         "detected": detected,

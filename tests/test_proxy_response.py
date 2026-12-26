@@ -57,6 +57,57 @@ def test_proxy_strips_content_encoding(monkeypatch, tmp_path):
     assert fake.requests and fake.requests[0]["url"].endswith("/sqli_1.php?title=Iron")
 
 
+def test_proxy_requests_gzip_deflate_from_upstream(monkeypatch, tmp_path):
+    fake = _FakeUpstream()
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="observe",
+            upstreams={"juice-shop": "http://127.0.0.1:18083"},
+            default_upstream="http://127.0.0.1:18083",
+            record_path=str(record_path),
+        ),
+        "detector": RulesDetector(),
+        "client": fake,
+        "record_path": record_path,
+    })
+    TestClient(proxy.app).get("/rest/products/search?q=apple", headers={"host": "juice-shop.lab.local"})
+    assert fake.requests
+    assert fake.requests[0]["headers"]["accept-encoding"] == "gzip, deflate"
+
+
+def test_proxy_blocks_cross_type_attack_for_active_task(monkeypatch, tmp_path):
+    marker_dir = tmp_path / "active-tasks"
+    marker_dir.mkdir()
+    (marker_dir / "dvwa.json").write_text(json.dumps({
+        "experiment_id": "e-cross", "task_id": "t-cross", "lab_id": "dvwa", "attack_type": "xss",
+    }), encoding="utf-8")
+    monkeypatch.setattr(proxy, "ACTIVE_TASKS_DIR", marker_dir)
+    fake = _FakeUpstream()
+    record_path = tmp_path / "requests.jsonl"
+    monkeypatch.setattr(proxy, "state", {
+        "config": GatewayConfig(
+            mode="block",
+            upstreams={"dvwa": "http://127.0.0.1:18082"},
+            default_upstream="http://127.0.0.1:18082",
+            record_path=str(record_path),
+            lab_id="dvwa",
+        ),
+        "detector": RulesDetector(),
+        "client": fake,
+        "record_path": record_path,
+    })
+    response = TestClient(proxy.app).get(
+        "/Less-1/?id=1%27%20OR%201%3D1--", headers={"host": "dvwa.lab.local"},
+    )
+    assert response.status_code == 403
+    assert fake.requests == []
+    rows = [json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["blocked"] is True
+    assert rows[0]["detection"]["attack_type"] == "sqli"
+    assert rows[0]["attack_type"] == "xss"
+
+
 def test_proxy_forwards_multiple_set_cookie_headers(monkeypatch, tmp_path):
     class _Upstream:
         async def request(self, method, url, headers=None, content=None):

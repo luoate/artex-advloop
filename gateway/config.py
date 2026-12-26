@@ -83,8 +83,8 @@ class GatewayConfig:
         lab_id: 该网关实例对应的靶场标识（GATEWAY_LAB_ID）；用于实时实验期间只给
             属于本靶场的请求写入活动 campaign 归属，避免跨靶场污染。空串表示未指定。
         attack_types: 该网关实例显式启用的攻击类型（GATEWAY_ATTACK_TYPES，逗号分隔）。
-            空元组表示未显式限制：无活动 campaign 时评估全部已注册类型，
-            活动 campaign 存在时仅评估其声明的类型。
+            空元组表示未显式限制：始终评估全部已注册类型，活动 campaign 声明的
+            类型排在首位作为主判定。
         remote_management_url: 远程靶场管理接口（VULFOCUS_URL / GATEWAY_REMOTE_MANAGEMENT_URL）；
             仅远程网关（lab_id=remote）用它提供 /__remote/ 白名单管理中继，其他网关忽略。
     """

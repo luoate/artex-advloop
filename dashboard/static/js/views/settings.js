@@ -98,10 +98,18 @@ function stateData() {
  * 点击后 POST /api/artex/login（空对象请求体，由后端用本机保存凭据登录），成功后 refresh()。
  */
 function renderAuth(state) {
-  const artex = state.artex || {};
-  const signature = [artex.reachable, artex.connected, artex.initialized, artex.error].join("|");
+  const loadingEnvironment = !state || state.indexOnly || !state.artex;
+  const artex = state?.artex || {};
+  const signature = loadingEnvironment
+    ? "loading"
+    : [artex.reachable, artex.connected, artex.initialized, artex.error].join("|");
   if (signature === lastAuthSig) return;
   lastAuthSig = signature;
+  if (loadingEnvironment) {
+    badge("authTag", "读取中", "warn");
+    $("authBody").innerHTML = `<div class="hint">正在读取 ARTEX 连接状态…</div>`;
+    return;
+  }
   const artexUrl = browserUrl(artex.url) || artex.url || "";
   const setupUrl = browserUrl(`${(artex.url || "").replace(/\/+$/, "")}/setup`);
 

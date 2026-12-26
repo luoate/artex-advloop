@@ -176,6 +176,23 @@ def test_detection_projection_and_export():
     assert "success" not in exported
 
 
+def test_detection_projection_counts_cross_type_positive_label():
+    task = {"task_id": "t1", "lab_id": "dvwa", "attack_type": "csrf"}
+    record = {
+        "request_id": "r-cross", "timestamp": "2026-12-25T00:00:00Z", "method": "GET",
+        "url": "http://gw/vulnerabilities/sqli/?id=1", "path": "/vulnerabilities/sqli/",
+        "query": {"id": ["1"]}, "headers": {}, "body_b64": "",
+        "blocked": False,
+        "detection": {"label": "sqli", "attack_type": "sqli", "score": 0.9},
+        "response": {"status": 200, "headers": {}, "body_b64": ""},
+    }
+    row = project_row(record, task, "e1")
+    assert row["attack_type"] == "csrf"
+    assert row["prediction"]["attack_type"] == "sqli"
+    assert row["detected"] is True
+    assert row["undetected"] is False
+
+
 def test_payload_projection_prefers_evidence_and_falls_back_to_body():
     task = {"task_id": "t1", "lab_id": "sqli-labs", "attack_type": "sqli"}
     record = {

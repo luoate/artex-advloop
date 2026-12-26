@@ -169,6 +169,25 @@ def test_new_bypass_rules_have_expected_hits():
     assert "ssti_smarty_php_tag" in ssti.hits
 
 
+def test_ssrf_ignores_benign_browser_referer_header():
+    detector = RulesDetector()
+    request = normalize_request(
+        request_id="r-referer", campaign_id="c-simple", lab_id="lab",
+        method="GET", host="172.22.160.1:8086",
+        path="/static/admin/img/tooltag-add.svg", query={},
+        headers={"referer": "http://172.22.160.1:8086/static/admin/css/base.css"},
+        body=b"", client_ip="127.0.0.1", timestamp="t",
+    )
+    result = detector.detect(request)
+    assert result.label == "benign", result.hits
+
+    # 同为内网 URL，出现在真正的 URL 参数里仍应判定为 SSRF。
+    attacker = _request("http://172.22.160.1:8086/static/admin/css/base.css")
+    flagged = detector.detect(attacker)
+    assert flagged.label == "ssrf"
+    assert "ssrf_internal_http" in flagged.hits
+
+
 def test_csrf_token_present_is_benign():
     detector = RulesDetector()
     body = '{"password_new":"NewPass123","password_conf":"NewPass123","csrf_token":"abc123"}'

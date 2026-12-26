@@ -96,6 +96,10 @@ def detect_candidates(req: NormalizedRequest, *, detector_name: str, version: st
     weights: list[float] = []
     evidence: dict = {}
     for candidate in req.candidates:
+        # 浏览器自动携带的 Referer 本身就是页面 URL，正常加载内网靶场静态资源时
+        # 必然命中内网 HTTP 规则；它不是 SSRF 的可控入口，跳过避免阻断静态资源。
+        if candidate.location == "header" and candidate.name.lower() == "referer":
+            continue
         candidate_hits, candidate_weights, candidate_evidence = _match_candidate(candidate)
         if not candidate_hits:
             continue

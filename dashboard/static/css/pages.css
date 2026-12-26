@@ -215,6 +215,13 @@
 .history .history-lab { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 .history .history-llm { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 .history .history-gateway { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+/* 攻击类型列：折叠时单行省略，展开时限宽换行，避免多类型把表格撑得过宽。 */
+.history .history-attack-type { max-width: 240px; }
+.attack-type-cell { display: flex; align-items: center; gap: 6px; max-width: 230px; }
+.attack-type-names { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attack-type-cell.expanded .attack-type-names { white-space: normal; overflow: visible; overflow-wrap: anywhere; line-height: 1.5; }
+.attack-type-toggle { flex: none; min-height: 0; padding: 1px 7px; font-size: 11px; line-height: 1.5; border-radius: 999px; color: var(--accent-strong); background: var(--accent-soft); border: 1px solid transparent; }
+.attack-type-toggle:hover { border-color: var(--accent); }
 /* 成功注入列沿用成功色加粗，与请求复核表格一致。 */
 .history td.result-success { color: var(--ok); font-weight: 600; }
 /* 评估状态小标签：实时为提醒色、评估中为中性色、失败为错误色。 */

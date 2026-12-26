@@ -38,7 +38,7 @@ import { drawExplorationGraph, enableGraphPan, renderExplorationDetail, renderGr
 // 请求复核面板：嵌入总览页的归档/实时请求列表、详情、报文与标注功能（含运行中 2 秒轮询）。
 import { mountReview } from "./review.js";
 // 全局状态读取与刷新当前轮询（refreshCampaign 会拉取最新活动实验状态）
-import { getState, refresh, refreshCampaign } from "../core/store.js";
+import { getEnvironmentError, getState, refresh, refreshCampaign } from "../core/store.js";
 // 轻量 toast 提示
 import { toast } from "../core/toast.js";
 
@@ -67,6 +67,10 @@ let historyTotal = 0;
 let historyRequest = 0;
 // 正在删除的历史实验 ID 集合（删除中禁用对应按钮，防重复提交）
 const deletingCampaigns = new Set();
+// 历史表格中已展开全部攻击类型的实验 ID 集合
+const expandedHistoryAttacks = new Set();
+// 历史攻击类型列折叠时默认展示的数量，超出部分通过“+N”按钮展开。
+const HISTORY_ATTACK_VISIBLE = 3;
 // 历史实验是否正在加载中
 let historyLoading = false;
 // 历史实验加载错误消息（空串表示无错误）
@@ -592,7 +596,6 @@ function renderArtexDetail(detail, detailError = "") {
  * @sideeffect 更新多个 DOM 节点，并可能重置 artexStatsSignature。
  */
 function renderArtexPanel(data, campaign, state, { loading = false, error = "", noTask = false } = {}) {
-  const connected = Boolean(state?.artex?.connected);
   if (noTask) {
     badge("overviewArtexTag", "无任务", "");
     $("overviewArtexStats").replaceChildren();
@@ -602,6 +605,29 @@ function renderArtexPanel(data, campaign, state, { loading = false, error = "", 
     $("overviewArtexMessage").classList.remove("loading-message", "text-error");
     return;
   }
+  // 首屏环境状态尚未返回时只剩本地索引占位，此时 artex 字段还不可用；
+  // 不能据此显示“未连接”，否则 /api/state 较慢时会误报。
+  if (!state || state.indexOnly || !state.artex) {
+    badge("overviewArtexTag", "读取中", "warn");
+    $("overviewArtexStats").replaceChildren(
+      metricTile("ARTEX 引擎", "读取中", "运行状态"),
+      metricTile("资产", "—", "资产库"),
+      metricTile("探索节点", "—", "当前任务"),
+      metricTile("执行中意图", "—", "当前任务"),
+      metricTile("LLM 请求中", "—", "并发调用"),
+      metricTile("目标进展", "—", "已满足 / 总数"),
+    );
+    artexStatsSignature = "";
+    renderArtexDetail(null);
+    const environmentError = getEnvironmentError();
+    text("overviewArtexMessage", environmentError
+      ? "环境状态读取失败：" + environmentError
+      : "正在读取 ARTEX 连接状态…");
+    $("overviewArtexMessage").classList.toggle("loading-message", !environmentError);
+    $("overviewArtexMessage").classList.toggle("text-error", Boolean(environmentError));
+    return;
+  }
+  const connected = Boolean(state.artex.connected);
   if (!connected) {
     badge("overviewArtexTag", "未连接", "bad");
     $("overviewArtexStats").replaceChildren();
@@ -808,14 +834,34 @@ function campaignAttackType(campaign) {
   return config.attack_type || campaign?.attack_type || "";
 }
 
-function attackTypeLabel(campaign) {
-  const id = campaignAttackType(campaign);
-  if (!id) {
+/**
+ * 将实验的攻击类型字段拆分为去重后的类型 ID 列表。
+ * 多攻击类型实验在后端以 ", " 拼接，例如 "sqli, xss, ssrf"。
+ * @param {object} campaign 实验记录。
+ * @returns {string[]} 攻击类型 ID 列表。
+ */
+function attackTypeIds(campaign) {
+  return [...new Set(String(campaignAttackType(campaign) || "")
+    .split(",").map(item => item.trim()).filter(Boolean))];
+}
+
+/**
+ * 返回实验的攻击类型展示名称列表，逐个映射为中文名。
+ * @param {object} campaign 实验记录。
+ * @returns {string[]} 展示名称列表；无类型时返回占位文案。
+ */
+function attackTypeLabels(campaign) {
+  const ids = attackTypeIds(campaign);
+  if (!ids.length) {
     const labId = campaign?.config?.lab_id || campaign?.lab_id || "";
-    return labId === "remote" ? "全部攻击类型（按提示词）" : "—";
+    return [labId === "remote" ? "全部攻击类型（按提示词）" : "—"];
   }
-  const known = (stateData().attack_types || []).find((item) => item.id === id);
-  return known?.display_name || id;
+  const names = new Map((stateData().attack_types || []).map(item => [item.id, item.display_name || item.id]));
+  return ids.map(id => names.get(id) || id);
+}
+
+function attackTypeLabel(campaign) {
+  return attackTypeLabels(campaign).join("、");
 }
 
 function campaignLabLabel(campaign) {
@@ -1569,7 +1615,9 @@ function historyRowKey(c) {
     ((c.config || {}).gateway || {}).url || "",
     c.detection_summary?.detected, c.detection_summary?.undetected,
     c.detection_summary?.detection_error,
-    deletingCampaigns.has(c.campaign_id)]);
+    deletingCampaigns.has(c.campaign_id),
+    c.campaign_id === overviewCampaignId,
+    expandedHistoryAttacks.has(c.campaign_id)]);
 }
 
 /**
@@ -1628,10 +1676,25 @@ function historyRowElement(c, now) {
   const labIdText = config.lab_id || c.lab_id || lab;
   const levelText = campaignLabIdentity(c).level;
   labCell.title = levelText ? `${labIdText} · 难度 ${levelText}` : labIdText;
-  // 攻击类型列：展示类型中文名，悬浮提示保留原始攻击类型 ID。
-  const attackTypeId = campaignAttackType(c);
-  const attackCell = el("td", attackTypeLabel(c), "history-attack-type");
-  if (attackTypeId) attackCell.title = attackTypeId;
+  // 攻击类型列：展示类型中文名；超过阈值时折叠为前 N 项 + “+N”按钮，可点击展开全部。
+  const attackTypeIdsValue = attackTypeIds(c);
+  const attackLabels = attackTypeLabels(c);
+  const attackExpanded = expandedHistoryAttacks.has(c.campaign_id);
+  const visibleAttacks = attackExpanded ? attackLabels : attackLabels.slice(0, HISTORY_ATTACK_VISIBLE);
+  const attackCell = el("td", null, "history-attack-type");
+  const attackWrap = el("div", null, "attack-type-cell" + (attackExpanded ? " expanded" : ""));
+  attackWrap.append(el("span", visibleAttacks.join("、"), "attack-type-names"));
+  if (attackLabels.length > HISTORY_ATTACK_VISIBLE) {
+    const hiddenCount = attackLabels.length - HISTORY_ATTACK_VISIBLE;
+    const toggle = el("button", attackExpanded ? "收起" : `+${hiddenCount}`, "attack-type-toggle");
+    toggle.type = "button";
+    toggle.dataset.toggleAttackTypes = c.campaign_id;
+    toggle.setAttribute("aria-expanded", String(attackExpanded));
+    toggle.title = attackExpanded ? "收起攻击类型" : `展开全部 ${attackLabels.length} 个攻击类型`;
+    attackWrap.append(toggle);
+  }
+  attackCell.append(attackWrap);
+  if (attackTypeIdsValue.length) attackCell.title = attackTypeIdsValue.join(", ");
   // 检测网关列：展示启动时快照的检测器、模式与阈值；完整 URL/模型信息放在悬浮提示中。
   const detectorName = detectorLabel(gateway);
   const gatewayMode = gateway.mode || "";
@@ -2689,6 +2752,14 @@ export function init() {
     const deleteId = event.target.closest("[data-delete-campaign]")?.dataset.deleteCampaign;
     if (deleteId) {
       deleteCampaign(deleteId);
+      return;
+    }
+    const attackToggleId = event.target.closest("[data-toggle-attack-types]")?.dataset.toggleAttackTypes;
+    if (attackToggleId) {
+      if (expandedHistoryAttacks.has(attackToggleId)) expandedHistoryAttacks.delete(attackToggleId);
+      else expandedHistoryAttacks.add(attackToggleId);
+      historyKey = "";
+      renderHistory();
       return;
     }
     const campaignId = event.target.closest("[data-overview-campaign]")?.dataset.overviewCampaign;
