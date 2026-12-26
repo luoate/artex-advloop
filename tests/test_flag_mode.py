@@ -1812,7 +1812,7 @@ def test_flag_lab_prepare_task_rebuilds_bwapp_and_dvwa(monkeypatch):
     assert server._flag_lab_prepare_task("dvwa")["ok"] is True
     assert calls == ["bwapp", "dvwa"]
     assert server._flag_lab_prepare_task("vulnerableapp")["ok"] is True
-    assert clear_calls == ["vulnerableapp"]
+    assert clear_calls == ["bwapp", "vulnerableapp"]
     assert server._flag_lab_prepare_task("juice-shop") == {
         "ok": True, "running": True, "lab_id": "juice-shop",
     }
@@ -1831,9 +1831,15 @@ def test_lab_registry_clear_task_state_runs_only_for_vulnerableapp(monkeypatch):
     monkeypatch.setattr(labs, "_run", fake_run)
     assert labs.clear_task_state("dvwa") == {"ok": True, "lab_id": "dvwa", "running": True}
     assert calls == []
+    assert labs.clear_task_state("bwapp")["ok"] is True
     result = labs.clear_task_state("vulnerableapp")
     assert result["ok"] is True and result["running"] is True
+    assert len(calls) == 2
     script, timeout = calls[0]
+    assert "scripts/labs-docker.sh" in script
+    assert "bwapp" in script and "clear-task-state" in script
+    assert timeout == 60
+    script, timeout = calls[1]
     assert "scripts/labs-docker.sh" in script
     assert "vulnerableapp" in script and "clear-task-state" in script
     assert timeout == 60
@@ -1851,6 +1857,9 @@ def test_lab_script_clears_canary_on_stop_and_reset_and_clears_task_logs():
     assert "compose stop --timeout 15\n    clear_canary_secret" in script
     assert "reset)\n    clear_canary_secret" in script
     assert "/logs/server.log" in script
+    assert '"$ROOT/labs/$LAB_ID/gt/canary/flag.txt"' in script
+    assert '"$ROOT/labs/bwapp/gt/general.log"' in script
+    assert '"$ROOT/labs/bwapp/gt/sqlite.jsonl"' in script
 
 
 def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):

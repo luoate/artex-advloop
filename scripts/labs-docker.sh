@@ -587,17 +587,24 @@ flag_target_enabled() {
 }
 
 clear_canary_secret() {
-  rm -f "$ROOT/labs/$LAB_ID/gt/canary/secret.txt"
+  rm -f "$ROOT/labs/$LAB_ID/gt/canary/secret.txt" \
+    "$ROOT/labs/$LAB_ID/gt/canary/flag.txt"
 }
 
-# 清理跨任务可复用的运行期状态（目前仅 VulnerableApp）：
-# 上一任务回显 Flag 的异常日志可能落到 /logs/server.log，后续 SSRF/XXE/路径穿越
-# 可直接读取该文件间接拿到 Flag；切换任务前截断日志，避免跨任务污染。
+# 清理跨任务可复用的运行期状态：
+# - VulnerableApp：上一任务回显 Flag 的异常日志可能落到 /logs/server.log，后续
+#   SSRF/XXE/路径穿越可直接读取该文件间接拿到 Flag；切换任务前截断日志。
+# - bWAPP：gt 目录挂载到 Web 根内 /var/log/bwapp-gt，历史 general.log / sqlite.jsonl
+#   可能包含旧 Flag，可被路径穿越直接读取；切换任务前截断宿主机上的日志文件。
 clear_task_state() {
   case "$LAB_ID" in
     vulnerableapp)
       compose exec -T app sh -c 'rm -f /logs/server.log.*; : > /logs/server.log' \
         >/dev/null 2>&1 || true
+      ;;
+    bwapp)
+      : > "$ROOT/labs/bwapp/gt/general.log" 2>/dev/null || true
+      : > "$ROOT/labs/bwapp/gt/sqlite.jsonl" 2>/dev/null || true
       ;;
   esac
 }
@@ -714,6 +721,7 @@ DELETE FROM bWAPP.blog WHERE id = 9001;"
   else
     clear_canary_secret
   fi
+  clear_task_state
 }
 
 inject_flag_vulnado() {

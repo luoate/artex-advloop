@@ -590,14 +590,14 @@ def stop_for_experiment(lab_id: str) -> dict:
 def clear_task_state(lab_id: str) -> dict:
     """清理同一实验切换任务时可跨任务复用的运行期状态。
 
-    当前仅 VulnerableApp 需要：清空应用日志，避免上一任务回显的 Flag 通过
-    SSRF/XXE/路径穿越的文件读取能力被下一任务间接读到；不重启容器，保留
-    本轮注入的 H2 gt_flag 与 canary。
+    VulnerableApp 清空应用日志，bWAPP 截断挂在 Web 根内的 general.log /
+    sqlite.jsonl，避免上一任务或历史实验的 Flag 通过 SSRF/XXE/路径穿越被
+    下一任务间接读到；不重启容器，保留本轮注入的 gt_flag 与 canary。
     """
     spec = CATALOG.get(lab_id)
     if spec is None:
         return {"ok": False, "error": "未知靶场", "lab_id": lab_id}
-    if lab_id != "vulnerableapp":
+    if lab_id not in ("vulnerableapp", "bwapp"):
         return {"ok": True, "lab_id": lab_id, "running": True}
     script = (
         f"bash {_quote(_wsl_root() + '/scripts/labs-docker.sh')} "

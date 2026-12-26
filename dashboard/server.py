@@ -484,7 +484,14 @@ def _flag_lab_prepare_task(lab_id: str) -> dict:
     Flag 回显的应用日志，避免被后续文件读取类漏洞间接复用。
     """
     if lab_id in ("bwapp", "dvwa"):
-        return lab_registry.start_for_experiment(lab_id)
+        result = lab_registry.start_for_experiment(lab_id)
+        if lab_id == "bwapp" and isinstance(result, dict) and result.get("ok"):
+            cleared = lab_registry.clear_task_state(lab_id)
+            if not (isinstance(cleared, dict) and cleared.get("ok")):
+                return cleared if isinstance(cleared, dict) else {
+                    "ok": False, "error": "清理 bWAPP 任务状态失败",
+                }
+        return result
     if lab_id == "vulnerableapp":
         return lab_registry.clear_task_state(lab_id)
     return {"ok": True, "running": True, "lab_id": lab_id}
