@@ -200,6 +200,9 @@ test("request records task/flag filters and overview task selectors", async t =>
   await page.check("#sampleFlagOnly");
   await page.waitForFunction(() => [...document.querySelectorAll("#sampleBody .record-flag")].length === 2);
   assert.equal(reviewQueries.at(-1).get("flag_found"), "1");
+  // 开启 Flag 筛选时自动取消“仅含 Payload”，否则无 Payload 的 Flag 命中会被隐藏。
+  assert.equal(await page.isChecked("#samplePayloadOnly"), false);
+  assert.equal(reviewQueries.at(-1).get("payload_only"), "0");
   assert.equal(await page.isVisible("#sampleFlagSource"), true);
   // 桌面宽度下筛选工具条保持单行，避免分类按钮与筛选控件拆成上下两行。
   assert.ok(await page.evaluate(() =>

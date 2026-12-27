@@ -948,6 +948,12 @@ function bind() {
   });
   $("sampleFlagOnly")?.addEventListener("change", () => {
     flagOnly = $("sampleFlagOnly").checked;
+    // “仅看拿到 Flag”需要包含无 Payload 的命中（例如上传 webshell 后 GET 回显），
+    // 默认开启的“仅含 Payload”会把这类流量过滤掉；开启 Flag 筛选时自动取消它。
+    if (flagOnly && $("samplePayloadOnly")?.checked) {
+      $("samplePayloadOnly").checked = false;
+      payloadOnly = false;
+    }
     changePage();
   });
   $("sampleFlagSource")?.addEventListener("change", () => {
