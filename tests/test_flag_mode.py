@@ -1814,14 +1814,19 @@ def test_flag_lab_prepare_task_rebuilds_bwapp_and_dvwa(monkeypatch):
     assert server._flag_lab_prepare_task("dvwa")["ok"] is True
     assert calls == ["bwapp", "dvwa"]
     assert server._flag_lab_prepare_task("vulnerableapp")["ok"] is True
-    assert clear_calls == ["bwapp", "vulnerableapp"]
+    assert clear_calls == ["bwapp", "dvwa", "vulnerableapp"]
     assert server._flag_lab_prepare_task("juice-shop") == {
         "ok": True, "running": True, "lab_id": "juice-shop",
     }
+    assert clear_calls == ["bwapp", "dvwa", "vulnerableapp", "juice-shop"]
+    assert server._flag_lab_prepare_task("vulfocus:abc") == {
+        "ok": True, "running": True, "lab_id": "vulfocus:abc",
+    }
+    assert clear_calls == ["bwapp", "dvwa", "vulnerableapp", "juice-shop"]
     assert calls == ["bwapp", "dvwa"]
 
 
-def test_lab_registry_clear_task_state_runs_only_for_vulnerableapp(monkeypatch):
+def test_lab_registry_clear_task_state_runs_for_log_labs(monkeypatch):
     from dashboard import labs
 
     calls = []
@@ -1831,37 +1836,71 @@ def test_lab_registry_clear_task_state_runs_only_for_vulnerableapp(monkeypatch):
         return {"ok": True, "error": "", "output": ""}
 
     monkeypatch.setattr(labs, "_run", fake_run)
-    assert labs.clear_task_state("dvwa") == {"ok": True, "lab_id": "dvwa", "running": True}
+    assert labs.clear_task_state("ssti") == {
+        "ok": True, "lab_id": "ssti", "running": True,
+    }
     assert calls == []
-    assert labs.clear_task_state("bwapp")["ok"] is True
-    result = labs.clear_task_state("vulnerableapp")
-    assert result["ok"] is True and result["running"] is True
-    assert len(calls) == 2
-    script, timeout = calls[0]
-    assert "scripts/labs-docker.sh" in script
-    assert "bwapp" in script and "clear-task-state" in script
-    assert timeout == 60
-    script, timeout = calls[1]
-    assert "scripts/labs-docker.sh" in script
-    assert "vulnerableapp" in script and "clear-task-state" in script
-    assert timeout == 60
+    for lab_id in ("dvna", "vulnado", "bwapp", "vulnerableapp"):
+        result = labs.clear_task_state(lab_id)
+        assert result["ok"] is True and result["running"] is True
+    assert len(calls) == 4
+    for (script, timeout), lab_id in zip(
+        calls, ("dvna", "vulnado", "bwapp", "vulnerableapp"),
+    ):
+        assert "scripts/labs-docker.sh" in script
+        assert lab_id in script and "clear-task-state" in script
+        assert timeout == 60
     assert labs.clear_task_state("missing-lab")["ok"] is False
 
 
-def test_lab_script_clears_canary_on_stop_and_reset_and_clears_task_logs():
+def test_lab_script_clears_canary_logs_and_runtime_flags_on_stop_and_reset():
     from pathlib import Path
 
     script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
         encoding="utf-8",
     )
     assert "clear_task_state()" in script
+    assert "clear_gt_logs()" in script
+    assert "clear_runtime_flag_file()" in script
     assert "clear-task-state)" in script
-    assert "compose stop --timeout 15\n    clear_canary_secret" in script
-    assert "reset)\n    clear_canary_secret" in script
+    assert "  stop)\n    clear_task_state\n    clear_runtime_flag_file\n    compose stop --timeout 15\n    clear_canary_secret\n    clear_gt_logs" in script
+    assert '  reset)\n    clear_task_state\n    clear_runtime_flag_file\n    clear_canary_secret' in script
+    assert "    clear_gt_logs\n    start_services" in script
     assert "/logs/server.log" in script
     assert '"$ROOT/labs/$LAB_ID/gt/canary/flag.txt"' in script
-    assert '"$ROOT/labs/bwapp/gt/general.log"' in script
-    assert '"$ROOT/labs/bwapp/gt/sqlite.jsonl"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/general.log"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/postgres.log"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/sql.jsonl"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/nosql.jsonl"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/queries.jsonl"' in script
+    assert '"$ROOT/labs/$LAB_ID/gt/sqlite.jsonl"' in script
+    assert 'rm -f "$FLAG_PATH"' in script
+
+
+def test_flag_injection_avoids_writing_current_flag_to_database_logs():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "labs-docker.sh").read_text(
+        encoding="utf-8",
+    )
+    # DVNA：校验清理结果的查询通过子查询引用 gt_flag，不再把 flag 字面量写入已恢复的 general_log。
+    assert "CAST(name AS BINARY) = (SELECT CAST(secret AS BINARY) FROM dvna.gt_flag WHERE id = 1)" in script
+    assert "SELECT COUNT(*) FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}'" not in script
+    # Vulnado：注入事务内关闭语句日志，避免 log_statement=all 把 flag 写入 postgres.log。
+    assert "SET LOCAL log_statement = 'none';" in script
+    assert "BEGIN;\nSET LOCAL log_statement = 'none';" in script
+    # VulnerableApp：注入校验后立即截断应用日志，首个任务开始前不残留 flag。
+    assert "  clear_task_state\n}\n\ninject_flag_django_nv" in script
+
+
+def test_juice_shop_ingress_blocks_support_logs():
+    from pathlib import Path
+
+    nginx = (Path(__file__).resolve().parents[1] / "labs" / "juice-shop" / "nginx.conf").read_text(
+        encoding="utf-8",
+    )
+    assert "location ^~ /support/logs" in nginx
+    assert "location ^~ /support/logs {\n        return 404;\n    }" in nginx
 
 
 def test_lab_registry_inject_flag_builds_script_and_validates(monkeypatch):

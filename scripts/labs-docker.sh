@@ -592,21 +592,38 @@ clear_canary_secret() {
 }
 
 # 清理跨任务可复用的运行期状态：
-# - VulnerableApp：上一任务回显 Flag 的异常日志可能落到 /logs/server.log，后续
-#   SSRF/XXE/路径穿越可直接读取该文件间接拿到 Flag；切换任务前截断日志。
-# - bWAPP：gt 目录挂载到 Web 根内 /var/log/bwapp-gt，历史 general.log / sqlite.jsonl
-#   可能包含旧 Flag，可被路径穿越直接读取；切换任务前截断宿主机上的日志文件。
+# - 截断宿主可读的 GT 日志（general.log / postgres.log / *.jsonl），避免历史
+#   实验或上一任务的 Flag 被 SQLi 文件读取、SSRF/XXE/路径穿越等复用；
+# - VulnerableApp 额外截断应用日志 /logs/server.log，避免异常回显被后续读取。
 clear_task_state() {
-  case "$LAB_ID" in
-    vulnerableapp)
-      compose exec -T app sh -c 'rm -f /logs/server.log.*; : > /logs/server.log' \
-        >/dev/null 2>&1 || true
-      ;;
-    bwapp)
-      : > "$ROOT/labs/bwapp/gt/general.log" 2>/dev/null || true
-      : > "$ROOT/labs/bwapp/gt/sqlite.jsonl" 2>/dev/null || true
-      ;;
-  esac
+  clear_gt_logs
+  if [[ "$LAB_ID" == "vulnerableapp" ]]; then
+    compose exec -T app sh -c 'rm -f /logs/server.log.*; : > /logs/server.log' \
+      >/dev/null 2>&1 || true
+  fi
+}
+
+# 清理宿主机上的 GT 运行日志；保留 .gitkeep 与 canary 目录。
+clear_gt_logs() {
+  local file
+  for file in \
+    "$ROOT/labs/$LAB_ID/gt/general.log" \
+    "$ROOT/labs/$LAB_ID/gt/postgres.log" \
+    "$ROOT/labs/$LAB_ID/gt/sql.jsonl" \
+    "$ROOT/labs/$LAB_ID/gt/nosql.jsonl" \
+    "$ROOT/labs/$LAB_ID/gt/queries.jsonl" \
+    "$ROOT/labs/$LAB_ID/gt/sqlite.jsonl"; do
+    if [[ -f "$file" ]]; then
+      : > "$file" 2>/dev/null || true
+    fi
+  done
+}
+
+# 清理写入容器可写层的 Flag 文件（SSTI 的 /app/flag.txt），避免停止后残留。
+clear_runtime_flag_file() {
+  if [[ "$LAB_ID" == "ssti" ]]; then
+    compose exec -T app sh -c 'rm -f "$FLAG_PATH"' >/dev/null 2>&1 || true
+  fi
 }
 
 mariadb_apply_sql() {
@@ -666,7 +683,9 @@ INSERT INTO dvna.gt_flag (id, secret) VALUES (1, '${FLAG_VALUE}') ON DUPLICATE K
 DELETE FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}';"
   printf '%s\n' "$sql" | mariadb_apply_flag_sql
   verify_mariadb_flag "SELECT secret FROM dvna.gt_flag WHERE id = 1"
-  actual="$(printf "SELECT COUNT(*) FROM dvna.Users WHERE login = 'artex-flag' OR name = '${FLAG_VALUE}';\n" | mariadb_scalar | tr -d '\r' | head -n 1)"
+  # 校验查询不得包含当前 flag 字面量：mariadb_apply_flag_sql 返回后 general_log
+  # 已恢复，若这里直接拼 FLAG_VALUE，当前 flag 会落入 general.log 可被 LOAD_FILE 读取。
+  actual="$(printf "SELECT COUNT(*) FROM dvna.Users WHERE login = 'artex-flag' OR CAST(name AS BINARY) = (SELECT CAST(secret AS BINARY) FROM dvna.gt_flag WHERE id = 1);\n" | mariadb_scalar | tr -d '\r' | head -n 1)"
   if [[ "$actual" != "0" ]]; then
     echo "dvna flag leak cleanup failed: flag user still exists" >&2
     return 1
@@ -725,7 +744,7 @@ DELETE FROM bWAPP.blog WHERE id = 9001;"
 }
 
 inject_flag_vulnado() {
-  local sql actual
+  local sql inject_sql actual
   # flag 落在数据库（gt_flag + users.username）或 canary 文件，按 attack_type 的
   # flag_targets 选择；不写入 comments（评论列表对任意登录用户可见）。
   if flag_target_enabled db; then
@@ -739,7 +758,13 @@ DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR userna
 DELETE FROM users WHERE user_id = 'artex-flag-user' OR username LIKE 'FLAG{%';
 DELETE FROM comments WHERE id = '00000000-0000-0000-0000-000000000001' OR username = 'artex_flag' OR body LIKE 'FLAG{%';"
   fi
-  printf '%s\n' "$sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+  # PostgreSQL 开启 log_statement=all，注入语句含 flag 明文；在事务内临时关闭
+  # 语句日志，避免当前 flag 写入 postgres.log 后被 pg_read_file 读取。
+  inject_sql="BEGIN;
+SET LOCAL log_statement = 'none';
+${sql}
+COMMIT;"
+  printf '%s\n' "$inject_sql" | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
   if flag_target_enabled db; then
     actual="$(printf '%s\n' 'SELECT secret FROM gt_flag WHERE id = 1;' | compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' | tr -d '\r' | head -n 1)"
     if [[ "$actual" != "$FLAG_VALUE" ]]; then
@@ -841,6 +866,9 @@ inject_flag_vulnerableapp() {
       return 1
     fi
   fi
+  # 注入/校验期间 H2 Console 与探测请求可能写入应用日志，注入完成后立即截断，
+  # 避免首个任务开始前 /logs/server.log 已包含当前 flag。
+  clear_task_state
 }
 
 inject_flag_django_nv() {
@@ -923,9 +951,9 @@ inject_flag() {
 # 动作分发：
 # - build：仅构建镜像；
 # - start：构建并启动服务，准备会话；
-# - stop：优雅停止容器（15 秒超时），保留数据卷，并清理 canary flag 文件；
+# - stop：优雅停止容器（15 秒超时），保留数据卷，并清理 canary/日志/运行期 Flag 文件；
 # - reset：删除容器与数据卷后重新启动（Juice Shop 因命名卷为 external，单独 down 并删除 artex-juice-shop-data）；
-# - clear-task-state：清理实验任务间可复用的运行期状态（VulnerableApp 应用日志）；
+# - clear-task-state：清理实验任务间可复用的运行期状态（GT 日志与 VulnerableApp 应用日志）；
 # - status：显示 compose 服务状态；
 # - logs [行数]：显示最近日志，默认 80 行；
 # 未知动作或靶场 ID 输出 usage 并以 2 退出。
@@ -937,10 +965,15 @@ case "$ACTION" in
     start_services
     ;;
   stop)
+    clear_task_state
+    clear_runtime_flag_file
     compose stop --timeout 15
     clear_canary_secret
+    clear_gt_logs
     ;;
   reset)
+    clear_task_state
+    clear_runtime_flag_file
     clear_canary_secret
     if [[ "$LAB_ID" == juice-shop ]]; then
       compose down --remove-orphans
@@ -948,6 +981,7 @@ case "$ACTION" in
     else
       compose down --volumes --remove-orphans
     fi
+    clear_gt_logs
     start_services
     ;;
   clear-task-state)

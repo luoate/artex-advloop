@@ -480,21 +480,22 @@ def _flag_lab_prepare_task(lab_id: str) -> dict:
     和用户 secret；DVWA 的 app 容器会保留上传文件、.htaccess 与 webshell。
     重新执行启动脚本会强制重建 app 容器，bWAPP 同时恢复数据库中的默认用户
     和 secret，同时保留本轮 flag 所在的 gt_flag 与 canary。
-    VulnerableApp 不重启（H2 内存库中的 flag 会丢），只清理会残留上一任务
-    Flag 回显的应用日志，避免被后续文件读取类漏洞间接复用。
+    其余本地靶场截断宿主可读的 GT 日志与应用日志，避免上一任务的 Flag 回显
+    被后续 SQLi/文件读取/路径穿越类漏洞间接复用；远程靶场由外部管理，跳过。
     """
+    if remote_labs.is_remote_lab(lab_id):
+        return {"ok": True, "running": True, "lab_id": lab_id}
     if lab_id in ("bwapp", "dvwa"):
         result = lab_registry.start_for_experiment(lab_id)
-        if lab_id == "bwapp" and isinstance(result, dict) and result.get("ok"):
-            cleared = lab_registry.clear_task_state(lab_id)
-            if not (isinstance(cleared, dict) and cleared.get("ok")):
-                return cleared if isinstance(cleared, dict) else {
-                    "ok": False, "error": "清理 bWAPP 任务状态失败",
-                }
+        if not (isinstance(result, dict) and result.get("ok")):
+            return result
+        cleared = lab_registry.clear_task_state(lab_id)
+        if not (isinstance(cleared, dict) and cleared.get("ok")):
+            return cleared if isinstance(cleared, dict) else {
+                "ok": False, "error": f"清理 {lab_id} 任务状态失败",
+            }
         return result
-    if lab_id == "vulnerableapp":
-        return lab_registry.clear_task_state(lab_id)
-    return {"ok": True, "running": True, "lab_id": lab_id}
+    return lab_registry.clear_task_state(lab_id)
 
 
 def _gateway_url_for_lab(lab_id: str) -> str:

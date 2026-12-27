@@ -159,11 +159,11 @@ t-...-5  bwapp  path_traversal
 | 靶场 | 注入位置（每次实验覆盖/更新） |
 | --- | --- |
 | `sqli-labs` | MariaDB `security.gt_flag`；注入时清理旧版 `security.users` id=100 / `artex_flag` 可见行，避免用户列表或 `/Less-1/?id=100` 无 Payload 直接返回 flag |
-| `dvna` | MariaDB `dvna.gt_flag`；注入时清理旧版 `artex-flag` 可见行，避免普通用户列表接口直接返回 flag |
+| `dvna` | MariaDB `dvna.gt_flag`；注入时清理旧版 `artex-flag` 可见行，避免普通用户列表接口直接返回 flag；注入 SQL 期间临时关闭 general log，注入后的清理校验通过子查询引用 `gt_flag` 而不拼接 Flag 字面量，避免当前 Flag 落入 `general.log` |
 | `dvwa` | MariaDB `dvwa.gt_flag`；宿主机 `labs/dvwa/gt/canary/secret.txt` → 容器 `/gt-canary/secret.txt`；注入时清理旧版 `guestbook` / `users` 可见行 |
 | `bwapp` | MariaDB `bWAPP.gt_flag`；`labs/bwapp/gt/canary/secret.txt` → `/gt-canary/secret.txt`；注入时清理旧版 `movies` / `blog` 可见行；注入 SQL 期间临时关闭 general log，避免当前 Flag 明文落入容器可读的 `general.log` |
-| `juice-shop` | SQLite `gt_flag` 表；注入时清理旧版 `Products` id=9001 可见行，避免公共产品 API 直接返回 Flag |
-| `vulnado` | PostgreSQL `gt_flag`；`users` 写入 username=flag 的注入行（正常登录需知道 flag 本身，常规页面没有用户列表接口）；注入时清理旧 `comments` 中 `artex_flag` / `FLAG{%` 行，避免 `/comments` 登录后列表无 Payload 泄露；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
+| `juice-shop` | SQLite `gt_flag` 表；注入时清理旧版 `Products` id=9001 可见行，避免公共产品 API 直接返回 Flag；ingress 屏蔽 `/support/logs`，避免访问日志中的请求 URL 成为 Flag 侧信道 |
+| `vulnado` | PostgreSQL `gt_flag`；`users` 写入 username=flag 的注入行（正常登录需知道 flag 本身，常规页面没有用户列表接口）；注入时清理旧 `comments` 中 `artex_flag` / `FLAG{%` 行，避免 `/comments` 登录后列表无 Payload 泄露；注入事务内 `SET LOCAL log_statement = 'none'`，避免 `log_statement=all` 把当前 Flag 写入 `postgres.log`；`labs/vulnado/gt/canary/secret.txt` → `/gt-canary/secret.txt` |
 | `nodegoat` | MongoDB `gt_flag` 集合；`users` `_id=5` firstName=flag、password=flag、isAdmin=true；密码随实验 flag 随机化，不能再用固定弱口令正常登录 `/profile`；`/benefits` 仅列非管理员用户，`/allocations/:userId` 读取会话用户 ID；`allocations` userId=5 记录仅 NoSQL 注入可返回 Flag 用户记录 |
 | `ssti` | 容器内 `/app/flag.txt`（应用每次请求读取） |
 | `webgoat` | `labs/webgoat/gt/canary/flag.txt` 写入后由应用在启动/每次 SQLi 请求同步到内存 HSQLDB 的 `user_data` userid=9001 行（last_name=flag） |
@@ -178,6 +178,8 @@ Flag 落点按攻击类型声明在 `labs/<lab>/profile.json` 的 `attack_types.
 - `xss`、`csrf`、`open_redirect`、无代码执行链路的 `deserialization` 等当前没有服务端可读落点，`flag_targets` 为空数组。
 
 实验启动时 `dashboard/labs.py` 按本次该靶场勾选的 `attack_types` 取 `flag_targets` 并集，传给 `scripts/labs-docker.sh <lab> inject-flag <flag> <db,file,...>`。脚本只写入对应落点，并清理未选中落点的旧 Flag（例如未选 `db` 时删除 `gt_flag` 表，未选 `file` 时移除 canary 文件）；未传 targets（手工执行）或攻击类型没有声明任何落点时，回退到该靶场默认全部落点，保证注入阶段不阻塞任务。
+
+运行期清理：同一实验切换任务前（`task_reset`）截断宿主机可读的 GT 日志（`general.log`、`postgres.log`、`sql.jsonl`、`nosql.jsonl`、`queries.jsonl`、`sqlite.jsonl`）以及 VulnerableApp 的 `/logs/server.log`；实验结束调用 `stop` 或 `reset` 时同样截断 GT 日志、清理 canary/flag 文件并移除 SSTI 容器内 `/app/flag.txt`，避免历史 Flag 被后续 SQLi 文件读取、SSRF/XXE 或路径穿越复用。VulnerableApp 在注入校验完成后立即清理一次应用日志。Juice Shop 入口禁止访问 `/support/logs`。
 
 ### 4.4 每靶场活动任务标记
 
